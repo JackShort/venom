@@ -121,6 +121,8 @@ pub struct FnEmitter {
     steps: StepCount = StepCount.Off
     /// Contract markers charge a step instead of suspending the countdown (`step_inst`).
     monotonic_contracts: bool = false
+    /// Venom strict IEEE-754 determinism mode (`--fp-strict`).
+    fp_strict: FpStrictMode = FpStrictMode.Off
     /// The prologue saved `__blood_heap_deadline` and `__blood_copy_deadline`, and every return restores them.
     saves_heap: bool = false
     saves_copies: bool = false

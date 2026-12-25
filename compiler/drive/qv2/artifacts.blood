@@ -574,7 +574,8 @@ priv fn qv2_binary_archived(
     let target = try { blood.drive_core.Target.parse_or_host(prog.target)? } catch {
         blood.drive_core.TargetInvalid.Unrecognized { text } => fail HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }
     }
-    let .Build { dev, kind, symbols, strip_blame, rt_prefix, sanitizer, lto, pgo, opt, .. } = cmd else { fail HostRefusal { text: "expected a build request" } }
+    let .Build { dev, kind, symbols, strip_blame, rt_prefix, sanitizer, lto, pgo, opt, fp_strict, .. } = cmd else { fail HostRefusal { text: "expected a build request" } }
+    let fp_strict_mode: compiler.FpStrictMode = if fp_strict { .Strict } else { .Off }
     let cc_path = try { blood.drive_core.cc_program_for_link(target, kind, sanitizer)? } catch {
         why => fail HostRefusal { text: blood.diag.render_fault(why, .Compact) }
     }
@@ -600,7 +601,7 @@ priv fn qv2_binary_archived(
     let stage_out: Option<(str, blood.emit.PgoReport)> = if purpose is .Release && !blood.drive_core.link_is_embedded_library(kind) {
         try {
             let sid_cc = blood.emit.cc_identity_from_digest(blood.emit.emit_cc_digest_for_build(cc_path, prog.target, purpose, kind, sanitizer, knobs)?)
-            let sid_emitter = compiler.unit_emitter_id_sanitizer(emitter, sanitizer)
+            let sid_emitter = compiler.unit_emitter_id_fp_strict(compiler.unit_emitter_id_sanitizer(emitter, sanitizer), fp_strict_mode)
             let sid_cache: Option<str> = if host_cache_access is .ReadWrite { host_cache.clone() } else { Option<str>.None }
             let sid_cfg = blood.emit.EmitConfig { purpose, emitter: sid_emitter, cc: sid_cc, cc_path: cc_path.clone(), host_cache: sid_cache }
             blood.emit.stage_ids_object(prog, sid_cfg, dir)?
@@ -617,7 +618,7 @@ priv fn qv2_binary_archived(
         if archive_stage_dir is Option.Some { value } { let _ = try std.os.remove_all(value) }
     }
     let (result, cc) = try {
-        blood.emit.emit_with_sources_for_build_archived(move prog, purpose, kind, cc_path, dir, receipts, emitter, host_cache, host_cache_access, sources, locate, cold_oracle, nominal_labels, move debug_labels, sanitizer, knobs, move backing_objs, move staged_archive)?
+        blood.emit.emit_with_sources_for_build_archived(move prog, purpose, kind, cc_path, dir, receipts, emitter, host_cache, host_cache_access, sources, locate, cold_oracle, nominal_labels, move debug_labels, sanitizer, knobs, move backing_objs, move staged_archive, fp_strict_mode)?
     } catch {
         why => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, root.name), .Compact) }
     }
@@ -1119,7 +1120,8 @@ fn qv2_artifacts(
             }
         }
         if prefetched.len() == 0 { prefetched = Map.new() }
-        let .Build { out, dev, emit_ir, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        let .Build { out, dev, emit_ir, emit_header, rt_prefix, fp_strict, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        let fp_strict_mode: compiler.FpStrictMode = if fp_strict { .Strict } else { .Off }
         product.warnings = []
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
         // Bankless IR export writes every shard and its bootstrap files without compiling objects.
@@ -1135,7 +1137,7 @@ fn qv2_artifacts(
             release_session_for_emit(mut cs, mut link, env.emit_retention)
             blood.drive_core.advance_span(mut prof, mut phase, .Emit)
             let report = try {
-                blood.emit.emit_ir_export(mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native)?
+                blood.emit.emit_ir_export(mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native, fp_strict_mode)?
             } catch {
                 ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
             }
@@ -1314,7 +1316,7 @@ fn qv2_artifacts(
         let backing_objs: Option<str> = if cold_oracle { .None } else { qv2_std_backing_objs_dir(env.lib.dir) }
         let std_archive: Option<blood.emit.StdArchiveRef> = if !blood.emit.emit_receipt_oracle(cold_oracle)
             && env.lib.k2
-            && env.cmd is .Build { kind: .Executable, symbols: false, strip_blame: false, sanitizer, rt_prefix, .. }
+            && env.cmd is .Build { kind: .Executable, symbols: false, strip_blame: false, sanitizer, rt_prefix, fp_strict: false, .. }
             && env.source_request is .Traps
             && !sanitizer.is_enabled()
             && rt_prefix == ""

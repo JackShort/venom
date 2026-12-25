@@ -12,6 +12,7 @@ Package {
     batches: [
         Batch { name: "bir", include: ["compiler/bir/*.blood"], exclude: ["compiler/bir/*_tests.blood"] }
         Batch { name: "codegen", include: ["compiler/codegen/*.blood"], exclude: ["compiler/codegen/*_tests.blood"] }
+        Batch { name: "pe-ext", include: ["compiler/pe_ext/*.blood"], exclude: ["compiler/pe_ext/*_tests.blood"] }
         Batch { name: "asm", include: ["compiler/asm/obj_elf64.blood", "compiler/asm/arm64.blood", "compiler/asm/a64_extra.blood", "compiler/asm/x64.blood", "compiler/asm/obj_macho64.blood", "compiler/asm/lower_x64*.blood", "compiler/asm/native.blood", "compiler/asm/native/*.blood", "compiler/asm/lower_arm64*.blood"], exclude: ["compiler/asm/*_tests.blood"] }
         Batch { name: "asm-tests", marks: [.Test, .Leaf], include: ["compiler/asm/*_tests.blood"] }
         Batch { name: "llvm", include: ["compiler/llvm/*.blood"], exclude: ["compiler/llvm/*_tests.blood"] }
@@ -122,6 +123,7 @@ Package {
         Batch { name: "resolve-group-tests", marks: [.Test, .Leaf], include: ["compiler/resolve/resolve_fixture_tests.blood"] }
         Batch { name: "codec-tests", marks: [.Test, .Leaf], include: ["compiler/codec/tests/*_tests.blood"] }
         Batch { name: "compiler-std-tests", marks: [.Test, .Leaf], include: ["compiler/std_tests/*.blood"] }
+        Batch { name: "pe-ext-tests", marks: [.Test, .Leaf], include: ["compiler/pe_ext/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["compiler/*_tests.blood", "compiler/syntax/tests.blood", "compiler/*_spec.blood"] }
     ]
 }

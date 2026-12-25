@@ -1,0 +1,110 @@
+/// Unit tests for Venom's `compiler/pe_ext` strict IEEE-754 floating-point determinism seam.
+namespace compiler;
+
+test "FpStrictMode helpers, attr fragment, NaN gate, and tool-flag isolation" {
+    assert !FpStrictMode.Off.is_strict()
+    assert FpStrictMode.Strict.is_strict()
+    assert FpStrictMode.Off.tag() == "off"
+    assert FpStrictMode.Strict.tag() == "strict"
+    assert FpStrictMode.Off.flag() is .None
+    assert FpStrictMode.Strict.flag() == .Some("--fp-strict")
+
+    assert pe_ext_fp_strict_attr_fragment(FpStrictMode.Off) == ""
+    assert pe_ext_fp_strict_attr_fragment(FpStrictMode.Strict) == " \"denormal-fp-math\"=\"ieee,ieee\""
+
+    assert !pe_ext_should_canon_nan(false, FpStrictMode.Off)
+    assert pe_ext_should_canon_nan(true, FpStrictMode.Off)
+    assert pe_ext_should_canon_nan(false, FpStrictMode.Strict)
+    assert pe_ext_should_canon_nan(true, FpStrictMode.Strict)
+
+    assert pe_ext_fp_strict_tool_flags("-O3", FpStrictMode.Off) == "-O3"
+    assert pe_ext_fp_strict_tool_flags("", FpStrictMode.Strict) == "fp=strict"
+    assert pe_ext_fp_strict_tool_flags("-O3", FpStrictMode.Strict) == "-O3;fp=strict"
+    assert pe_ext_fp_strict_tool_flags("-O3;fp=strict", FpStrictMode.Strict) == "-O3;fp=strict"
+    assert pe_ext_fp_strict_tool_flags("-O3;fp=off;sanitizer=asan", FpStrictMode.Strict) == "-O3;sanitizer=asan;fp=strict"
+    // Segment matching is `;`-delimited: a custom segment ending in `fp=off` stays intact.
+    assert pe_ext_fp_strict_tool_flags("my_fp=off;-O3", FpStrictMode.Strict) == "my_fp=off;-O3;fp=strict"
+
+    let base = test_emitter_id(77, "-O3")?
+    let e_off = unit_emitter_id_fp_strict(base.clone(), FpStrictMode.Off)
+    let e_strict = unit_emitter_id_fp_strict(base.clone(), FpStrictMode.Strict)
+    let h_base = hash_hex(unit_blob_key("b2.pe-ext.fp.v1", base, "x"), 64)
+    let h_off = hash_hex(unit_blob_key("b2.pe-ext.fp.v1", e_off, "x"), 64)
+    let h_strict = hash_hex(unit_blob_key("b2.pe-ext.fp.v1", e_strict.clone(), "x"), 64)
+    assert h_off == h_base
+    assert h_strict != h_base
+    assert hash_hex(unit_blob_key("b2.pe-ext.fp.v1", unit_emitter_id_fp_strict(e_strict, FpStrictMode.Strict), "x"), 64) == h_strict
+}
+
+test "pe_ext_audit_fp_strict_ir accepts clean strict IR and ignores %nsz, fastcc, comments, and strings" {
+    let clean_ir = """
+        target triple = "arm64-apple-macosx14.0.0"
+        @.str_msg = private unnamed_addr constant [24 x i8] c"fmul fast @llvm.fma.f64\00"
+        define hidden fastcc double @blood$$step(double %a, double %b, i32 %nsz) #0 {
+        entry:
+          ; comment mentioning fmul contract fast @llvm.fmuladd.f64
+          %p = fmul double %a, %b
+          %s = fadd double %p, 1.000000e+00
+          %u = fcmp uno double %s, %s
+          %c = bitcast i64 9221120237041090560 to double
+          %r = select i1 %u, double %c, double %s
+          call fastcc void @__blood_wasm_unlink(i32 0, i32 %nsz)
+          ret double %r
+        }
+        attributes #0 = { nounwind "frame-pointer"="non-leaf" "less-precise-fpmad"="false" "no-infs-fp-math"="false" "no-nans-fp-math"="false" "unsafe-fp-math"="false" "denormal-fp-math"="ieee,ieee" }
+        attributes #1 = { cold noreturn noinline nounwind }
+    """
+    let vs = pe_ext_audit_fp_strict_ir("shard_0", clean_ir)
+    assert vs.len() == 0u64
+}
+
+test "pe_ext_audit_fp_strict_ir rejects fast-math flags, llvm.fma/fmuladd, and missing strict attributes" {
+    let bad_ir = """
+        define hidden double @bad(double %a, double %b, double %c) #0 {
+        entry:
+          %r1 = fmul contract double %a, %b
+          %r2 = fadd fast nsz double %r1, %c
+          %r3 = tail call reassoc double @llvm.fmuladd.f64(double %a, double %b, double %c)
+          %r4 = call double @llvm.fma.f64(double %a, double %b, double %c)
+          ret double %r4
+        }
+        attributes #0 = { nounwind "unsafe-fp-math"="true" "fp-contract"="fast" }
+    """
+    let vs = pe_ext_audit_fp_strict_ir("shard_bad", bad_ir)
+    assert vs.len() >= 8u64
+    let summary = pe_ext_audit_fp_strict_summary(vs)
+    assert summary.contains("--fp-strict IR audit failed")
+    assert summary.contains("contract")
+    let reasons: str = ""
+    for v in vs { reasons.push(v.reason); reasons.push("\n") }
+    assert reasons.contains("fast-math flag 'contract' on 'fmul'")
+    assert reasons.contains("fast-math flag 'fast' on 'fadd'")
+    assert reasons.contains("fast-math flag 'nsz' on 'fadd'")
+    assert reasons.contains("fast-math flag 'reassoc' on 'call'")
+    assert reasons.contains("@llvm.fmuladd")
+    assert reasons.contains("@llvm.fma")
+    assert reasons.contains("unsafe-fp-math")
+    assert reasons.contains("denormal-fp-math")
+}
+
+test "UnitInput.fp_strict emits ieee denormals, preserves Off bytes, and moves unit_input_key" {
+    let w = three_fn_wire(11, true)
+    let base = fixture_unit_input(w, 1, StepCount.Off, false)?
+    let ir_default = emit_fn_unit(base.clone())?
+
+    let u_off = UnitInput { fp_strict: FpStrictMode.Off, ..base.clone() }
+    let u_strict = UnitInput { fp_strict: FpStrictMode.Strict, ..base.clone() }
+
+    let ir_off = emit_fn_unit(u_off.clone())?
+    let ir_strict = emit_fn_unit(u_strict.clone())?
+
+    assert ir_off == ir_default
+    assert !ir_off.contains("\"denormal-fp-math\"=\"ieee,ieee\"")
+    assert ir_strict.contains("\"denormal-fp-math\"=\"ieee,ieee\"")
+    assert pe_ext_audit_fp_strict_ir("unit_strict", ir_strict).len() == 0u64
+
+    let em = test_emitter_id(1, "-O3")?
+    let k_off = hash_hex(unit_input_key(u_off, em.clone()), 64)
+    let k_strict = hash_hex(unit_input_key(u_strict, em), 64)
+    assert k_off != k_strict
+}

@@ -411,6 +411,7 @@ priv fn emit_clmul_twin_copy(
             simd_isa: bc.simd_isa, simd_dotprod: bc.simd_dotprod, rt_mode: bc.rt_mode,
             target_attrs: bc.target_attrs.clone(),
             monotonic_contracts: bc.monotonic_contracts,
+            fp_strict: bc.fp_strict,
             hoist_buf_grow: bc.hoist_buf_grow,
             with_cap_defs: bc.with_cap_defs.clone(),
             switch_inline_defs: bc.switch_inline_defs.clone(),

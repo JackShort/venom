@@ -199,7 +199,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let blame_sym: str = if strip_blame { intern_anon_fn(mut traps, c.target) } else { memo_blame_symbol(m, e.memo, f.def)? }
     let chk_prefix: str = memo_chk_prefix(m, e.memo, f.def)?
     let fe = FnEmitter {
-        steps, monotonic_contracts: c.monotonic_contracts, saves_heap, saves_copies,
+        steps, monotonic_contracts: c.monotonic_contracts, fp_strict: c.fp_strict, saves_heap, saves_copies,
         traps: move traps, glue: take_glue(mut e), states: Vec.new(), moved: Vec.new(),
         frame: ValueFrame { slots: Vec.new(), regs: Vec.new(), next: 0 },
         at: Option<InstPosition>.None, key, bounds: e.bounds,

@@ -194,6 +194,9 @@ pub struct UnitInput {
     /// `sanitize_thread` and `"frame-pointer"="all"` onto `attributes #0`; `None` and `Undefined`
     /// leave Blood IR byte-identical.
     sanitizer: Sanitizer = Sanitizer.None,
+    /// Venom strict IEEE-754 determinism mode (`--fp-strict`): stamps
+    /// `"denormal-fp-math"="ieee,ieee"` and canonicalizes NaN payloads; `Off` leaves IR identical.
+    pub fp_strict: FpStrictMode = FpStrictMode.Off,
     /// Whether the backend compiles this unit with optimization enabled; reflected in
     /// DWARF (`DICompileUnit.isOptimized` and `DISPFlagOptimized`).
     optimized: bool = true,
@@ -240,6 +243,12 @@ pub fn unit_emitter_id_sanitizer(base: UnitEmitterId, sanitizer: Sanitizer) -> U
     kept.push("sanitizer=${sanitizer.tag()}")
     let flags: str = std.text.join(kept, ";")
     UnitEmitterId { binary_hash: base.binary_hash, tool_flags: flags }
+}
+
+/// Isolate `--fp-strict` shard/unit keys from default builds (`FpStrictMode.Off` returns `base` unchanged).
+pub fn unit_emitter_id_fp_strict(base: UnitEmitterId, mode: FpStrictMode) -> UnitEmitterId {
+    if !mode.is_strict() { return base.clone() }
+    UnitEmitterId { binary_hash: base.binary_hash, tool_flags: pe_ext_fp_strict_tool_flags(base.tool_flags, mode) }
 }
 
 pub fn unit_emitter_id_from_bytes(binary_bytes: [u8], tool_flags: str) -> UnitEmitterId fails { BodyGap } {

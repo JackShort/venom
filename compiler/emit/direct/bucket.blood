@@ -21,6 +21,7 @@ pub struct DirectBucketJob {
     private_units: Vec<blood.link.UnitId> = []
     locate: compiler.LocateMode = compiler.LocateMode.Off
     sanitizer: compiler.Sanitizer = compiler.Sanitizer.None
+    fp_strict: compiler.FpStrictMode = compiler.FpStrictMode.Off
     optimized: bool = true
     /// Whether `PCLMULQDQ` twin specialization runs on this bucket (`.Disabled` for `-Os`/`-Oz`).
     pub clmul_mode: ClmulOptimizationMode = .Enabled
@@ -352,6 +353,7 @@ priv fn emit_direct_run_bucket_core(
 ) -> DirectBuiltShard fails { EmitFault } {
     let locate = job.locate
     let sanitizer = job.sanitizer
+    let fp_strict = job.fp_strict
     let optimized = job.optimized
     let clmul_opt: ClmulOptimizationMode = if optimized { job.clmul_mode } else { .Disabled }
     let sname = "shard_${job.bucket.label()}"
@@ -471,6 +473,9 @@ priv fn emit_direct_run_bucket_core(
                 if sanitizer.is_enabled() {
                     uin.sanitizer = sanitizer
                 }
+                if fp_strict.is_strict() {
+                    uin.fp_strict = fp_strict
+                }
                 if !optimized {
                     uin.optimized = false
                 }
@@ -523,6 +528,12 @@ priv fn emit_direct_run_bucket_core(
     }
     let shard_ir = try { compiler.shard_finish(assembly, compiler.ShardConfig { target: ctx.target.clone() })? } catch {
         compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: sname.clone(), reason }
+    }
+    if fp_strict.is_strict() {
+        let fp_violations = compiler.pe_ext_audit_fp_strict_ir(sname, shard_ir)
+        if fp_violations.len() > 0u64 {
+            fail EmitFault.BodyGap { item: sname.clone(), reason: compiler.pe_ext_audit_fp_strict_summary(fp_violations) }
+        }
     }
     let bytes_hex = emit_bytes_hex(shard_ir)
     let key = compiler.unit_blob_key("b2.unit-shard.v2", ctx.emitter, bytes_hex)
