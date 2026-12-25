@@ -1,0 +1,757 @@
+/// Venom simulation derives: `@component` (`std.Component`), `@state` (`std.State`), and
+/// `@world_coord` (`std.WorldCoord`), plus canonical `std.WorldPos` and deterministic binary
+/// snapshot codecs (`std.snap.*`).
+///
+/// Shorthand struct attributes `@component`, `@state`, and `@world_coord` desugar in the Venom
+/// parser (`compiler/syntax/parse/attr.blood`) to `@derive(std.Component)`, `@derive(std.State)`,
+/// and `@derive(std.WorldCoord)`.
+///
+/// Guarantees:
+/// - **Canonical JSON schema metadata** computed at compile time (deterministic field order,
+///   stable 64-bit FNV-1a component ID, zero runtime reflection).
+/// - **Canonical deterministic binary snapshot/restore** using little-endian IEEE-754 encoding
+///   with positive quiet NaN canonicalization (`std.f32.canonicalize_nan` / `std.f64.canonicalize_nan`)
+///   so snapshots and `state_hash()` (BLAKE3) match bit-for-bit across ARM64, x86-64, and Wasm32.
+/// - **Compiler-checked floating-origin `shift_frame(delta)`**: `@world_coord` shifts every direct,
+///   `Option`, `Vec`, and nested `@world_coord` `std.WorldPos` field and refuses at compile time
+///   if a nested struct contains `std.WorldPos` without implementing `std.WorldCoord`.
+namespace std;
+
+/// Canonical 64-bit floating-point world-space coordinate used for floating-origin frame shifts.
+@repr(C)
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub struct std.WorldPos {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub z: f64 = 0.0,
+}
+
+@inline
+pub fn std.WorldPos.zero() -> std.WorldPos {
+    std.WorldPos { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@inline
+pub fn std.WorldPos.new(x: f64, y: f64, z: f64) -> std.WorldPos {
+    std.WorldPos { x, y, z }
+}
+
+@inline
+pub fn std.WorldPos.add(a: std.WorldPos, b: std.WorldPos) -> std.WorldPos {
+    std.WorldPos { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline
+pub fn std.WorldPos.sub(a: std.WorldPos, b: std.WorldPos) -> std.WorldPos {
+    std.WorldPos { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline
+pub fn std.WorldPos.shift(mut p: std.WorldPos, delta: std.WorldPos) {
+    p.x = p.x - delta.x
+    p.y = p.y - delta.y
+    p.z = p.z - delta.z
+}
+
+/// Error returned when decoding a canonical binary snapshot fails.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.SnapshotError {
+    Truncated { at: u64, needed: u64 },
+    InvalidBool { at: u64, byte: u8 },
+    InvalidOptionTag { at: u64, tag: u8 },
+    InvalidUtf8 { at: u64 },
+}
+
+/// Canonical deterministic binary snapshot codec trait (LE IEEE-754 + canonical NaN).
+pub trait std.SnapCodec {
+    fn snap_encode(v: Self, mut out: std.Vec<u8>);
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<Self, std.SnapshotError>;
+}
+
+priv fn snap_push_le(mut out: std.Vec<u8>, bits: u64, nbytes: u64) {
+    for i in 0u64..nbytes {
+        out.push(((bits >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn snap_read_le(bytes: [u8], mut cursor: u64, nbytes: u64) -> std.Result<u64, std.SnapshotError> {
+    if cursor > bytes.len() || bytes.len() - cursor < nbytes {
+        return .Err(std.SnapshotError.Truncated { at: cursor, needed: nbytes })
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..nbytes {
+        acc = acc | (bytes[cursor + i].to_u64() << (i * 8u64))
+    }
+    cursor += nbytes
+    .Ok(acc)
+}
+
+impl std.SnapCodec for bool {
+    fn snap_encode(v: bool, mut out: std.Vec<u8>) { out.push(if v { 1u8 } else { 0u8 }) }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<bool, std.SnapshotError> {
+        let start = cursor
+        let b = snap_read_le(bytes, mut cursor, 1u64)?.to_u8()
+        if b == 0u8 { .Ok(false) } else if b == 1u8 { .Ok(true) } else { .Err(std.SnapshotError.InvalidBool { at: start, byte: b }) }
+    }
+}
+
+impl std.SnapCodec for u8 {
+    fn snap_encode(v: u8, mut out: std.Vec<u8>) { out.push(v) }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<u8, std.SnapshotError> {
+        .Ok(snap_read_le(bytes, mut cursor, 1u64)?.to_u8())
+    }
+}
+impl std.SnapCodec for i8 {
+    fn snap_encode(v: i8, mut out: std.Vec<u8>) { out.push(v.to_u8()) }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<i8, std.SnapshotError> {
+        .Ok(snap_read_le(bytes, mut cursor, 1u64)?.to_i8())
+    }
+}
+impl std.SnapCodec for u16 {
+    fn snap_encode(v: u16, mut out: std.Vec<u8>) { snap_push_le(mut out, v.to_u64(), 2u64) }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<u16, std.SnapshotError> {
+        .Ok(snap_read_le(bytes, mut cursor, 2u64)?.to_u16())
+    }
+}
+impl std.SnapCodec for i16 {
+    fn snap_encode(v: i16, mut out: std.Vec<u8>) { snap_push_le(mut out, v.to_u16().to_u64(), 2u64) }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<i16, std.SnapshotError> {
+        .Ok(snap_read_le(bytes, mut cursor, 2u64)?.to_i16())
+    }
+}
+impl std.SnapCodec for u32 {
+    fn snap_encode(v: u32, mut out: std.Vec<u8>) { snap_push_le(mut out, v.to_u64(), 4u64) }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<u32, std.SnapshotError> {
+        .Ok(snap_read_le(bytes, mut cursor, 4u64)?.to_u32())
+    }
+}
+impl std.SnapCodec for i32 {
+    fn snap_encode(v: i32, mut out: std.Vec<u8>) { snap_push_le(mut out, v.to_u32().to_u64(), 4u64) }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<i32, std.SnapshotError> {
+        .Ok(snap_read_le(bytes, mut cursor, 4u64)?.to_i32())
+    }
+}
+impl std.SnapCodec for u64 {
+    fn snap_encode(v: u64, mut out: std.Vec<u8>) { snap_push_le(mut out, v, 8u64) }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<u64, std.SnapshotError> {
+        snap_read_le(bytes, mut cursor, 8u64)
+    }
+}
+impl std.SnapCodec for i64 {
+    fn snap_encode(v: i64, mut out: std.Vec<u8>) { snap_push_le(mut out, v.to_u64(), 8u64) }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<i64, std.SnapshotError> {
+        .Ok(snap_read_le(bytes, mut cursor, 8u64)?.to_i64())
+    }
+}
+impl std.SnapCodec for f32 {
+    fn snap_encode(v: f32, mut out: std.Vec<u8>) {
+        let bits = std.f32.to_bits(std.f32.canonicalize_nan(v))
+        snap_push_le(mut out, bits.to_u64(), 4u64)
+    }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<f32, std.SnapshotError> {
+        let raw = snap_read_le(bytes, mut cursor, 4u64)?.to_u32()
+        .Ok(std.f32.canonicalize_nan(std.f32.from_bits(raw)))
+    }
+}
+impl std.SnapCodec for f64 {
+    fn snap_encode(v: f64, mut out: std.Vec<u8>) {
+        let bits = std.f64.to_bits(std.f64.canonicalize_nan(v))
+        snap_push_le(mut out, bits, 8u64)
+    }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<f64, std.SnapshotError> {
+        let raw = snap_read_le(bytes, mut cursor, 8u64)?
+        .Ok(std.f64.canonicalize_nan(std.f64.from_bits(raw)))
+    }
+}
+impl std.SnapCodec for str {
+    fn snap_encode(v: str, mut out: std.Vec<u8>) {
+        let n = v.len()
+        snap_push_le(mut out, n, 8u64)
+        for i in 0u64..n { out.push(v.byte(i)) }
+    }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<str, std.SnapshotError> {
+        let n = snap_read_le(bytes, mut cursor, 8u64)?
+        if cursor > bytes.len() || bytes.len() - cursor < n {
+            return .Err(std.SnapshotError.Truncated { at: cursor, needed: n })
+        }
+        let start = cursor
+        let slice = bytes[start..(start + n)]
+        if !std.bytes.is_valid_utf8(slice) {
+            return .Err(std.SnapshotError.InvalidUtf8 { at: start })
+        }
+        cursor = start + n
+        .Ok(std.text.from_utf8_lossy(slice))
+    }
+}
+impl std.SnapCodec for std.WorldPos {
+    fn snap_encode(v: std.WorldPos, mut out: std.Vec<u8>) {
+        std.SnapCodec.snap_encode(v.x, mut out)
+        std.SnapCodec.snap_encode(v.y, mut out)
+        std.SnapCodec.snap_encode(v.z, mut out)
+    }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<std.WorldPos, std.SnapshotError> {
+        let x = std.SnapCodec.snap_decode<f64>(bytes, mut cursor)?
+        let y = std.SnapCodec.snap_decode<f64>(bytes, mut cursor)?
+        let z = std.SnapCodec.snap_decode<f64>(bytes, mut cursor)?
+        .Ok(std.WorldPos { x, y, z })
+    }
+}
+impl<T: std.SnapCodec> std.SnapCodec for std.Option<T> {
+    fn snap_encode(v: std.Option<T>, mut out: std.Vec<u8>) {
+        match v {
+            .None => out.push(0u8),
+            .Some(inner) => { out.push(1u8); std.SnapCodec.snap_encode(inner, mut out) },
+        }
+    }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<std.Option<T>, std.SnapshotError> {
+        let start = cursor
+        let tag = snap_read_le(bytes, mut cursor, 1u64)?.to_u8()
+        if tag == 0u8 {
+            .Ok(.None)
+        } else if tag == 1u8 {
+            .Ok(.Some(std.SnapCodec.snap_decode<T>(bytes, mut cursor)?))
+        } else {
+            .Err(std.SnapshotError.InvalidOptionTag { at: start, tag })
+        }
+    }
+}
+impl<T: std.SnapCodec> std.SnapCodec for std.Vec<T> {
+    fn snap_encode(v: std.Vec<T>, mut out: std.Vec<u8>) {
+        let n = v.len()
+        snap_push_le(mut out, n, 8u64)
+        for i in 0u64..n { std.SnapCodec.snap_encode(v[i], mut out) }
+    }
+    fn snap_decode(bytes: [u8], mut cursor: u64) -> std.Result<std.Vec<T>, std.SnapshotError> {
+        let n = snap_read_le(bytes, mut cursor, 8u64)?
+        let out: std.Vec<T> = std.Vec.with_capacity<T>(if n < 1024u64 { n } else { 1024u64 })
+        for _ in 0u64..n { out.push(std.SnapCodec.snap_decode<T>(bytes, mut cursor)?) }
+        .Ok(out)
+    }
+}
+
+/// Helper invoked by derived `@world_coord` code to shift `Option<std.WorldPos>`.
+pub fn std.world_shift_opt_pos(mut opt: std.Option<std.WorldPos>, delta: std.WorldPos) {
+    if opt is .Some(p) {
+        opt = .Some(std.WorldPos.sub(p, delta))
+    }
+}
+
+/// Helper invoked by derived `@world_coord` code to shift `Vec<std.WorldPos>` in place.
+pub fn std.world_shift_vec_pos(mut pts: std.Vec<std.WorldPos>, delta: std.WorldPos) {
+    for i in 0u64..pts.len() {
+        pts[i] = std.WorldPos.sub(pts[i], delta)
+    }
+}
+
+/// Helper invoked by derived `@state` code to compute deterministic BLAKE3 state digest.
+pub fn std.state_hash_bytes(bytes: std.Vec<u8>) -> [u8; 32] {
+    std.hash.blake3(bytes.view_of())
+}
+
+/// ECS Component contract (`@component` or `@derive(std.Component)`):
+/// canonical compile-time JSON schema metadata, stable 64-bit component ID, and canonical binary
+/// snapshot encode/decode.
+@deriver(
+    std.derive_component,
+    outputs: [
+        "default",
+        "impl std.SnapCodec for {T}",
+    ],
+    uses: [
+        std.SnapCodec,
+        std.Result,
+        std.SnapshotError,
+        std.Vec,
+    ],
+)
+pub trait std.Component {
+    fn component_id() -> u64;
+    fn component_schema_json() -> str;
+    fn snapshot_encode(v: Self, mut out: std.Vec<u8>);
+    fn snapshot_decode(bytes: [u8], mut cursor: u64) -> std.Result<Self, std.SnapshotError>;
+}
+
+/// Deterministic simulation state contract (`@state` or `@derive(std.State)`):
+/// canonical JSON schema metadata, canonical binary snapshot/restore, and BLAKE3 `state_hash`.
+@deriver(
+    std.derive_state,
+    outputs: [
+        "default",
+        "impl std.SnapCodec for {T}",
+    ],
+    uses: [
+        std.SnapCodec,
+        std.Result,
+        std.SnapshotError,
+        std.Vec,
+        std.Vec.new,
+        std.state_hash_bytes,
+    ],
+)
+pub trait std.State {
+    fn state_id() -> u64;
+    fn state_schema_json() -> str;
+    fn state_encode(v: Self, mut out: std.Vec<u8>);
+    fn state_decode(bytes: [u8], mut cursor: u64) -> std.Result<Self, std.SnapshotError>;
+    fn state_hash(v: Self) -> [u8; 32];
+}
+
+/// Header attributes for `@derive(std.WorldCoord)`.
+pub struct std.WorldCoordAttrs {
+    pub allow_empty: bool = false,
+}
+
+/// Floating-origin frame-shift contract (`@world_coord` or `@derive(std.WorldCoord)`):
+/// compiler-checked `shift_frame(mut self, delta)` that shifts every `std.WorldPos` field and
+/// statically refuses structs holding an unshifted nested `WorldPos`.
+@deriver(
+    std.derive_world_coord,
+    attrs: std.WorldCoordAttrs,
+    uses: [
+        std.WorldPos,
+        std.WorldPos.shift,
+        std.world_shift_opt_pos,
+        std.world_shift_vec_pos,
+    ],
+)
+pub trait std.WorldCoord {
+    fn shift_frame(mut value: Self, delta: std.WorldPos);
+    fn world_coord_field_count() -> u64;
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time schema, snapshot, and WorldCoord deriver implementations
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn wd_fnv1a_64(text: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let n = text.len()
+    for i in 0u64..n {
+        h = (h ^ text.byte(i).to_u64()) * 0x0000_0100_0000_01b3u64
+    }
+    h
+}
+
+priv fn wd_json_type(s: std.meta.Schema, ty: std.meta.Ty) -> (str, bool) {
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Bool => ("bool", false),
+        std.meta.TyNode.Str => ("str", false),
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.Bool => ("bool", false),
+            std.meta.Scalar.U8 => ("u8", false),
+            std.meta.Scalar.I8 => ("i8", false),
+            std.meta.Scalar.U16 => ("u16", false),
+            std.meta.Scalar.I16 => ("i16", false),
+            std.meta.Scalar.U32 => ("u32", false),
+            std.meta.Scalar.I32 => ("i32", false),
+            std.meta.Scalar.U64 => ("u64", false),
+            std.meta.Scalar.I64 => ("i64", false),
+            std.meta.Scalar.F16 => ("f16", false),
+            std.meta.Scalar.F32 => ("f32", false),
+            std.meta.Scalar.F64 => ("f64", false),
+        },
+        std.meta.TyNode.Array { elem, len } => {
+            let (inner, _) = wd_json_type(s, elem)
+            ("[${inner};${len}]", false)
+        },
+        std.meta.TyNode.Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            if info.path == "std.Option" && args.len() == 1u64 {
+                let (inner, _) = wd_json_type(s, args[0u64])
+                ("Option<${inner}>", true)
+            } else if info.path == "std.Vec" && args.len() == 1u64 {
+                let (inner, _) = wd_json_type(s, args[0u64])
+                ("Vec<${inner}>", false)
+            } else {
+                (info.path.clone(), false)
+            }
+        },
+        _ => ("unknown", false),
+    }
+}
+
+priv fn wd_build_schema_json(s: std.meta.Schema, kind: str, type_path: str, fields: std.Vec<std.meta.Field>) -> (str, u64) {
+    let fjson: str = "["
+    let sig: str = "${kind}:${type_path}:"
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        let (jty, opt) = wd_json_type(s, f.ty)
+        if i > 0u64 { fjson.push(",") }
+        let opt_s = if opt { "true" } else { "false" }
+        fjson.push("{\"name\":\"${f.name}\",\"optional\":${opt_s},\"type\":\"${jty}\"}")
+        sig.push("${f.name}:${jty}:${opt_s};")
+    }
+    fjson.push("]")
+    let cid = wd_fnv1a_64(sig)
+    ("{\"fields\":${fjson},\"id\":${cid},\"kind\":\"${kind}\",\"type\":\"${type_path}\"}", cid)
+}
+
+priv fn wd_build_encode_body(
+    mut b: std.meta.Builder,
+    snap_codec_def: std.meta.Def,
+    fields: std.Vec<std.meta.Field>,
+) -> std.meta.Expr {
+    let stmts: std.Vec<std.meta.Expr> = std.Vec.with_capacity<std.meta.Expr>(fields.len())
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        let recv = std.meta.param(mut b, 0u32)
+        let fval = std.meta.field_expr(mut b, recv, f.name)
+        let out_p = std.meta.param(mut b, 1u32)
+        stmts.push(std.meta.push_expr(
+            mut b,
+            std.meta.ExprNode.Call {
+                callee: snap_codec_def,
+                type_args: [],
+                has_member: true,
+                member: "snap_encode",
+                args: [std.meta.read_arg(fval), std.meta.inout_arg(out_p)],
+            },
+        ))
+    }
+    std.meta.block_stmts(mut b, stmts)
+}
+
+priv fn wd_build_decode_body(
+    mut b: std.meta.Builder,
+    target_def: std.meta.Def,
+    target_ty: std.meta.Ty,
+    snap_codec_def: std.meta.Def,
+    result_def: std.meta.Def,
+    err_def: std.meta.Def,
+    fields: std.Vec<std.meta.Field>,
+) -> std.meta.Expr {
+    let n = fields.len()
+    let inits: std.Vec<std.meta.FieldInit> = std.Vec.with_capacity<std.meta.FieldInit>(n)
+    for i in 0u64..n {
+        let f = fields[i]
+        let vname = std.meta.numbered("__wd_f_", i)
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, vname) })
+    }
+    let constructed = std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.StructInit { ty: target_def, type_args: [], fields: inits },
+    )
+    let err_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: err_def, args: [] })
+    let body: std.meta.Expr = std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.EnumInit {
+            ty: result_def,
+            type_args: [target_ty, err_ty],
+            variant: "Ok",
+            fields: [std.meta.FieldInit { name: "value", value: constructed }],
+        },
+    )
+    for k in 0u64..n {
+        let i = n - 1u64 - k
+        let f = fields[i]
+        let bytes_p = std.meta.param(mut b, 0u32)
+        let cur_p = std.meta.param(mut b, 1u32)
+        let raw_dec = std.meta.push_expr(
+            mut b,
+            std.meta.ExprNode.Call {
+                callee: snap_codec_def,
+                type_args: [f.ty],
+                has_member: true,
+                member: "snap_decode",
+                args: [std.meta.read_arg(bytes_p), std.meta.inout_arg(cur_p)],
+            },
+        )
+        let prop = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: raw_dec })
+        let vname = std.meta.numbered("__wd_f_", i)
+        body = std.meta.let_expr(mut b, vname, f.ty, prop, body)
+    }
+    body
+}
+
+priv fn build_component_or_state_plan(s: std.meta.Schema, is_state: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let kind_label = if is_state { "state" } else { "component" }
+    let info = std.meta.def_info(s, s.target)
+    let fields: std.Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        std.meta.DefShape.Struct { linear: true, .. } => fail std.meta.Refused { field: "", reason: "@${kind_label} does not support linear structs" },
+        _ => fail std.meta.Refused { field: "", reason: "@${kind_label} only supports structs" },
+    }
+    let snap_codec_def = std.meta.declared_use(s, "std.SnapCodec")?;
+    let result_def = std.meta.declared_use(s, "std.Result")?;
+    let err_def = std.meta.declared_use(s, "std.SnapshotError")?;
+    let vec_def = std.meta.declared_use(s, "std.Vec")?;
+
+    let (schema_json, cid) = wd_build_schema_json(s, kind_label, info.path, fields)
+    let b = std.meta.builder(s)
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+
+    let enc_body_1 = wd_build_encode_body(mut b, snap_codec_def, fields)
+    let dec_body_1 = wd_build_decode_body(mut b, s.target, target_ty, snap_codec_def, result_def, err_def, fields)
+    let enc_body_2 = wd_build_encode_body(mut b, snap_codec_def, fields)
+    let dec_body_2 = wd_build_decode_body(mut b, s.target, target_ty, snap_codec_def, result_def, err_def, fields)
+
+    let id_e = std.meta.u64_lit(mut b, cid)
+    let schema_e = std.meta.push_expr(mut b, std.meta.ExprNode.Str { value: schema_json })
+
+    let snap_impl = std.meta.Item.Impl {
+        trait_def: snap_codec_def,
+        self_type: target_ty,
+        fns: [
+            std.meta.ImplFn { name: "snap_encode", overflow: std.meta.OverflowMode.Default, body: enc_body_2 },
+            std.meta.ImplFn { name: "snap_decode", overflow: std.meta.OverflowMode.Default, body: dec_body_2 },
+        ],
+    }
+
+    let main_fns: std.Vec<std.meta.ImplFn> = if is_state {
+        let vec_new = std.meta.declared_use(s, "std.Vec.new")?;
+        let hash_fn = std.meta.declared_use(s, "std.state_hash_bytes")?;
+        let u8_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U8 })
+        let vec_u8_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec_def, args: [u8_ty] })
+        let buf_init = std.meta.push_expr(
+            mut b,
+            std.meta.ExprNode.Call { callee: vec_new, type_args: [u8_ty], has_member: false, member: "", args: [] },
+        )
+        let enc_stmts: std.Vec<std.meta.Expr> = std.Vec.with_capacity<std.meta.Expr>(fields.len())
+        for i in 0u64..fields.len() {
+            let f = fields[i]
+            let recv = std.meta.param(mut b, 0u32)
+            let fval = std.meta.field_expr(mut b, recv, f.name)
+            let buf_loc = std.meta.local(mut b, "__wd_buf")
+            enc_stmts.push(std.meta.push_expr(
+                mut b,
+                std.meta.ExprNode.Call {
+                    callee: snap_codec_def,
+                    type_args: [],
+                    has_member: true,
+                    member: "snap_encode",
+                    args: [std.meta.read_arg(fval), std.meta.inout_arg(buf_loc)],
+                },
+            ))
+        }
+        let buf_tail = std.meta.local(mut b, "__wd_buf")
+        let hash_call = std.meta.push_expr(
+            mut b,
+            std.meta.ExprNode.Call {
+                callee: hash_fn,
+                type_args: [],
+                has_member: false,
+                member: "",
+                args: [std.meta.read_arg(buf_tail)],
+            },
+        )
+        let block = std.meta.block_tail(mut b, enc_stmts, hash_call)
+        let hash_body = std.meta.let_expr(mut b, "__wd_buf", vec_u8_ty, buf_init, block)
+        [
+            std.meta.ImplFn { name: "state_id", overflow: std.meta.OverflowMode.Default, body: id_e },
+            std.meta.ImplFn { name: "state_schema_json", overflow: std.meta.OverflowMode.Default, body: schema_e },
+            std.meta.ImplFn { name: "state_encode", overflow: std.meta.OverflowMode.Default, body: enc_body_1 },
+            std.meta.ImplFn { name: "state_decode", overflow: std.meta.OverflowMode.Default, body: dec_body_1 },
+            std.meta.ImplFn { name: "state_hash", overflow: std.meta.OverflowMode.Default, body: hash_body },
+        ]
+    } else {
+        [
+            std.meta.ImplFn { name: "component_id", overflow: std.meta.OverflowMode.Default, body: id_e },
+            std.meta.ImplFn { name: "component_schema_json", overflow: std.meta.OverflowMode.Default, body: schema_e },
+            std.meta.ImplFn { name: "snapshot_encode", overflow: std.meta.OverflowMode.Default, body: enc_body_1 },
+            std.meta.ImplFn { name: "snapshot_decode", overflow: std.meta.OverflowMode.Default, body: dec_body_1 },
+        ]
+    }
+
+    let main_impl = std.meta.Item.Impl {
+        trait_def: s.trait_def,
+        self_type: target_ty,
+        fns: main_fns,
+    }
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items: [main_impl, snap_impl] }
+}
+
+/// Deriver entry point for `@derive(std.Component)` / `@component`.
+@budget(max_steps: 500000)
+pub fn std.derive_component(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_component_or_state_plan(s, false)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// Deriver entry point for `@derive(std.State)` / `@state`.
+@budget(max_steps: 500000)
+pub fn std.derive_state(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_component_or_state_plan(s, true)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// Recursively checks whether `ty` transitively contains `std.WorldPos` anywhere inside its
+/// structural definition.
+priv fn wd_reaches_world_pos(s: std.meta.Schema, ty: std.meta.Ty, depth: u32) -> bool {
+    if depth >= 16u32 { return false }
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            if info.path == "std.WorldPos" { return true }
+            for a in args {
+                if wd_reaches_world_pos(s, a, depth + 1u32) { return true }
+            }
+            match info.shape {
+                std.meta.DefShape.Struct { fields, .. } => {
+                    for f in fields {
+                        if wd_reaches_world_pos(s, f.ty, depth + 1u32) { return true }
+                    }
+                    false
+                },
+                std.meta.DefShape.Enum { variants, .. } => {
+                    for v in variants {
+                        for f in v.fields {
+                            if wd_reaches_world_pos(s, f.ty, depth + 1u32) { return true }
+                        }
+                    }
+                    false
+                },
+                _ => false,
+            }
+        },
+        std.meta.TyNode.Array { elem, .. } | std.meta.TyNode.Slice { elem } | std.meta.TyNode.View { elem } =>
+            wd_reaches_world_pos(s, elem, depth + 1u32),
+        std.meta.TyNode.Tuple { items } => {
+            for e in items {
+                if wd_reaches_world_pos(s, e, depth + 1u32) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn build_world_coord_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: std.Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        std.meta.DefShape.Struct { linear: true, .. } => fail std.meta.Refused { field: "", reason: "@world_coord does not support linear structs" },
+        _ => fail std.meta.Refused { field: "", reason: "@world_coord only supports structs" },
+    }
+    let allow_empty = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "allow_empty")?;
+    let wp_shift = std.meta.declared_use(s, "std.WorldPos.shift")?;
+    let opt_shift = std.meta.declared_use(s, "std.world_shift_opt_pos")?;
+    let vec_shift = std.meta.declared_use(s, "std.world_shift_vec_pos")?;
+
+    let b = std.meta.builder(s)
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let stmts: std.Vec<std.meta.Expr> = []
+    let shifted_count: u64 = 0u64
+
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        let handled = false
+        match std.meta.ty_node(s, f.ty) {
+            std.meta.TyNode.Named { def, args } => {
+                let finfo = std.meta.def_info(s, def)
+                if finfo.path == "std.WorldPos" {
+                    let self_p = std.meta.param(mut b, 0u32)
+                    let fplace = std.meta.field_expr(mut b, self_p, f.name)
+                    let delta_p = std.meta.param(mut b, 1u32)
+                    stmts.push(std.meta.push_expr(
+                        mut b,
+                        std.meta.ExprNode.Call {
+                            callee: wp_shift,
+                            type_args: [],
+                            has_member: false,
+                            member: "",
+                            args: [std.meta.inout_arg(fplace), std.meta.read_arg(delta_p)],
+                        },
+                    ))
+                    shifted_count += 1u64
+                    handled = true
+                } else if finfo.path == "std.Option" && args.len() == 1u64 {
+                    if std.meta.ty_node(s, args[0u64]) is std.meta.TyNode.Named { def: inner_d, .. }
+                        && std.meta.def_info(s, inner_d).path == "std.WorldPos" {
+                        let self_p = std.meta.param(mut b, 0u32)
+                        let fplace = std.meta.field_expr(mut b, self_p, f.name)
+                        let delta_p = std.meta.param(mut b, 1u32)
+                        stmts.push(std.meta.push_expr(
+                            mut b,
+                            std.meta.ExprNode.Call {
+                                callee: opt_shift,
+                                type_args: [],
+                                has_member: false,
+                                member: "",
+                                args: [std.meta.inout_arg(fplace), std.meta.read_arg(delta_p)],
+                            },
+                        ))
+                        shifted_count += 1u64
+                        handled = true
+                    }
+                } else if finfo.path == "std.Vec" && args.len() == 1u64 {
+                    if std.meta.ty_node(s, args[0u64]) is std.meta.TyNode.Named { def: inner_d, .. }
+                        && std.meta.def_info(s, inner_d).path == "std.WorldPos" {
+                        let self_p = std.meta.param(mut b, 0u32)
+                        let fplace = std.meta.field_expr(mut b, self_p, f.name)
+                        let delta_p = std.meta.param(mut b, 1u32)
+                        stmts.push(std.meta.push_expr(
+                            mut b,
+                            std.meta.ExprNode.Call {
+                                callee: vec_shift,
+                                type_args: [],
+                                has_member: false,
+                                member: "",
+                                args: [std.meta.inout_arg(fplace), std.meta.read_arg(delta_p)],
+                            },
+                        ))
+                        shifted_count += 1u64
+                        handled = true
+                    }
+                } else if std.meta.has_impl(s, f.ty) {
+                    let self_p = std.meta.param(mut b, 0u32)
+                    let fplace = std.meta.field_expr(mut b, self_p, f.name)
+                    let delta_p = std.meta.param(mut b, 1u32)
+                    stmts.push(std.meta.push_expr(
+                        mut b,
+                        std.meta.ExprNode.Call {
+                            callee: s.trait_def,
+                            type_args: [],
+                            has_member: true,
+                            member: "shift_frame",
+                            args: [std.meta.inout_arg(fplace), std.meta.read_arg(delta_p)],
+                        },
+                    ))
+                    shifted_count += 1u64
+                    handled = true
+                }
+            },
+            _ => (),
+        }
+        if !handled && wd_reaches_world_pos(s, f.ty, 0u32) {
+            fail std.meta.Refused {
+                field: f.name.clone(),
+                reason: "@world_coord struct `${info.name}` has field `${f.name}` containing `std.WorldPos` without implementing `std.WorldCoord`; add `@world_coord` on its type",
+            }
+        }
+    }
+
+    if shifted_count == 0u64 && !allow_empty {
+        fail std.meta.Refused {
+            field: "",
+            reason: "@world_coord struct `${info.name}` has no `std.WorldPos` or nested `WorldCoord` fields to shift",
+        }
+    }
+
+    let shift_body = if stmts.len() == 0u64 {
+        std.meta.push_expr(mut b, std.meta.ExprNode.Unit)
+    } else {
+        std.meta.block_stmts(mut b, stmts)
+    }
+    let cnt_body = std.meta.u64_lit(mut b, shifted_count)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "shift_frame", overflow: std.meta.OverflowMode.Default, body: shift_body },
+        std.meta.ImplFn { name: "world_coord_field_count", overflow: std.meta.OverflowMode.Default, body: cnt_body },
+    ])
+}
+
+/// Deriver entry point for `@derive(std.WorldCoord)` / `@world_coord`.
+@budget(max_steps: 500000)
+pub fn std.derive_world_coord(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_world_coord_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

@@ -612,6 +612,7 @@ pub fn service_call(env: Env, mut s: State, r: Request, move t: Target, member: 
         _ => fail missing(at, blood.Construct.DefKind)
     }
     if foreign != (op.symbol is Option.Some) { fail missing(at, blood.Construct.ForeignOpMix) }
+    if s.deterministic { check_deterministic_service(env, t.path, at)? }
     provide_require(env, s, r, t.path, at)?
     let slot = match t.callee {
         blood.Callee.Slot { slot } => slot

@@ -224,7 +224,12 @@ priv const ROOT_LINUX_PIDFD_STATE: u64 = 260
 pub const ROOT_HOT_TBL_BASE: u64 = 264u64;
 pub const ROOT_HOT_TBL_BUMP: u64 = 272u64;
 pub const ROOT_HOT_TBL_FREE: u64 = 280u64;
+/// Venom `SimPool` persistent spin-then-park control page pointer (`u64`, `0` until first native
+/// parallel dispatch, `std/rt/sim_pool.blood`).
+pub const ROOT_SIM_POOL_PAGE: u64 = 288u64;
 pub const ROOT_HOT_DLADDR_FP: u64 = 296u64;
+/// Venom `SimPool` process-wide configured thread count override (`u64`, `0` = auto, `1..=16`).
+pub const ROOT_SIM_POOL_THREADS: u64 = 304u64;
 /// Lazily resolved `ntdll.dll` `NtSetInformationFile` entry point (`std/os/win_fd_table.blood`,
 /// `std/sys/pal/win/fs.blood`), initialized once under `ROOT_WIN_NT_STATE` (`0` when unavailable).
 pub const ROOT_WIN_NT_SET_INFO_FILE: u64 = 312u64;
@@ -434,6 +439,15 @@ pub const TLS_CONT_END: u64 = 336u64;
 /// (`ST_PREEMPT`) on the global root pool page (word 43), or `0` when not attached to a global
 /// pool slot.
 pub const TLS_PREEMPT_PTR: u64 = 344u64;
+/// Venom `SimPool` re-entrancy guard in [[RtTls]] (word 44): `1` while executing inside a
+/// `SimPool` scope or on a `SimPool` worker thread, else `0`.
+pub const TLS_SIM_IN_SCOPE: u64 = 352u64;
+/// Venom `SimPool` scoped thread-count override set by `SimPool.with_threads` (word 45): `0` when
+/// unset, else `1..=16`.
+pub const TLS_SIM_THREADS: u64 = 360u64;
+/// Venom `SimPool` worker index (`0` on the calling thread, `1..15` on persistent pool workers,
+/// word 46).
+pub const TLS_SIM_WORKER_ID: u64 = 368u64;
 /// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
 pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;
 /// The id bits of [[TLS_JOB_ID]] (bits 0..62), and so the largest job id.
@@ -1147,6 +1161,13 @@ pub fn std.rt.set_host_cpu_word(word: u64) { tls_set(TLS_HOST_CPU, word) }
 
 /// Raises trap `kind` (a `TRAP_*` code) at `site`.
 @overflow(trap)
+/// Copies `n` bytes from `src + src_off` to `dst + dst_off` (non-overlapping), exported within
+/// `std` for aligned buffer growth (`std.SoA`) and unaligned `std.Pod` decode.
+@inline
+pub fn rt_copy_bytes(dst: u64, dst_off: u64, src: u64, src_off: u64, n: u64) {
+    rt_memcpy(dst, dst_off, src, src_off, n)
+}
+
 priv fn rt_trap(kind: u8, site: u64) = @intrinsic("rt_trap");
 
 @overflow(trap)

@@ -84,3 +84,130 @@ pub fn parse_objc_extern_attr(tree: Surface, attrs: Vec<SurfaceAttr>) -> ObjcExt
     }
     ObjcExternAttr { binding, rest, attr_lo }
 }
+
+/// Appends a synthetic dotted trait path expression (e.g. `"std.Pod"` or `"Copy"`) into `tree.exprs`
+/// at `span` so `@pod`/`@gpu_layout`/`@component`/`@state`/`@world_coord` desugar into canonical
+/// `@derive(...)` arguments.
+priv fn pe_ext_push_path_expr(mut tree: Surface, path: str, span: TextSpan) -> SurfaceExprId {
+    let parts = path.split(".")
+    let cur: SurfaceExprId = Ordinal.of(tree.exprs.len())
+    tree.exprs.push(SurfaceExpr { span, kind: SurfaceExprKind.Path { name: parts[0u64].clone() } })
+    for i in 1u64..parts.len() {
+        let next: SurfaceExprId = Ordinal.of(tree.exprs.len())
+        tree.exprs.push(SurfaceExpr { span, kind: SurfaceExprKind.Field { base: cur, name: parts[i].clone() } })
+        cur = next
+    }
+    cur
+}
+
+/// Checks whether `@derive(...)` already contains an argument spelling `target` (or `Copy`).
+priv fn pe_ext_derive_has_path(tree: Surface, args: Vec<SurfaceAttrArg>, target: str) -> bool {
+    for arg in args {
+        if arg.key != "" { continue }
+        let idx = arg.value.index()
+        if idx >= tree.exprs.len() { continue }
+        let cur = tree.exprs[idx].kind
+        let spelled: str = match cur {
+            SurfaceExprKind.Path { name } => name.clone(),
+            SurfaceExprKind.Field { base, name } => {
+                let bidx = base.index()
+                if bidx < tree.exprs.len() && tree.exprs[bidx].kind is SurfaceExprKind.Path { name: root } {
+                    "${root}.${name}"
+                } else { "" }
+            }
+            _ => "",
+        }
+        if spelled == target || (target == "Copy" && spelled == "std.Copy") { return true }
+    }
+    false
+}
+
+/// Venom (`compiler/pe_ext`): desugars shorthand struct attributes `@pod`, `@gpu_layout(...)`,
+/// `@component`, `@state`, and `@world_coord` into canonical `@derive(std.Pod | std.GpuLayout |
+/// std.Component | std.State | std.WorldCoord)` (+ `@std.GpuLayout(rule: "...")`) so every
+/// downstream compiler stage (`resolve`, `expand`, `check`, K2, `blood show --expanded`) sees
+/// first-class derives. Leaves non-struct items and all standard Blood attributes untouched.
+pub fn pe_ext_desugar_item_attrs(mut tree: Surface, item_idx: u64) fails { Rejected } {
+    if item_idx >= tree.items.len() { return }
+    let attrs = tree.items[item_idx].attrs.clone()
+    let has_shorthand = for a in attrs {
+        if compiler.pe_ext_shorthand_derive_target(a.path) is .Some { break true }
+    } else { false }
+    if !has_shorthand { return }
+    if !(tree.items[item_idx].kind is SurfaceItemKind.Struct) {
+        for a in attrs {
+            if compiler.pe_ext_shorthand_derive_target(a.path) is .Some {
+                fail parse_gap(a.span.lo, "@${a.path} is only valid on a struct")
+            }
+        }
+        return
+    }
+    let is_linear = tree.items[item_idx].ownership is DeclOwnership.Linear
+    let out_attrs: Vec<SurfaceAttr> = []
+    let derive_idx: Option<u64> = .None
+    let extra_traits: Vec<(str, bool, TextSpan)> = []
+    let gpu_rule_attr: Option<SurfaceAttr> = .None
+
+    for a in attrs {
+        if a.path == "derive" {
+            derive_idx = .Some(out_attrs.len())
+            out_attrs.push(a.clone())
+            continue
+        }
+        if compiler.pe_ext_shorthand_derive_target(a.path) is .Some((trait_path, implies_copy)) {
+            if a.path == "gpu_layout" {
+                let rule = if a.args.len() == 0u64 {
+                    "std430"
+                } else if a.args.len() == 1u64 && a.args[0u64].key == "" {
+                    let eidx = a.args[0u64].value.index()
+                    if eidx >= tree.exprs.len() { fail parse_gap(a.span.lo, "@gpu_layout expects `std140` or `std430`") }
+                    match tree.exprs[eidx].kind {
+                        SurfaceExprKind.Path { name } => name.clone(),
+                        SurfaceExprKind.Lit { spelling } if is_plain_quoted(spelling) => spelling[1u64..(spelling.len - 1u64)].clone(),
+                        _ => fail parse_gap(a.span.lo, "@gpu_layout expects `std140` or `std430`"),
+                    }
+                } else {
+                    fail parse_gap(a.span.lo, "@gpu_layout takes at most one layout rule (`std140` or `std430`)")
+                }
+                if !compiler.pe_ext_gpu_layout_rule_valid(rule) {
+                    fail parse_gap(a.span.lo, "unknown @gpu_layout rule `${rule}`; expected `std140` or `std430`")
+                }
+                let lit_id: SurfaceExprId = Ordinal.of(tree.exprs.len())
+                tree.exprs.push(SurfaceExpr { span: a.span, kind: SurfaceExprKind.Lit { spelling: "\"${rule}\"" } })
+                gpu_rule_attr = .Some(SurfaceAttr {
+                    path: "std.GpuLayout",
+                    args: [SurfaceAttrArg { key: "rule", value: lit_id }],
+                    span: a.span,
+                })
+            } else if a.args.len() != 0u64 {
+                fail parse_gap(a.span.lo, "@${a.path} takes no arguments")
+            }
+            extra_traits.push((trait_path, implies_copy, a.span))
+        } else {
+            out_attrs.push(a.clone())
+        }
+    }
+
+    let target_idx: u64 = match derive_idx {
+        .Some(idx) => idx,
+        .None => {
+            let idx = out_attrs.len()
+            out_attrs.push(SurfaceAttr { path: "derive", args: [], span: extra_traits[0u64].2 })
+            idx
+        }
+    }
+    for (trait_path, implies_copy, sp) in extra_traits {
+        if implies_copy && !is_linear && !pe_ext_derive_has_path(tree, out_attrs[target_idx].args, "Copy") {
+            let copy_expr = pe_ext_push_path_expr(mut tree, "Copy", sp)
+            out_attrs[target_idx].args.push(SurfaceAttrArg { key: "", value: copy_expr })
+        }
+        if !pe_ext_derive_has_path(tree, out_attrs[target_idx].args, trait_path) {
+            let tr_expr = pe_ext_push_path_expr(mut tree, trait_path, sp)
+            out_attrs[target_idx].args.push(SurfaceAttrArg { key: "", value: tr_expr })
+        }
+    }
+    if gpu_rule_attr is .Some(ga) {
+        out_attrs.push(ga)
+    }
+    tree.items[item_idx].attrs = out_attrs
+}

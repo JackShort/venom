@@ -1,0 +1,383 @@
+/// Venom `@pod` (`std.Pod`) and `@gpu_layout(std140|std430)` (`std.GpuLayout`) compile-time
+/// layout verification derives and zero-unsafe byte slice cast helpers.
+///
+/// Shorthand attributes `@pod` and `@gpu_layout(std140)` / `@gpu_layout(std430)` desugar in the
+/// Venom parser (`compiler/syntax/parse/attr.blood`) to `@derive(Copy, std.Pod)` and
+/// `@derive(Copy, std.GpuLayout)` + `@std.GpuLayout(rule: "std140" | "std430")`.
+///
+/// Composes with Venom's `pkg/abi` (`abi.Wgsl` storage-buffer rules) and adds:
+/// - Strict zero-padding-gap, zero-`bool`, zero-pointer/heap-handle verification at compile time.
+/// - Full WebGPU WGSL `std140` uniform buffer rules (16-byte struct align/size, 16-byte nested
+///   struct align, 16-byte array element stride) and `std430` storage buffer rules.
+/// - Zero-copy, zero-`unsafe` `std.pod.slice_as_bytes` / `std.pod.as_bytes` / `std.pod.from_bytes`.
+namespace std;
+
+/// Error returned when decoding a `Pod` value from a byte slice of the wrong length.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.PodError {
+    SizeMismatch { expected: u64, actual: u64 },
+}
+
+/// Plain-Old-Data marker and verified layout contract (`@pod` or `@derive(Copy, std.Pod)`).
+@deriver(std.derive_pod)
+pub trait std.Pod {
+    fn pod_size() -> u64;
+    fn pod_align() -> u64;
+}
+
+/// Header attributes for `@derive(std.GpuLayout)` (`@std.GpuLayout(rule: "std140" | "std430")`).
+pub struct std.GpuLayoutAttrs {
+    pub rule: str = "std430",
+}
+
+/// WebGPU WGSL `std140`/`std430` verified layout contract (`@gpu_layout(std140|std430)` or
+/// `@derive(Copy, std.GpuLayout)`).
+@deriver(std.derive_gpu_layout, attrs: std.GpuLayoutAttrs)
+pub trait std.GpuLayout {
+    fn gpu_size() -> u64;
+    fn gpu_align() -> u64;
+    fn gpu_rule() -> str;
+    fn wgsl_decl() -> str;
+}
+
+@derive(Copy)
+priv struct PodPin<T> { priv inner: T }
+@derive(Copy)
+priv struct PodSlicePin<T> { priv slice: [T] }
+
+priv fn pod_pin_new<T: std.Copy>(v: T) -> PodPin<T> { PodPin<T> { inner: v } }
+priv fn pod_slice_pin_new<T>(s: [T]) -> PodSlicePin<T> { PodSlicePin<T> { slice: s } }
+
+@inline
+priv fn pod_slice_ptr<T: ?Discard>(s: [T]) -> u64 = @intrinsic("rt_slice_ptr");
+@inline
+priv fn pod_u8_slice_ptr(s: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+@inline
+priv fn pod_pin_addr<T: std.Copy>(p: PodPin<T>) -> u64 = @intrinsic("atomic_addr");
+@inline
+priv fn pod_vec_slice_from_parts<T>(owner: std.Vec<T>, addr: u64, len: u64) -> [u8] from owner = @intrinsic("rt_slice_from_parts");
+@inline
+priv fn pod_slice_from_pin<T>(pin: PodSlicePin<T>, addr: u64, len: u64) -> [u8] = @intrinsic("rt_slice_from_parts");
+@inline
+priv fn pod_val_slice_from_pin<T>(pin: PodPin<T>, addr: u64, len: u64) -> [u8] = @intrinsic("rt_slice_from_parts");
+
+/// Zero-copy, zero-`unsafe` reinterpretation of a contiguous `std.Vec<T>` of `std.Pod` values as
+/// a read-only `[u8]` byte slice tied directly to `v`'s borrow lifetime (for direct GPU upload).
+@overflow(trap)
+pub fn std.pod.vec_as_bytes<T: std.Pod + std.Copy>(v: std.Vec<T>) -> [u8] from v {
+    let sz: u64 = std.mem.size_of<T>()
+    let total: u64 = v.len() * sz
+    if total == 0u64 { return [] }
+    let addr: u64 = pod_slice_ptr<T>(v.view_of())
+    pod_vec_slice_from_parts<T>(v, addr, total)
+}
+
+/// Zero-copy, zero-`unsafe` scoped byte view over any contiguous `[T]` slice of `std.Pod` values
+/// (stack arrays, subslices, or `Vec` views), invoking `f` with the raw `[u8]` view.
+@overflow(trap)
+pub fn std.pod.with_slice_bytes<T: std.Pod + std.Copy, R>(xs: [T], f: |[u8]| -> R) -> R {
+    let sz: u64 = std.mem.size_of<T>()
+    let total: u64 = xs.len() * sz
+    if total == 0u64 { return f([]) }
+    let addr: u64 = pod_slice_ptr<T>(xs)
+    let pin = pod_slice_pin_new<T>(xs)
+    let raw: [u8] = pod_slice_from_pin<T>(pin, addr, total)
+    let res = f(raw)
+    let _ = std.u64.black_box(addr)
+    res
+}
+
+/// Zero-copy, zero-`unsafe` scoped byte view over a single `std.Pod` value `v`, invoking `f`
+/// while `v` is pinned on the stack frame.
+@overflow(trap)
+pub fn std.pod.with_bytes<T: std.Pod + std.Copy, R>(v: T, f: |[u8]| -> R) -> R {
+    let sz: u64 = std.mem.size_of<T>()
+    if sz == 0u64 { return f([]) }
+    let pin = pod_pin_new<T>(v)
+    let addr: u64 = pod_pin_addr<T>(pin)
+    let raw: [u8] = pod_val_slice_from_pin<T>(pin, addr, sz)
+    let res = f(raw)
+    let _ = std.u64.black_box(addr)
+    res
+}
+
+/// Zero-`unsafe` owned byte copy of a contiguous `[T]` slice of `std.Pod` values.
+@overflow(trap)
+pub fn std.pod.slice_to_bytes<T: std.Pod + std.Copy>(xs: [T]) -> std.Vec<u8> {
+    std.pod.with_slice_bytes<T, std.Vec<u8>>(xs, |view_b| {
+        let out: std.Vec<u8> = std.Vec.with_capacity<u8>(view_b.len())
+        for i in 0u64..view_b.len() { out.push(view_b[i]) }
+        out
+    })
+}
+
+/// Zero-`unsafe` owned byte copy of a single `std.Pod` value.
+@overflow(trap)
+pub fn std.pod.to_bytes<T: std.Pod + std.Copy>(v: T) -> std.Vec<u8> {
+    std.pod.with_bytes<T, std.Vec<u8>>(v, |view_b| {
+        let out: std.Vec<u8> = std.Vec.with_capacity<u8>(view_b.len())
+        for i in 0u64..view_b.len() { out.push(view_b[i]) }
+        out
+    })
+}
+
+/// Zero-`unsafe` checked reconstruction of a `std.Pod` value from a byte slice (handles both
+/// naturally aligned and unaligned input slices safely).
+@overflow(trap)
+pub fn std.pod.from_bytes<T: std.Pod + std.Copy>(bytes: [u8]) -> std.Result<T, std.PodError> {
+    let sz: u64 = std.mem.size_of<T>()
+    if bytes.len() != sz {
+        return .Err(std.PodError.SizeMismatch { expected: sz, actual: bytes.len() })
+    }
+    let align: u64 = std.mem.align_of<T>()
+    let src: u64 = pod_u8_slice_ptr(bytes)
+    if (src & (align - 1u64)) == 0u64 {
+        return .Ok(std.rt.cell_load_at<T>(src))
+    }
+    let tmp: u64 = std.rt.rt_host_alloc_aligned(sz, if align < 16u64 { 16u64 } else { align })
+    std.rt.rt_copy_bytes(tmp, 0u64, src, 0u64, sz)
+    let val: T = std.rt.cell_load_at<T>(tmp)
+    std.rt.rt_free(tmp)
+    .Ok(val)
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time layout verifier & derivers (`std.derive_pod`, `std.derive_gpu_layout`)
+// ---------------------------------------------------------------------------
+
+priv struct PodMeasure {
+    size: u64,
+    align: u64,
+    wgsl: str,
+    array_stride: u64,
+    is_struct: bool,
+    is_array: bool,
+}
+
+priv fn pod_round_up(n: u64, a: u64) -> u64 {
+    if a <= 1u64 { return n }
+    let mask = a - 1u64
+    (n + mask) & (mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+}
+
+priv fn pod_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv fn pod_scalar_measure(k: std.meta.Scalar, gpu: bool, field: str, label: str) -> PodMeasure fails { std.meta.Refused } {
+    match k {
+        std.meta.Scalar.Bool => fail std.meta.Refused {
+            field: field.clone(),
+            reason: "${label} forbids `bool` field `${field}` (use `u32` instead)",
+        },
+        std.meta.Scalar.U8 => {
+            if gpu { fail std.meta.Refused { field: field.clone(), reason: "${label} forbids `u8` (not WGSL host-shareable; use `u32`)" } }
+            PodMeasure { size: 1u64, align: 1u64, wgsl: "", array_stride: 0u64, is_struct: false, is_array: false }
+        },
+        std.meta.Scalar.I8 => {
+            if gpu { fail std.meta.Refused { field: field.clone(), reason: "${label} forbids `i8` (not WGSL host-shareable; use `i32`)" } }
+            PodMeasure { size: 1u64, align: 1u64, wgsl: "", array_stride: 0u64, is_struct: false, is_array: false }
+        },
+        std.meta.Scalar.U16 => {
+            if gpu { fail std.meta.Refused { field: field.clone(), reason: "${label} forbids `u16` (not WGSL host-shareable; use `u32`)" } }
+            PodMeasure { size: 2u64, align: 2u64, wgsl: "", array_stride: 0u64, is_struct: false, is_array: false }
+        },
+        std.meta.Scalar.I16 => {
+            if gpu { fail std.meta.Refused { field: field.clone(), reason: "${label} forbids `i16` (not WGSL host-shareable; use `i32`)" } }
+            PodMeasure { size: 2u64, align: 2u64, wgsl: "", array_stride: 0u64, is_struct: false, is_array: false }
+        },
+        std.meta.Scalar.U32 => PodMeasure { size: 4u64, align: 4u64, wgsl: "u32", array_stride: 0u64, is_struct: false, is_array: false },
+        std.meta.Scalar.I32 => PodMeasure { size: 4u64, align: 4u64, wgsl: "i32", array_stride: 0u64, is_struct: false, is_array: false },
+        std.meta.Scalar.F32 => PodMeasure { size: 4u64, align: 4u64, wgsl: "f32", array_stride: 0u64, is_struct: false, is_array: false },
+        std.meta.Scalar.F16 => PodMeasure { size: 2u64, align: 2u64, wgsl: "f16", array_stride: 0u64, is_struct: false, is_array: false },
+        std.meta.Scalar.U64 => {
+            if gpu { fail std.meta.Refused { field: field.clone(), reason: "${label} forbids `u64` (not WGSL host-shareable; use `vec2<u32>` or two `u32`s)" } }
+            PodMeasure { size: 8u64, align: 8u64, wgsl: "", array_stride: 0u64, is_struct: false, is_array: false }
+        },
+        std.meta.Scalar.I64 => {
+            if gpu { fail std.meta.Refused { field: field.clone(), reason: "${label} forbids `i64` (not WGSL host-shareable)" } }
+            PodMeasure { size: 8u64, align: 8u64, wgsl: "", array_stride: 0u64, is_struct: false, is_array: false }
+        },
+        std.meta.Scalar.F64 => {
+            if gpu { fail std.meta.Refused { field: field.clone(), reason: "${label} forbids `f64` (not WGSL host-shareable; use `f32` or split hi/lo `f32`)" } }
+            PodMeasure { size: 8u64, align: 8u64, wgsl: "", array_stride: 0u64, is_struct: false, is_array: false }
+        },
+    }
+}
+
+priv fn pod_measure_ty(
+    s: std.meta.Schema,
+    ty: std.meta.Ty,
+    gpu: bool,
+    std140: bool,
+    field: str,
+    label: str,
+    depth: u32,
+) -> PodMeasure fails { std.meta.Refused } {
+    if depth >= 16u32 {
+        fail std.meta.Refused { field: field.clone(), reason: "${label} type nesting exceeds 16 levels" }
+    }
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Bool => fail std.meta.Refused {
+            field: field.clone(),
+            reason: "${label} forbids `bool` field `${field}` (use `u32` instead)",
+        },
+        std.meta.TyNode.Scalar { kind } => pod_scalar_measure(kind, gpu, field, label)?,
+        std.meta.TyNode.Simd { lane, width } => {
+            let lane_m = pod_scalar_measure(lane, gpu, field, label)?;
+            let w: u64 = width.to_u64()
+            if gpu && (w < 2u64 || w > 4u64) {
+                fail std.meta.Refused { field: field.clone(), reason: "${label} requires WGSL vector width 2, 3, or 4 (got ${w})" }
+            }
+            let total: u64 = lane_m.size * w
+            let align: u64 = if gpu {
+                if w == 3u64 { lane_m.size * 4u64 } else { total }
+            } else if w == 2u64 || w == 4u64 || w == 8u64 || w == 16u64 {
+                if total < 16u64 { total } else { 16u64 }
+            } else {
+                lane_m.align
+            }
+            let wgsl_s = if gpu { "vec${w}<${lane_m.wgsl}>" } else { "" }
+            PodMeasure { size: total, align, wgsl: wgsl_s, array_stride: 0u64, is_struct: false, is_array: false }
+        },
+        std.meta.TyNode.Array { elem, len } => {
+            if len == 0u32 {
+                fail std.meta.Refused { field: field.clone(), reason: "${label} forbids zero-length arrays" }
+            }
+            let inner = pod_measure_ty(s, elem, gpu, std140, field, label, depth + 1u32)?;
+            let stride: u64 = pod_round_up(inner.size, inner.align)
+            if stride != inner.size {
+                fail std.meta.Refused { field: field.clone(), reason: "${label} array element has implicit stride padding (${inner.size} -> ${stride})" }
+            }
+            if gpu && std140 && (stride % 16u64) != 0u64 {
+                fail std.meta.Refused {
+                    field: field.clone(),
+                    reason: "@gpu_layout(std140) requires array element stride to be a multiple of 16 bytes (got ${stride}); use `simd<f32, 4>` or a 16-byte struct",
+                }
+            }
+            let wgsl_s = if gpu { "array<${inner.wgsl}, ${len}>" } else { "" }
+            PodMeasure { size: stride * len.to_u64(), align: inner.align, wgsl: wgsl_s, array_stride: stride, is_struct: false, is_array: true }
+        },
+        std.meta.TyNode.Named { def, args } => {
+            if args.len() != 0u64 {
+                fail std.meta.Refused { field: field.clone(), reason: "${label} does not support generic field types" }
+            }
+            let (sz, al, _) = pod_check_struct(s, def, gpu, std140, label, depth + 1u32)?;
+            let info = std.meta.def_info(s, def)
+            PodMeasure { size: sz, align: al, wgsl: info.name.clone(), array_stride: 0u64, is_struct: true, is_array: false }
+        },
+        _ => fail std.meta.Refused {
+            field: field.clone(),
+            reason: "${label} forbids non-POD / heap / reference field `${field}`",
+        },
+    }
+}
+
+priv fn pod_check_struct(
+    s: std.meta.Schema,
+    def: std.meta.Def,
+    gpu: bool,
+    std140: bool,
+    label: str,
+    depth: u32,
+) -> (u64, u64, str) fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, def)
+    let lay = std.meta.layout(s, def)
+    if !(lay.repr is std.meta.Repr.C) {
+        fail std.meta.Refused { field: "", reason: "${label} struct `${info.name}` requires `@repr(C)`" }
+    }
+    let fields: std.Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        std.meta.DefShape.Struct { linear: true, .. } => fail std.meta.Refused { field: "", reason: "${label} does not support linear structs" },
+        _ => fail std.meta.Refused { field: "", reason: "${label} only supports structs" },
+    }
+    if fields.len() == 0u64 {
+        fail std.meta.Refused { field: "", reason: "${label} struct `${info.name}` cannot be empty" }
+    }
+    let off: u64 = 0u64
+    let max_align: u64 = pod_max(1u64, lay.align.to_u64())
+    if gpu && std140 { max_align = pod_max(max_align, 16u64) }
+    let body: str = ""
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        let m = pod_measure_ty(s, f.ty, gpu, std140, f.name, label, depth)?;
+        let fa_explicit: u64 = if i < lay.fields.len() { lay.fields[i].to_u64() } else { 0u64 }
+        let fa: u64 = pod_max(m.align, fa_explicit)
+        if gpu && std140 && m.is_struct && (fa % 16u64) != 0u64 {
+            fail std.meta.Refused {
+                field: f.name.clone(),
+                reason: "@gpu_layout(std140) requires nested struct field `${info.name}.${f.name}` to have 16-byte alignment (got ${fa})",
+            }
+        }
+        let aligned: u64 = pod_round_up(off, fa)
+        if aligned != off {
+            let gap = aligned - off
+            fail std.meta.Refused {
+                field: f.name.clone(),
+                reason: "${label} struct `${info.name}` has ${gap} implicit padding bytes before `${f.name}` (offset ${off} -> ${aligned}); add explicit padding or reorder fields",
+            }
+        }
+        if gpu && depth == 0u32 {
+            body.push("    ${f.name}: ${m.wgsl}, // offset ${aligned}\n")
+        }
+        off = aligned + m.size
+        max_align = pod_max(max_align, fa)
+    }
+    if gpu && std140 { max_align = pod_round_up(max_align, 16u64) }
+    let total: u64 = pod_round_up(off, max_align)
+    if total != off {
+        let tail = total - off
+        fail std.meta.Refused {
+            field: "",
+            reason: "${label} struct `${info.name}` has ${tail} implicit tail padding bytes (end ${off} -> size ${total}); add explicit tail padding",
+        }
+    }
+    let rule_name = if std140 { "std140" } else { "std430" }
+    let decl = if gpu && depth == 0u32 {
+        "// gpu_layout: rule=${rule_name} size=${total} align=${max_align}\nstruct ${info.name} {\n${body}};\n"
+    } else {
+        ""
+    }
+    (total, max_align, decl)
+}
+
+/// Deriver entry point for `@derive(std.Pod)` / `@pod`.
+@budget(max_steps: 500000)
+pub fn std.derive_pod(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let (sz, al, _) = pod_check_struct(s, s.target, false, false, "@pod", 0u32)?;
+        let b = std.meta.builder(s)
+        let sz_e = std.meta.u64_lit(mut b, sz)
+        let al_e = std.meta.u64_lit(mut b, al)
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "pod_size", overflow: std.meta.OverflowMode.Default, body: sz_e },
+            std.meta.ImplFn { name: "pod_align", overflow: std.meta.OverflowMode.Default, body: al_e },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// Deriver entry point for `@derive(std.GpuLayout)` / `@gpu_layout(std140|std430)`.
+@budget(max_steps: 500000)
+pub fn std.derive_gpu_layout(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let rule = std.meta.attr_str(std.meta.def_attrs(s, s.target), "rule", "std430")?;
+        if rule != "std140" && rule != "std430" {
+            fail std.meta.Refused { field: "", reason: "unknown @std.GpuLayout rule `${rule}`; expected \"std140\" or \"std430\"" }
+        }
+        let is_std140 = rule == "std140"
+        let (sz, al, wgsl) = pod_check_struct(s, s.target, true, is_std140, "@gpu_layout(${rule})", 0u32)?;
+        let b = std.meta.builder(s)
+        let sz_e = std.meta.u64_lit(mut b, sz)
+        let al_e = std.meta.u64_lit(mut b, al)
+        let rule_e = std.meta.push_expr(mut b, std.meta.ExprNode.Str { value: rule })
+        let wgsl_e = std.meta.push_expr(mut b, std.meta.ExprNode.Str { value: wgsl })
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "gpu_size", overflow: std.meta.OverflowMode.Default, body: sz_e },
+            std.meta.ImplFn { name: "gpu_align", overflow: std.meta.OverflowMode.Default, body: al_e },
+            std.meta.ImplFn { name: "gpu_rule", overflow: std.meta.OverflowMode.Default, body: rule_e },
+            std.meta.ImplFn { name: "wgsl_decl", overflow: std.meta.OverflowMode.Default, body: wgsl_e },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

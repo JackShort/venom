@@ -1,0 +1,316 @@
+/// Unit & end-to-end checker tests for Venom's `@deterministic` enforcement seam.
+namespace compiler;
+
+priv fn det_hash(n: u64) -> blood.Hash {
+    blood.Hash { a: n, b: 0u64, c: 0u64, d: 0u64 }
+}
+
+priv fn det_parse_resolve_check(
+    src: str,
+    item_idx: u32,
+    names: Vec<(str, blood.Hash)>,
+    sigs_defs: Vec<blood.Hash>,
+    sigs_list: Vec<blood.Sig>,
+    sigs_names: Vec<str>,
+) -> Result<(), str> {
+    let surf = try { blood.parse(src)? } catch { _ => return .Err("parse failed") }
+    let name_map: Map<str, blood.Hash> = Map.new()
+    for (k, v) in names { name_map.insert(k.clone(), v) }
+    let draft = try { blood.resolve.resolve(surf, item_idx, blood.Names { bindings: name_map, by_hash: Map.new(), prelude: Map.new() })? } catch {
+        e => return .Err("resolve failed")
+    }
+    let edges: Vec<Vec<Option<u32>>> = []
+    for _ in 0u64..sigs_defs.len() { edges.push([]) }
+    let slot: Vec<u32> = []
+    for s in draft.def.slots {
+        let found: u32 = 0u32
+        for i in 0u64..sigs_defs.len() {
+            if sigs_defs[i] == s.target { found = i.to_u32(); break }
+        }
+        slot.push(found)
+    }
+    let sigs = blood.Sigs {
+        slot,
+        defs: sigs_defs.clone(),
+        sigs: sigs_list.clone(),
+        edges,
+        names: sigs_names.clone(),
+    }
+    let own = try { blood.check.sig_of_mut(draft.def, mut sigs)? } catch {
+        _ => return .Err("sig failed")
+    }
+    let _ = try {
+        blood.check.check_subject_with_sig(
+            move draft,
+            move sigs,
+            .None,
+            own,
+            "det_test.subject",
+            "det_test.blood",
+            .Some(blood.PackageTrust.User),
+            .None,
+            .None,
+            [],
+            [],
+            .Some("det_test"),
+            [],
+            blood.Vis.Public,
+        )?
+    } catch {
+        blood.Rejected { diags } => {
+            let msg: str = ""
+            for d in diags {
+                for a in d.args {
+                    if a is blood.DiagArg.Word { text } { msg.push(text); msg.push("\n") }
+                }
+            }
+            return .Err(msg)
+        }
+        blood.Unsupported { .. } => return .Err("unsupported")
+    }
+    .Ok(())
+}
+
+priv fn det_service_sig(origin: blood.NominalOrigin, foreign: bool, op_name: str) -> blood.Sig {
+    let op = blood.SigOp {
+        name: op_name.clone(),
+        private: false,
+        params: [],
+        ret: blood.Ordinal.of(0u64),
+        fails: [],
+        symbol: if foreign { .Some(op_name.clone()) } else { .None },
+        target_mask: 255u8,
+    }
+    blood.Sig {
+        hash: det_hash(0u64),
+        generics: [],
+        types: blood.Types { nodes: [blood.TyNode.Int { signed: false, bits: 64u8 }] },
+        node: blood.SigNode.Service { origin, ops: [op], foreign },
+    }
+}
+
+priv fn det_u64_fn_sig(needs: Vec<blood.SlotPath>) -> blood.Sig {
+    blood.Sig {
+        hash: det_hash(0u64),
+        generics: [],
+        types: blood.Types { nodes: [blood.TyNode.Int { signed: false, bits: 64u8 }] },
+        node: blood.SigNode.Fn {
+            params: [],
+            ret: blood.Ordinal.of(0u64),
+            needs: needs.clone(),
+            fails: [],
+            has_requires: false,
+            intrinsic: .None,
+            inline: false,
+            budget: .None,
+            from: [],
+        },
+    }
+}
+
+test "pe_ext_det_check_service and pe_ext_det_check_call enforce capability and std blocklists" {
+    // Forbidden host services & capabilities
+    assert pe_ext_det_check_service("std.sys.Clock", false) is .Some
+    assert pe_ext_det_check_service("std.sys.Random", false) is .Some
+    assert pe_ext_det_check_service("std.sys.Fs", false) is .Some
+    assert pe_ext_det_check_service("std.sys.Net", false) is .Some
+    assert pe_ext_det_check_service("std.sys.Process", false) is .Some
+    assert pe_ext_det_check_service("std.sys.Env", false) is .Some
+    assert pe_ext_det_check_service("std.sys.Stdio", false) is .Some
+    assert pe_ext_det_check_service("std.sys.Host", false) is .Some
+    assert pe_ext_det_check_service("std.sys.Threads", false) is .Some
+    assert pe_ext_det_check_service("std.tasks.Tasks", false) is .Some
+    assert pe_ext_det_check_service("std.tasks.PoolTasks", false) is .Some
+    assert pe_ext_det_check_service("std.os.Libc", false) is .Some
+    assert pe_ext_det_check_service("std.Unsafe", false) is .Some
+    assert pe_ext_det_check_service("app.Clock", false) is .Some
+    assert pe_ext_det_check_service("app.Rng", false) is .Some
+    assert pe_ext_det_check_service("app.NativeFfi", true) is .Some
+
+    // Allowed deterministic services
+    assert pe_ext_det_check_service("std.mem.Arena", false) is .None
+    assert pe_ext_det_check_service("app.SimClock", false) is .None
+    assert pe_ext_det_check_service("app.SimRng", false) is .None
+    assert pe_ext_det_check_service("app.PhysicsDiag", false) is .None
+
+    // Forbidden direct non-deterministic std calls
+    assert pe_ext_det_check_call("std.sync.next_unique_id") is .Some
+    assert pe_ext_det_check_call("std.sync.latch_process_seed") is .Some
+    assert pe_ext_det_check_call("std.rt.monotonic_ns") is .Some
+    assert pe_ext_det_check_call("std.rt.wall_ns") is .Some
+    assert pe_ext_det_check_call("std.time.now_ns") is .Some
+    assert pe_ext_det_check_call("std.time.Instant.now") is .Some
+    assert pe_ext_det_check_call("std.os.exit") is .Some
+    assert pe_ext_det_check_call("std.rand.next_u64") is .Some
+    assert pe_ext_det_check_call("std.tasks.par_map") is .Some
+    assert pe_ext_det_check_call("std.mem.trim_heap") is .Some
+    assert pe_ext_det_check_call("std.perf.steps") is .Some
+
+    // Allowed deterministic std calls (including SimPool and pure math/target queries)
+    assert pe_ext_det_check_call("std.math.sin") is .None
+    assert pe_ext_det_check_call("std.f64.canonicalize_nan") is .None
+    assert pe_ext_det_check_call("std.sync.SimPool.par_ranges") is .None
+    assert pe_ext_det_check_call("std.sync.SimPool.par_chunks_mut") is .None
+    assert pe_ext_det_check_call("std.sync.SimPool.par_disjoint_scatter") is .None
+    assert pe_ext_det_check_call("std.os.target") is .None
+}
+
+test "@deterministic resolves, round-trips through codec without perturbing plain fns, and rejects duplicates/args" {
+    let empty_names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: Map.new() }
+    let s_plain = blood.parse("namespace det_t; fn f(x: u64) -> u64 { x }")?
+    let d_plain = blood.resolve.resolve(s_plain, 0u32, empty_names.clone())?.def
+    assert match d_plain.kind { blood.DefKind.Fn { func } => !func.deterministic, _ => false }
+    let plain_bytes = blood.codec.encode(d_plain)?
+
+    let s_det = blood.parse("namespace det_t; @deterministic fn f(x: u64) -> u64 { x }")?
+    let d_det = blood.resolve.resolve(s_det, 0u32, empty_names.clone())?.def
+    assert match d_det.kind { blood.DefKind.Fn { func } => func.deterministic, _ => false }
+    let det_bytes = blood.codec.encode(d_det)?
+    assert det_bytes != plain_bytes
+    let back = blood.codec.decode(det_bytes.view_of())?
+    assert match back.kind { blood.DefKind.Fn { func } => func.deterministic, _ => false }
+    assert blood.codec.encode(back)? == det_bytes
+
+    let dup_bad = try {
+        let sd = blood.parse("namespace det_t; @deterministic @deterministic fn f() {}")?
+        let _ = blood.resolve.resolve(sd, 0u32, empty_names.clone())?
+        false
+    } catch { _ => true }
+    assert dup_bad
+
+    let arg_bad = try {
+        let sa = blood.parse("namespace det_t; @deterministic(strict) fn f() {}")?
+        let _ = blood.resolve.resolve(sa, 0u32, empty_names)?
+        false
+    } catch { _ => true }
+    assert arg_bad
+}
+
+test "@deterministic checker accepts pure math and SimClock, and rejects Clock/Rng/Fs/Net/Process/Env/FFI/std-calls" {
+    // 1. Pure @deterministic function passes
+    assert det_parse_resolve_check(
+        "namespace det_test; @deterministic fn step(a: f64, b: f64) -> f64 { a * b + 1.0 }",
+        0u32, [], [], [], [],
+    ) is .Ok
+
+    // 2. Deterministic SimClock service passes
+    let h_sim = det_hash(100u64)
+    let sim_sig = det_service_sig(blood.NominalOrigin { a: 1u64, b: 2u64 }, false, "tick")
+    assert det_parse_resolve_check(
+        "namespace det_test; @deterministic fn step() -> u64 needs { SimClock } { SimClock.tick() }",
+        0u32,
+        [("det_test.SimClock", h_sim)],
+        [h_sim],
+        [sim_sig],
+        ["det_test.SimClock"],
+    ) is .Ok
+
+    // 3. Forbidden capabilities (Clock, Rng, Fs, Net, Process, Env) rejected via needs
+    let forbidden: Vec<(str, str)> = [
+        ("Clock", "std.sys.Clock"),
+        ("Rng", "std.sys.Random"),
+        ("Fs", "std.sys.Fs"),
+        ("Net", "std.sys.Net"),
+        ("Process", "std.sys.Process"),
+        ("Env", "std.sys.Env"),
+    ]
+    for i in 0u64..forbidden.len() {
+        let (short_name, full_name) = forbidden[i]
+        let h = det_hash(200u64 + i)
+        let sig = det_service_sig(blood.NominalOrigin { a: 200u64 + i, b: 1u64 }, false, "op")
+        let res = det_parse_resolve_check(
+            "namespace det_test; @deterministic fn bad() -> u64 needs { ${short_name} } { ${short_name}.op() }",
+            0u32,
+            [("det_test.${short_name}", h)],
+            [h],
+            [sig],
+            [full_name.clone()],
+        )
+        match res {
+            .Err(msg) => assert msg.contains("@deterministic forbids"),
+            .Ok(()) => assert false,
+        }
+    }
+
+    // 4. Foreign extern service rejected
+    let h_ffi = det_hash(300u64)
+    let ffi_sig = det_service_sig(blood.NominalOrigin { a: 9u64, b: 9u64 }, true, "c_rand")
+    let ffi_res = det_parse_resolve_check(
+        "namespace det_test; @deterministic fn bad() -> u64 needs { NativeC } { NativeC.c_rand() }",
+        0u32,
+        [("det_test.NativeC", h_ffi)],
+        [h_ffi],
+        [ffi_sig],
+        ["det_test.NativeC"],
+    )
+    match ffi_res {
+        .Err(msg) => assert msg.contains("extern service"),
+        .Ok(()) => assert false,
+    }
+
+    // 5. Direct call to known non-deterministic std function rejected (next_unique_id / monotonic_ns)
+    let h_uid = det_hash(400u64)
+    let uid_sig = det_u64_fn_sig([])
+    let uid_res = det_parse_resolve_check(
+        "namespace det_test; @deterministic fn bad() -> u64 { next_uid() }",
+        0u32,
+        [("det_test.next_uid", h_uid)],
+        [h_uid],
+        [uid_sig],
+        ["std.sync.next_unique_id"],
+    )
+    match uid_res {
+        .Err(msg) => assert msg.contains("@deterministic forbids") && msg.contains("next_unique_id"),
+        .Ok(()) => assert false,
+    }
+
+    // 6. Calling a helper that itself `needs { Clock }` inside `std.deterministic({ => ... })` is rejected
+    let h_det_blk = det_hash(500u64)
+    let det_blk_sig = blood.Sig {
+        hash: det_hash(0u64),
+        generics: [],
+        types: blood.Types {
+            nodes: [
+                blood.TyNode.Int { signed: false, bits: 64u8 },
+                blood.TyNode.Closure {
+                    params: [],
+                    ret: blood.Ordinal.of(0u64),
+                    forwards_fails: false,
+                },
+            ],
+        },
+        node: blood.SigNode.Fn {
+            params: [blood.SigParam { binder: blood.Binder.View, ty: blood.Ordinal.of(1u64) }],
+            ret: blood.Ordinal.of(0u64),
+            needs: [],
+            fails: [],
+            has_requires: false,
+            intrinsic: .None,
+            inline: true,
+            budget: .None,
+            from: [],
+        },
+    }
+    // Pure block inside std.deterministic succeeds
+    assert det_parse_resolve_check(
+        "namespace det_test; fn host() -> u64 { det_run({ => 42u64 }) }",
+        0u32,
+        [("det_test.det_run", h_det_blk)],
+        [h_det_blk],
+        [det_blk_sig.clone()],
+        ["std.deterministic"],
+    ) is .Ok
+    // Non-deterministic call inside std.deterministic is rejected
+    let blk_bad = det_parse_resolve_check(
+        "namespace det_test; fn host() -> u64 { det_run({ => next_uid() }) }",
+        0u32,
+        [("det_test.det_run", h_det_blk), ("det_test.next_uid", h_uid)],
+        [h_det_blk, h_uid],
+        [det_blk_sig, det_u64_fn_sig([])],
+        ["std.deterministic", "std.sync.next_unique_id"],
+    )
+    match blk_bad {
+        .Err(msg) => assert msg.contains("@deterministic forbids"),
+        .Ok(()) => assert false,
+    }
+}

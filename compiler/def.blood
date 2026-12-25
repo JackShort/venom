@@ -81,6 +81,9 @@ pub struct DefFn {
     interpolator: bool = false
     /// `@target_feature(x86: "...")`: optional CPU feature bits (`compiler.TARGET_FEATURE_WORDS`, `0` when absent). Realm-gated to std/compiler; omitted from interface projection.
     target_features: u16 = 0u16
+    /// `@deterministic`: Venom compile-time determinism guarantee (forbids ambient host capabilities,
+    /// `extern service` calls, unstructured task racing, and non-deterministic std/rt calls).
+    deterministic: bool = false
 }
 
 /// One `@target(os = ..)` word and the bit it sets in `DefOpSig.target_mask`, keyed by `std.os.Os`.

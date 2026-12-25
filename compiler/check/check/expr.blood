@@ -153,8 +153,14 @@ priv fn expr_step(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
         | std.meta.ExprNode.Field { .. } | std.meta.ExprNode.Index { .. } | std.meta.ExprNode.Tuple { .. } => aggregate(env, mut s, r)?
         std.meta.ExprNode.Match { .. } => match_expr(env, mut s, r)?
         std.meta.ExprNode.Region { body } => r#region(env, mut s, r, body)?
-        std.meta.ExprNode.Scope { .. } => conc_expr(env, mut s, r)?
-        std.meta.ExprNode.All { .. } | std.meta.ExprNode.Race { .. } | std.meta.ExprNode.Fork { .. } | std.meta.ExprNode.WithTimeout { .. } => conc_expr_guarded(env, mut s, r)?
+        std.meta.ExprNode.Scope { .. } => {
+            if s.deterministic { fail reject(site(r.expr), blood.Code.ServiceWiring, [blood.DiagArg.Word { text: compiler.pe_ext_det_forbid_conc_reason() }]) }
+            conc_expr(env, mut s, r)?
+        }
+        std.meta.ExprNode.All { .. } | std.meta.ExprNode.Race { .. } | std.meta.ExprNode.Fork { .. } | std.meta.ExprNode.WithTimeout { .. } => {
+            if s.deterministic { fail reject(site(r.expr), blood.Code.ServiceWiring, [blood.DiagArg.Word { text: compiler.pe_ext_det_forbid_conc_reason() }]) }
+            conc_expr_guarded(env, mut s, r)?
+        }
         std.meta.ExprNode.Closure { closure } => match expected_fn_ty(mut s, r.ctx.elab)? {
             Option.Some(fn_ty) => call_closure_stored(env, mut s, r, closure, fn_ty)?
             Option.None => fail gap(site(r.expr), blood.Feature.Closure)

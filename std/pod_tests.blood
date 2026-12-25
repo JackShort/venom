@@ -1,0 +1,188 @@
+/// Unit tests for `std.Pod`, `std.GpuLayout` (`std140`/`std430`), and zero-unsafe byte slice casts.
+namespace std.pod_tests;
+
+@repr(C)
+@derive(Copy, std.Eq, std.Pod)
+priv struct VertexPod {
+    px: f32,
+    py: f32,
+    pz: f32,
+    u: f32,
+    v: f32,
+    color: u32,
+}
+
+@repr(C)
+@align(16)
+@derive(Copy, std.Pod, std.GpuLayout)
+@std.GpuLayout(rule: "std140")
+priv struct FrameUniforms140 {
+    camera_pos: simd<f32, 4>,
+    light_dir: simd<f32, 4>,
+    time: f32,
+    dt: f32,
+    frame: u32,
+    _pad0: u32,
+}
+
+@repr(C)
+@derive(Copy, std.Eq, std.Pod, std.GpuLayout)
+@std.GpuLayout(rule: "std430")
+priv struct ParticleSsbo430 {
+    pos: [f32; 3],
+    mass: f32,
+    vel: [f32; 3],
+    flags: u32,
+}
+
+test "std.Pod verifies layout and performs zero-unsafe byte slice cast and round-trip decode" {
+    assert std.Pod.pod_size<VertexPod>() == 24u64
+    assert std.Pod.pod_align<VertexPod>() == 4u64
+    assert std.mem.size_of<VertexPod>() == 24u64
+
+    let v = VertexPod { px: 1.5f32, py: -2.25f32, pz: 3.0f32, u: 0.25f32, v: 0.75f32, color: 0xAABB_CCDDu32 }
+    let bytes = std.pod.to_bytes<VertexPod>(v)
+    assert bytes.len() == 24u64
+    let back = std.pod.from_bytes<VertexPod>(bytes.view_of())
+    assert match back {
+        .Ok(got) => got == v,
+        .Err(_) => false,
+    }
+    let scoped_ok = std.pod.with_bytes<VertexPod, bool>(v, |b| {
+        b.len() == 24u64 && std.pod.from_bytes<VertexPod>(b) == .Ok(v)
+    })
+    assert scoped_ok
+
+    // Zero-copy Vec byte slice cast across multiple elements (zero unsafe)
+    let mesh: Vec<VertexPod> = [
+        v,
+        VertexPod { px: 4.0f32, py: 5.0f32, pz: 6.0f32, u: 0.0f32, v: 1.0f32, color: 0x1122_3344u32 },
+    ]
+    let raw = std.pod.vec_as_bytes<VertexPod>(mesh)
+    assert raw.len() == 48u64
+    let second = std.pod.from_bytes<VertexPod>(raw[24u64..48u64])
+    assert match second {
+        .Ok(got) => got == mesh[1u64],
+        .Err(_) => false,
+    }
+    assert std.pod.with_slice_bytes<VertexPod, bool>(mesh.view_of(), |b| b.len() == 48u64)
+
+    // Wrong byte length cleanly returns Err(SizeMismatch)
+    let bad = std.pod.from_bytes<VertexPod>(raw[0u64..12u64])
+    assert bad == .Err(std.PodError.SizeMismatch { expected: 24u64, actual: 12u64 })
+}
+
+test "std.GpuLayout validates std140 uniform and std430 storage structs and emits WGSL declarations" {
+    assert std.GpuLayout.gpu_size<FrameUniforms140>() == 48u64
+    assert std.GpuLayout.gpu_align<FrameUniforms140>() == 16u64
+    assert std.GpuLayout.gpu_rule<FrameUniforms140>() == "std140"
+    let wgsl140 = std.GpuLayout.wgsl_decl<FrameUniforms140>()
+    assert wgsl140.contains("rule=std140") && wgsl140.contains("camera_pos: vec4<f32>") && wgsl140.contains("size=48")
+
+    assert std.GpuLayout.gpu_size<ParticleSsbo430>() == 32u64
+    assert std.GpuLayout.gpu_align<ParticleSsbo430>() == 4u64
+    assert std.GpuLayout.gpu_rule<ParticleSsbo430>() == "std430"
+    let wgsl430 = std.GpuLayout.wgsl_decl<ParticleSsbo430>()
+    assert wgsl430.contains("rule=std430") && wgsl430.contains("pos: array<f32, 3>") && wgsl430.contains("size=32")
+
+    // Zero-unsafe uniform upload bytes
+    let ubo = FrameUniforms140 {
+        camera_pos: std.simd.f32x4.from_array([1.0f32, 2.0f32, 3.0f32, 1.0f32]),
+        light_dir: std.simd.f32x4.from_array([0.0f32, -1.0f32, 0.0f32, 0.0f32]),
+        time: 12.5f32,
+        dt: 0.016666668f32,
+        frame: 750u32,
+        _pad0: 0u32,
+    }
+    let ubos: Vec<FrameUniforms140> = [ubo]
+    let ubo_bytes = std.pod.vec_as_bytes<FrameUniforms140>(ubos)
+    assert ubo_bytes.len() == 48u64
+    let .Ok(ubo2) = std.pod.from_bytes<FrameUniforms140>(ubo_bytes) else { assert false; return }
+    assert std.simd.f32x4.to_array(ubo2.camera_pos) == [1.0f32, 2.0f32, 3.0f32, 1.0f32]
+    assert ubo2.time == 12.5f32 && ubo2.frame == 750u32
+}
+
+priv fn dummy_pod_schema(
+    move name: str,
+    repr: std.meta.Repr,
+    align: u32,
+    move fields: Vec<std.meta.Field>,
+    move types: Vec<std.meta.TyNode>,
+    move def_attrs: Vec<std.meta.AttrArg>,
+) -> std.meta.Schema {
+    let target = std.meta.DefInfo {
+        name,
+        has_origin: true,
+        shape: std.meta.DefShape.Struct { linear: false, fields },
+        path: "t.S",
+        generic_path: "",
+        type_args: [],
+    }
+    let tr = std.meta.DefInfo {
+        name: "Pod",
+        has_origin: true,
+        shape: std.meta.DefShape.Trait { fns: [] },
+        path: "std.Pod",
+        generic_path: "",
+        type_args: [],
+    }
+    let lay = std.meta.Layout { repr, align, fields: [] }
+    std.meta.Schema {
+        target: std.meta.Def { id: 0u64 },
+        trait_def: std.meta.Def { id: 1u64 },
+        defs: [target, tr],
+        types,
+        implemented: [],
+        uses: [],
+        layouts: [lay],
+        def_attrs: [def_attrs],
+    }
+}
+
+priv fn mk_pod_field(move name: str, ty_id: u64) -> std.meta.Field {
+    std.meta.Field { name: name.clone(), ty: std.meta.Ty { id: ty_id }, born: name, attrs: [], refined: .None }
+}
+
+test "derive_pod and derive_gpu_layout refuse bool, padding gaps, missing @repr(C), and bad std140 array strides" {
+    let bool_s = dummy_pod_schema(
+        "HasBool",
+        std.meta.Repr.C { nopad: false },
+        0u32,
+        [mk_pod_field("flag", 0u64)],
+        [std.meta.TyNode.Bool],
+        [],
+    )
+    assert match std.derive_pod(bool_s) {
+        std.meta.DerivePlan.Refuse { field, reason } => field == "flag" && reason.contains("bool"),
+        _ => false,
+    }
+
+    let gap_s = dummy_pod_schema(
+        "HasGap",
+        std.meta.Repr.C { nopad: false },
+        0u32,
+        [mk_pod_field("a", 0u64), mk_pod_field("b", 1u64)],
+        [std.meta.TyNode.Scalar { kind: std.meta.Scalar.U8 }, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U32 }],
+        [],
+    )
+    assert match std.derive_pod(gap_s) {
+        std.meta.DerivePlan.Refuse { field, reason } => field == "b" && reason.contains("padding bytes"),
+        _ => false,
+    }
+
+    let std140_bad_arr = dummy_pod_schema(
+        "BadArr140",
+        std.meta.Repr.C { nopad: false },
+        16u32,
+        [mk_pod_field("xs", 1u64)],
+        [
+            std.meta.TyNode.Scalar { kind: std.meta.Scalar.F32 },
+            std.meta.TyNode.Array { elem: std.meta.Ty { id: 0u64 }, len: 4u32 },
+        ],
+        [std.meta.AttrArg { key: "rule", value: std.meta.AttrValue.Str { value: "std140" } }],
+    )
+    assert match std.derive_gpu_layout(std140_bad_arr) {
+        std.meta.DerivePlan.Refuse { field, reason } => field == "xs" && reason.contains("multiple of 16 bytes"),
+        _ => false,
+    }
+}

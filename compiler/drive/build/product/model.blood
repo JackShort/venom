@@ -387,10 +387,11 @@ fn build_product_base(disk: blood.drive_core.Disk, inv: CliInvocation, root: str
     if no_fallback {
         bind.Pack.pack(0xFCu8, mut slot_bytes.items)
     }
-    // Append `--fp-strict` behind a 0xFB sentinel outside Sanitizer's 0..=3 tags and prior
-    // sentinels (omitted when false so existing build slots stay byte-identical).
-    if fp_strict {
+    // Append `--fp-strict` behind a 0xFB sentinel + mode byte outside Sanitizer's 0..=3 tags and
+    // prior sentinels (omitted when Off so existing build slots stay byte-identical).
+    if fp_strict.is_strict() {
         bind.Pack.pack(0xFBu8, mut slot_bytes.items)
+        bind.Pack.pack(fp_strict.code(), mut slot_bytes.items)
     }
     let slot = blood_core.digest("b2.drive.artifact-slot.v5", slot_bytes)
     let raw: Vec<u8> = []

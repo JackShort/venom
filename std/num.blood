@@ -1297,6 +1297,28 @@ pub fn std.f32.from_bits(x: u32) -> f32 = @intrinsic("bitcast");
 pub fn std.f64.to_bits(x: f64) -> u64 = @intrinsic("bitcast");
 pub fn std.f64.from_bits(x: u64) -> f64 = @intrinsic("bitcast");
 
+/// Canonical quiet NaN bit patterns (`0x7e00` / `0x7fc0_0000` / `0x7ff8_0000_0000_0000`) used
+/// across Venom's `--fp-strict` deterministic boundaries and snapshot serialization.
+pub const std.f16.CANON_NAN_BITS: u16 = 0x7e00u16;
+pub const std.f32.CANON_NAN_BITS: u32 = 0x7fc0_0000u32;
+pub const std.f64.CANON_NAN_BITS: u64 = 0x7ff8_0000_0000_0000u64;
+
+/// Replaces any NaN bit pattern (signaling, negative, or non-zero payload) with the positive
+/// canonical quiet NaN (`0x7fc0_0000`), leaving every finite, zero (`+0.0`/`-0.0`), and infinite
+/// bit pattern untouched.
+@inline
+pub fn std.f32.canonicalize_nan(x: f32) -> f32 {
+    if x != x { std.f32.from_bits(std.f32.CANON_NAN_BITS) } else { x }
+}
+
+/// Replaces any NaN bit pattern (signaling, negative, or non-zero payload) with the positive
+/// canonical quiet NaN (`0x7ff8_0000_0000_0000`), leaving every finite, zero (`+0.0`/`-0.0`),
+/// and infinite bit pattern untouched.
+@inline
+pub fn std.f64.canonicalize_nan(x: f64) -> f64 {
+    if x != x { std.f64.from_bits(std.f64.CANON_NAN_BITS) } else { x }
+}
+
 /// `f16`'s sign bit and the bits of its infinity, matching `std.f32` and `std.f64`.
 pub const std.f16.SIGN: u16 = 0x8000
 pub const std.f16.INF: u16 = 0x7c00

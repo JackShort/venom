@@ -1,0 +1,176 @@
+/// Unit tests for Venom's `compiler/pe_ext` `@pod`, `@gpu_layout`, `@component`, `@state`,
+/// `@world_coord` validators and parser shorthand attribute desugaring.
+namespace compiler;
+
+test "pe_ext_verify_pod_layout accepts tight @repr(C) structs and rejects bool, heap, and padding gaps" {
+    let ok_fields: Vec<PeFieldSpec> = [
+        PeFieldSpec { name: "pos", ty_name: "[f32; 3]", size: 12u64, align: 4u64 },
+        PeFieldSpec { name: "mass", ty_name: "f32", size: 4u64, align: 4u64 },
+        PeFieldSpec { name: "id", ty_name: "u64", size: 8u64, align: 8u64 },
+    ]
+    let ok = pe_ext_verify_pod_layout("BodyPod", true, 0u64, ok_fields.view_of())
+    assert match ok {
+        .Ok(r) => r.size == 24u64 && r.align == 8u64 && r.offsets == [0u64, 12u64, 16u64],
+        .Err(_) => false,
+    }
+
+    // Missing @repr(C)
+    assert pe_ext_verify_pod_layout("NoRepr", false, 0u64, ok_fields.view_of()) is .Err
+
+    // Inter-field padding gap (u8 followed by u32 -> 3 bytes gap)
+    let gap_fields: Vec<PeFieldSpec> = [
+        PeFieldSpec { name: "tag", ty_name: "u8", size: 1u64, align: 1u64 },
+        PeFieldSpec { name: "val", ty_name: "u32", size: 4u64, align: 4u64 },
+    ]
+    assert match pe_ext_verify_pod_layout("GapPod", true, 0u64, gap_fields.view_of()) {
+        .Err(e) => e.field == "val" && e.reason.contains("3 implicit padding bytes"),
+        .Ok(_) => false,
+    }
+
+    // Tail padding gap (u64 followed by u32 -> 4 bytes tail)
+    let tail_fields: Vec<PeFieldSpec> = [
+        PeFieldSpec { name: "a", ty_name: "u64", size: 8u64, align: 8u64 },
+        PeFieldSpec { name: "b", ty_name: "u32", size: 4u64, align: 4u64 },
+    ]
+    assert match pe_ext_verify_pod_layout("TailPod", true, 0u64, tail_fields.view_of()) {
+        .Err(e) => e.reason.contains("4 implicit tail padding bytes"),
+        .Ok(_) => false,
+    }
+
+    // bool forbidden
+    let bool_fields: Vec<PeFieldSpec> = [
+        PeFieldSpec { name: "flag", ty_name: "bool", size: 1u64, align: 1u64, is_bool: true },
+    ]
+    assert match pe_ext_verify_pod_layout("BoolPod", true, 0u64, bool_fields.view_of()) {
+        .Err(e) => e.field == "flag" && e.reason.contains("bool"),
+        .Ok(_) => false,
+    }
+
+    // heap/ref forbidden
+    let heap_fields: Vec<PeFieldSpec> = [
+        PeFieldSpec { name: "label", ty_name: "str", size: 24u64, align: 8u64, is_heap_or_ref: true },
+    ]
+    assert match pe_ext_verify_pod_layout("HeapPod", true, 0u64, heap_fields.view_of()) {
+        .Err(e) => e.field == "label" && e.reason.contains("non-POD"),
+        .Ok(_) => false,
+    }
+}
+
+test "pe_ext_verify_gpu_layout enforces std140 uniform and std430 storage WGSL rules" {
+    // Valid std140 uniform: two vec4<f32> + 4x f32 = 48 bytes, align 16
+    let ubo_fields: Vec<PeFieldSpec> = [
+        PeFieldSpec { name: "view_pos", ty_name: "simd<f32, 4>", size: 16u64, align: 16u64, wgsl_type: "vec4<f32>" },
+        PeFieldSpec { name: "light_dir", ty_name: "simd<f32, 4>", size: 16u64, align: 16u64, wgsl_type: "vec4<f32>" },
+        PeFieldSpec { name: "time", ty_name: "f32", size: 4u64, align: 4u64, wgsl_type: "f32" },
+        PeFieldSpec { name: "dt", ty_name: "f32", size: 4u64, align: 4u64, wgsl_type: "f32" },
+        PeFieldSpec { name: "frame", ty_name: "u32", size: 4u64, align: 4u64, wgsl_type: "u32" },
+        PeFieldSpec { name: "_pad0", ty_name: "u32", size: 4u64, align: 4u64, wgsl_type: "u32" },
+    ]
+    let ubo = pe_ext_verify_gpu_layout("FrameUniforms", true, GpuLayoutRule.Std140, 16u64, ubo_fields.view_of())
+    assert match ubo {
+        .Ok(r) => r.size == 48u64 && r.align == 16u64 && r.wgsl_decl.contains("rule=std140") && r.wgsl_decl.contains("view_pos: vec4<f32>"),
+        .Err(_) => false,
+    }
+
+    // Invalid std140 array stride (array of f32 has stride 4, not multiple of 16)
+    let bad_arr: Vec<PeFieldSpec> = [
+        PeFieldSpec { name: "weights", ty_name: "[f32; 4]", size: 16u64, align: 4u64, is_array: true, array_stride: 4u64, wgsl_type: "array<f32, 4>" },
+    ]
+    assert match pe_ext_verify_gpu_layout("BadUbo", true, GpuLayoutRule.Std140, 16u64, bad_arr.view_of()) {
+        .Err(e) => e.field == "weights" && e.reason.contains("multiple of 16 bytes"),
+        .Ok(_) => false,
+    }
+    // Same array is valid under std430 storage buffer rules!
+    assert match pe_ext_verify_gpu_layout("OkSsbo", true, GpuLayoutRule.Std430, 0u64, bad_arr.view_of()) {
+        .Ok(r) => r.size == 16u64 && r.align == 4u64 && r.wgsl_decl.contains("rule=std430"),
+        .Err(_) => false,
+    }
+
+    // Invalid std140 nested struct with 8-byte alignment
+    let bad_nested: Vec<PeFieldSpec> = [
+        PeFieldSpec { name: "inner", ty_name: "Small", size: 16u64, align: 8u64, is_nested_struct: true, wgsl_type: "Small" },
+    ]
+    assert match pe_ext_verify_gpu_layout("BadNested", true, GpuLayoutRule.Std140, 16u64, bad_nested.view_of()) {
+        .Err(e) => e.field == "inner" && e.reason.contains("16-byte alignment"),
+        .Ok(_) => false,
+    }
+
+    // Invalid non-WGSL scalar (f64)
+    let f64_fields: Vec<PeFieldSpec> = [
+        PeFieldSpec { name: "x", ty_name: "f64", size: 8u64, align: 8u64, is_gpu_scalar_ok: false },
+    ]
+    assert pe_ext_verify_gpu_layout("DoubleGpu", true, GpuLayoutRule.Std430, 0u64, f64_fields.view_of()) is .Err
+}
+
+test "pe_ext_canonical_schema_json and pe_ext_audit_world_coord produce deterministic schema and reject unhandled WorldPos" {
+    let fields: Vec<PeSchemaField> = [
+        PeSchemaField { name: "pos", json_type: "std.WorldPos", optional: false },
+        PeSchemaField { name: "tag", json_type: "Option<u32>", optional: true },
+    ]
+    let (json1, id1) = pe_ext_canonical_schema_json("component", "world.Transform", fields.view_of())
+    let (json2, id2) = pe_ext_canonical_schema_json("component", "world.Transform", fields.view_of())
+    assert json1 == json2 && id1 == id2 && id1 != 0u64
+    assert json1.contains("\"kind\":\"component\"") && json1.contains("\"type\":\"world.Transform\"")
+    assert json1.contains("\"optional\":true")
+
+    let w_ok: Vec<PeWorldFieldSpec> = [
+        PeWorldFieldSpec { name: "pos", kind: PeWorldFieldKind.DirectWorldPos },
+        PeWorldFieldSpec { name: "vel_x", kind: PeWorldFieldKind.Scalar },
+        PeWorldFieldSpec { name: "anchor", kind: PeWorldFieldKind.OptionWorldPos },
+    ]
+    assert match pe_ext_audit_world_coord("Body", false, w_ok.view_of()) {
+        .Ok(plan) => plan.shifted_fields == ["pos", "anchor"],
+        .Err(_) => false,
+    }
+
+    let w_bad: Vec<PeWorldFieldSpec> = [
+        PeWorldFieldSpec { name: "pos", kind: PeWorldFieldKind.DirectWorldPos },
+        PeWorldFieldSpec { name: "orphan", kind: PeWorldFieldKind.UnhandledWorldPos },
+    ]
+    assert match pe_ext_audit_world_coord("LeakyBody", false, w_bad.view_of()) {
+        .Err(e) => e.field == "orphan" && e.reason.contains("std.WorldPos"),
+        .Ok(_) => false,
+    }
+
+    let w_empty: Vec<PeWorldFieldSpec> = [
+        PeWorldFieldSpec { name: "hp", kind: PeWorldFieldKind.Scalar },
+    ]
+    assert pe_ext_audit_world_coord("NoPos", false, w_empty.view_of()) is .Err
+    assert pe_ext_audit_world_coord("NoPos", true, w_empty.view_of()) is .Ok
+}
+
+test "parser desugars @pod, @gpu_layout(std140|std430), @component, @state, @world_coord on structs" {
+    let s1 = blood.parse("namespace t; @repr(C) @pod @gpu_layout(std140) pub struct Ubo { pub a: f32, pub b: f32, pub c: f32, pub d: f32 }")?
+    assert s1.items.len() == 1u64
+    let attrs1 = s1.items[0u64].attrs
+    let saw_derive = false
+    let saw_gpu_rule = false
+    for a in attrs1 {
+        if a.path == "derive" {
+            let paths = blood.resolve.derive_paths(s1, a)?
+            assert paths.contains("Copy") && paths.contains("std.Pod") && paths.contains("std.GpuLayout")
+            saw_derive = true
+        }
+        if a.path == "std.GpuLayout" {
+            assert a.args.len() == 1u64 && a.args[0u64].key == "rule"
+            saw_gpu_rule = true
+        }
+    }
+    assert saw_derive && saw_gpu_rule
+
+    // Merges into an existing @derive(...) without duplicating @derive
+    let s2 = blood.parse("namespace t; @derive(std.Eq) @component @state @world_coord pub struct Body { pub x: u64 }")?
+    let derive_count: u64 = 0u64
+    for a in s2.items[0u64].attrs {
+        if a.path == "derive" {
+            derive_count += 1u64
+            let paths = blood.resolve.derive_paths(s2, a)?
+            assert paths.contains("std.Eq") && paths.contains("std.Component") && paths.contains("std.State") && paths.contains("std.WorldCoord")
+        }
+    }
+    assert derive_count == 1u64
+
+    // Rejects unknown @gpu_layout rule and non-struct placement
+    assert (try { let _ = blood.parse("namespace t; @gpu_layout(bogus) pub struct X { pub a: u32 }")?; false } catch { _ => true })
+    assert (try { let _ = blood.parse("namespace t; @pod fn f() {}")?; false } catch { _ => true })
+}

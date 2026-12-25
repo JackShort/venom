@@ -1,0 +1,268 @@
+/// Venom (`compiler/pe_ext`) compile-time `@pod` and `@gpu_layout(std140|std430)` layout engine
+/// and struct-shorthand derive registry.
+///
+/// Aligns with Venom's `pkg/abi` (`abi.Wgsl` storage-buffer rules) and extends it with:
+/// - Strict `@pod` verification: `@repr(C)` non-empty struct, zero `bool` fields (recursively),
+///   zero implicit inter-field or tail padding gaps, fixed scalar/SIMD/array/Pod members only.
+/// - Strict `@gpu_layout(std430)` (WGSL `storage`) and `@gpu_layout(std140)` (WGSL `uniform`)
+///   verification:
+///   - Rejects non-host-shareable types (`bool`, `u8`/`i8`/`u16`/`i16`, `u64`/`i64`, `f64`, heap
+///     types, pointers, handles).
+///   - Enforces zero implicit padding gaps (so Blood bytes upload directly to WebGPU buffers via
+///     zero-unsafe byte slice cast with zero uninitialized padding bytes).
+///   - Enforces WGSL `std140` uniform constraints (`struct_align >= 16`, `struct_size % 16 == 0`,
+///     nested struct member alignment `% 16 == 0`, array element stride `% 16 == 0`).
+/// - Emits verified WGSL `struct` declarations matching `pkg/abi/shader_decl.blood`.
+namespace compiler;
+
+/// GPU buffer layout rule selected by `@gpu_layout(std140)` / `@gpu_layout(std430)` or
+/// `@std.GpuLayout(rule: "std140" | "std430")`.
+@derive(std.Eq, std.Show, Copy)
+pub enum GpuLayoutRule {
+    Std140,
+    Std430,
+}
+
+pub fn GpuLayoutRule.from_str(s: str) -> Option<GpuLayoutRule> {
+    match s {
+        "std140" => .Some(GpuLayoutRule.Std140),
+        "std430" => .Some(GpuLayoutRule.Std430),
+        _ => .None,
+    }
+}
+
+pub fn GpuLayoutRule.name(rule: GpuLayoutRule) -> str {
+    match rule {
+        GpuLayoutRule.Std140 => "std140",
+        GpuLayoutRule.Std430 => "std430",
+    }
+}
+
+/// Whether `rule` is a valid `@gpu_layout(...)` rule name (`"std140"` or `"std430"`).
+pub fn pe_ext_gpu_layout_rule_valid(rule: str) -> bool {
+    GpuLayoutRule.from_str(rule) is .Some
+}
+
+/// Shorthand struct attribute desugaring table for Venom engine ergonomics.
+/// Returns `(trait_path, implies_copy)` when `attr_path` is a Venom shorthand struct attribute,
+/// or `None` for all standard Blood attributes.
+pub fn pe_ext_shorthand_derive_target(attr_path: str) -> Option<(str, bool)> {
+    match attr_path {
+        "pod" => .Some(("std.Pod", true)),
+        "gpu_layout" => .Some(("std.GpuLayout", true)),
+        "component" => .Some(("std.Component", false)),
+        "state" => .Some(("std.State", false)),
+        "world_coord" => .Some(("std.WorldCoord", false)),
+        _ => .None,
+    }
+}
+
+/// Abstract field descriptor for compile-time POD / GPU layout checking (used both by compiler
+/// unit tests in `compiler/pe_ext/` and mirrored by `std/pod.blood` derivers).
+@derive(std.Eq, std.Show)
+pub struct PeFieldSpec {
+    pub name: str,
+    pub ty_name: str,
+    pub size: u64,
+    pub align: u64,
+    pub explicit_align: u64 = 0u64,
+    pub is_bool: bool = false,
+    pub is_heap_or_ref: bool = false,
+    pub is_gpu_scalar_ok: bool = true,
+    pub is_nested_struct: bool = false,
+    pub is_array: bool = false,
+    pub array_stride: u64 = 0u64,
+    pub wgsl_type: str = "",
+}
+
+/// Computed layout verdict for a validated POD or GPU struct.
+@derive(std.Eq, std.Show)
+pub struct PeLayoutResult {
+    pub size: u64,
+    pub align: u64,
+    pub offsets: Vec<u64>,
+    pub wgsl_decl: str,
+}
+
+/// Refusal diagnostic from POD or GPU layout verification.
+@derive(std.Eq, std.Show)
+pub struct PeLayoutError {
+    pub field: str,
+    pub reason: str,
+}
+
+priv fn pe_round_up(n: u64, a: u64) -> u64 {
+    if a <= 1u64 { return n }
+    let mask = a - 1u64
+    (n + mask) & (mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+}
+
+priv fn pe_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Verifies strict `@pod` layout invariants:
+/// - `@repr(C)` required, non-empty field list.
+/// - No `bool`, no heap/reference/handle fields.
+/// - Zero inter-field padding gaps and zero tail padding bytes.
+pub fn pe_ext_verify_pod_layout(
+    struct_name: str,
+    is_repr_c: bool,
+    struct_align: u64,
+    fields: [PeFieldSpec],
+) -> Result<PeLayoutResult, PeLayoutError> {
+    if !is_repr_c {
+        return .Err(PeLayoutError {
+            field: "",
+            reason: "@pod struct `${struct_name}` requires `@repr(C)` for deterministic field layout",
+        })
+    }
+    if fields.len() == 0u64 {
+        return .Err(PeLayoutError {
+            field: "",
+            reason: "@pod struct `${struct_name}` cannot be empty",
+        })
+    }
+    let off: u64 = 0u64
+    let max_align: u64 = pe_max_u64(1u64, struct_align)
+    let offsets: Vec<u64> = Vec.with_capacity(fields.len())
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        if f.is_bool {
+            return .Err(PeLayoutError {
+                field: f.name.clone(),
+                reason: "@pod forbids `bool` field `${struct_name}.${f.name}` (arbitrary bytes are not valid booleans; use `u32`)",
+            })
+        }
+        if f.is_heap_or_ref {
+            return .Err(PeLayoutError {
+                field: f.name.clone(),
+                reason: "@pod forbids non-POD/heap/reference field `${struct_name}.${f.name}` (`${f.ty_name}`)",
+            })
+        }
+        let fa = pe_max_u64(f.align, f.explicit_align)
+        if fa == 0u64 || (fa & (fa - 1u64)) != 0u64 {
+            return .Err(PeLayoutError {
+                field: f.name.clone(),
+                reason: "@pod field `${struct_name}.${f.name}` has invalid non-power-of-two alignment ${fa}",
+            })
+        }
+        let aligned = pe_round_up(off, fa)
+        if aligned != off {
+            let gap = aligned - off
+            return .Err(PeLayoutError {
+                field: f.name.clone(),
+                reason: "@pod struct `${struct_name}` has ${gap} implicit padding bytes before `${f.name}` (offset ${off} -> ${aligned}); add explicit padding or reorder fields",
+            })
+        }
+        offsets.push(aligned)
+        off = aligned + f.size
+        max_align = pe_max_u64(max_align, fa)
+    }
+    let total = pe_round_up(off, max_align)
+    if total != off {
+        let tail = total - off
+        return .Err(PeLayoutError {
+            field: "",
+            reason: "@pod struct `${struct_name}` has ${tail} implicit tail padding bytes (end ${off} -> size ${total}); add explicit tail padding field",
+        })
+    }
+    .Ok(PeLayoutResult { size: total, align: max_align, offsets, wgsl_decl: "" })
+}
+
+/// Verifies strict `@gpu_layout(std140|std430)` layout invariants (extending `abi.Wgsl` with
+/// `std140` uniform buffer rules and zero implicit padding gaps) and emits a WGSL `struct`.
+pub fn pe_ext_verify_gpu_layout(
+    struct_name: str,
+    is_repr_c: bool,
+    rule: GpuLayoutRule,
+    struct_align: u64,
+    fields: [PeFieldSpec],
+) -> Result<PeLayoutResult, PeLayoutError> {
+    if !is_repr_c {
+        return .Err(PeLayoutError {
+            field: "",
+            reason: "@gpu_layout(${rule.name()}) struct `${struct_name}` requires `@repr(C)`",
+        })
+    }
+    if fields.len() == 0u64 {
+        return .Err(PeLayoutError {
+            field: "",
+            reason: "@gpu_layout(${rule.name()}) struct `${struct_name}` cannot be empty",
+        })
+    }
+    let is_std140 = rule is GpuLayoutRule.Std140
+    let off: u64 = 0u64
+    let max_align: u64 = pe_max_u64(1u64, struct_align)
+    if is_std140 { max_align = pe_max_u64(max_align, 16u64) }
+    let offsets: Vec<u64> = Vec.with_capacity(fields.len())
+    let decl: str = ""
+    let body: str = ""
+
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        if f.is_bool {
+            return .Err(PeLayoutError {
+                field: f.name.clone(),
+                reason: "@gpu_layout(${rule.name()}) forbids `bool` field `${struct_name}.${f.name}` (not host-shareable in WGSL; use `u32`)",
+            })
+        }
+        if f.is_heap_or_ref || !f.is_gpu_scalar_ok {
+            return .Err(PeLayoutError {
+                field: f.name.clone(),
+                reason: "@gpu_layout(${rule.name()}) forbids non-WGSL host-shareable field `${struct_name}.${f.name}` (`${f.ty_name}`)",
+            })
+        }
+        let fa = pe_max_u64(f.align, f.explicit_align)
+        if is_std140 && f.is_nested_struct && (fa % 16u64) != 0u64 {
+            return .Err(PeLayoutError {
+                field: f.name.clone(),
+                reason: "@gpu_layout(std140) requires nested struct field `${struct_name}.${f.name}` to have 16-byte alignment (got ${fa})",
+            })
+        }
+        if is_std140 && f.is_array && (f.array_stride == 0u64 || (f.array_stride % 16u64) != 0u64) {
+            return .Err(PeLayoutError {
+                field: f.name.clone(),
+                reason: "@gpu_layout(std140) requires array field `${struct_name}.${f.name}` element stride to be a multiple of 16 bytes (got ${f.array_stride}); pack as vec4/simd<f32, 4> or 16-byte struct",
+            })
+        }
+        let req_align = if is_std140 && f.is_nested_struct { pe_round_up(fa, 16u64) } else { fa }
+        let aligned = pe_round_up(off, req_align)
+        if aligned != off {
+            let gap = aligned - off
+            return .Err(PeLayoutError {
+                field: f.name.clone(),
+                reason: "@gpu_layout(${rule.name()}) struct `${struct_name}` has ${gap} implicit padding bytes before `${f.name}` (offset ${off} -> ${aligned}); add explicit padding field",
+            })
+        }
+        offsets.push(aligned)
+        let wty = if f.wgsl_type.len() > 0u64 { f.wgsl_type.clone() } else { f.ty_name.clone() }
+        body.push("    ${f.name}: ${wty}, // offset ${aligned}\n")
+        off = aligned + f.size
+        max_align = pe_max_u64(max_align, req_align)
+    }
+
+    if is_std140 {
+        max_align = pe_round_up(max_align, 16u64)
+    }
+    let total = pe_round_up(off, max_align)
+    if total != off {
+        let tail = total - off
+        return .Err(PeLayoutError {
+            field: "",
+            reason: "@gpu_layout(${rule.name()}) struct `${struct_name}` has ${tail} implicit tail padding bytes (end ${off} -> size ${total}); pad struct size to multiple of ${max_align}",
+        })
+    }
+    if is_std140 && (total % 16u64) != 0u64 {
+        return .Err(PeLayoutError {
+            field: "",
+            reason: "@gpu_layout(std140) requires total struct size of `${struct_name}` to be a multiple of 16 bytes (got ${total})",
+        })
+    }
+
+    decl.push("// gpu_layout: rule=${rule.name()} size=${total} align=${max_align}\n")
+    decl.push("struct ${struct_name} {\n")
+    decl.push(body)
+    decl.push("};\n")
+    .Ok(PeLayoutResult { size: total, align: max_align, offsets, wgsl_decl: decl })
+}

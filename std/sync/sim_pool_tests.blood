@@ -1,0 +1,156 @@
+/// Unit & determinism tests for `std.sync.SimPool` and `std.sync.ColorGraphProof`.
+namespace std.sync;
+
+priv fn hash_f64_slice(xs: [f64]) -> [u8; 32] {
+    let bytes: Vec<u8> = Vec.with_capacity(xs.len() * 8u64)
+    for x in xs {
+        let bits = std.f64.to_bits(x)
+        for s in 0u64..8u64 {
+            bytes.push(((bits >> (s * 8u64)) & 0xFFu64).to_u8())
+        }
+    }
+    std.hash.blake3(bytes.view_of())
+}
+
+test "SimPool par_ranges visits every index once and matches across 1/2/4/8 threads" {
+    let n: u64 = 1024u64
+    let ref_hash: [u8; 32] = [0u8; 32]
+    for tc in [1u64, 2u64, 4u64, 8u64] {
+        let counts: Vec<Atomic<u64>> = Vec.zeroed_atomic_u64(n)
+        let counts_view = counts.view_of()
+        let base_addr = std.rt.atomic_addr<u64>(counts_view[0u64])
+        SimPool.with_threads(tc, || -> () {
+            SimPool.par_ranges(n, 16u64, |lo, hi| {
+                for i in lo..hi {
+                    let _ = std.rt.atomic_fetch_add_at<u64>(base_addr + i * 8u64, 1u64, Ordering.Relaxed)
+                }
+            })
+        })
+        let vals: Vec<f64> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let c = Atomic.load<u64>(counts_view[i], Ordering.Relaxed)
+            assert c == 1u64
+            vals.push(i.to_f64() * 0.125 + c.to_f64())
+        }
+        let h = hash_f64_slice(vals.view_of())
+        if tc == 1u64 {
+            ref_hash = h
+        } else {
+            assert h == ref_hash
+        }
+    }
+}
+
+test "SimPool par_chunks_mut transforms slices deterministically across 1/2/4/8 threads" {
+    let n: u64 = 517u64
+    let ref_hash: [u8; 32] = [0u8; 32]
+    for tc in [1u64, 2u64, 4u64, 8u64] {
+        let data: Vec<f64> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            data.push(i.to_f64() * 0.375 - 10.0)
+        }
+        SimPool.with_threads(tc, || -> () {
+            SimPool.par_chunks_mut<f64>(mut data.slice_mut(0u64, n), 32u64, |chunk_idx, mut chunk| {
+                for j in 0u64..chunk.len() {
+                    let g = (chunk_idx * 32u64 + j).to_f64()
+                    let x = chunk[j]
+                    chunk[j] = x * x + g * 0.25 - 1.5
+                }
+            })
+        })
+        let h = hash_f64_slice(data.view_of())
+        if tc == 1u64 {
+            ref_hash = h
+        } else {
+            assert h == ref_hash
+        }
+    }
+}
+
+test "ColorGraphProof rejects duplicate or out-of-bounds indices and accepts valid colorings" {
+    let dup = ColorGraphProof.verify([[0u32, 3u32, 7u32, 3u32]], 16u64)
+    assert match dup {
+        .Err(v) => v.batch == 0u64 && v.index == 3u32 && v.reason.contains("duplicate"),
+        .Ok(_) => false,
+    }
+
+    let oob = ColorGraphProof.verify([[0u32, 2u32], [1u32, 16u32]], 16u64)
+    assert match oob {
+        .Err(v) => v.batch == 1u64 && v.index == 16u32 && v.reason.contains("out of bounds"),
+        .Ok(_) => false,
+    }
+
+    // Same index appearing in two DIFFERENT color batches is valid (sequential barrier between colors).
+    let ok = ColorGraphProof.verify([[0u32, 2u32, 4u32], [1u32, 2u32, 5u32]], 6u64)
+    assert match ok {
+        .Ok(p) => p.batch_count() == 2u64 && p.batch_len(0u64) == 3u64 && p.target_len() == 6u64,
+        .Err(_) => false,
+    }
+}
+
+test "SimPool par_disjoint_scatter_all produces bit-exact identical output across 1/2/4/8 threads" {
+    let n: u64 = 256u64
+    // 4 disjoint color batches covering all 256 nodes multiple times across colors
+    let b0: Vec<u32> = []
+    let b1: Vec<u32> = []
+    let b2: Vec<u32> = []
+    let b3: Vec<u32> = []
+    for i in 0u64..n {
+        let idx = i.to_u32()
+        let rem = i % 4u64
+        if rem == 0u64 { b0.push(idx); b2.push(((i + 1u64) % n).to_u32()) }
+        else if rem == 1u64 { b1.push(idx); b3.push(((i + 2u64) % n).to_u32()) }
+        else if rem == 2u64 { b2.push(idx); b0.push(((i + 3u64) % n).to_u32()) }
+        else { b3.push(idx); b1.push(((i + 1u64) % n).to_u32()) }
+    }
+    // Check that we construct strictly disjoint batches per color:
+    let c0: Vec<u32> = []
+    let c1: Vec<u32> = []
+    let c2: Vec<u32> = []
+    let c3: Vec<u32> = []
+    for i in 0u64..64u64 {
+        c0.push((i * 4u64).to_u32())
+        c1.push((i * 4u64 + 1u64).to_u32())
+        c2.push((i * 4u64 + 2u64).to_u32())
+        c3.push((i * 4u64 + 3u64).to_u32())
+    }
+    let proof = match ColorGraphProof.verify([c0, c1, c2, c3], n) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return }
+    }
+    let ref_hash: [u8; 32] = [0u8; 32]
+    for tc in [1u64, 2u64, 4u64, 8u64] {
+        let state: Vec<f64> = Vec.with_capacity(n)
+        for i in 0u64..n { state.push(i.to_f64() * 0.5 + 1.0) }
+        let dt: f64 = 1.0 / 60.0
+        SimPool.with_threads(tc, || -> () {
+            for _step in 0u64..8u64 {
+                SimPool.par_disjoint_scatter_all<f64, f64>(mut state.slice_mut(0u64, n), proof, dt, |color, pos, idx, mut v, step_dt| {
+                    let delta = (color.to_f64() + 1.0) * 0.25 + (pos.to_f64() * 0.01) + (idx.to_f64() * 0.001)
+                    v = v + delta * step_dt
+                })
+            }
+        })
+        let h = hash_f64_slice(state.view_of())
+        if tc == 1u64 {
+            ref_hash = h
+        } else {
+            assert h == ref_hash
+        }
+    }
+}
+
+test "SimPool nested re-entrant call runs serially without deadlock" {
+    let total = Atomic.new<u64>(0u64)
+    let total_addr = std.rt.atomic_addr<u64>(total)
+    SimPool.with_threads(4u64, || -> () {
+        SimPool.par_ranges(64u64, 8u64, |lo, hi| {
+            // Re-entrant call inside a SimPool worker must serialize cleanly.
+            assert SimPool.configured_threads() == 1u64
+            SimPool.par_ranges(hi - lo, 2u64, |sub_lo, sub_hi| {
+                let _ = std.rt.atomic_fetch_add_at<u64>(total_addr, sub_hi - sub_lo, Ordering.Relaxed)
+            })
+        })
+    })
+    assert Atomic.load<u64>(total, Ordering.Relaxed) == 64u64
+}

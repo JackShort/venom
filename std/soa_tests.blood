@@ -728,3 +728,90 @@ test "SoA external namespace constructs a generic companion" {
     assert rv.value[0] == 4u64 && rv.tag[0] == 8u64;
     assert rows.get_view(0u64) is Option.Some { value: r } && r.value == 4u64 && r.tag == 8u64;
 }
+
+namespace std.soa_tests.venom;
+
+@derive(Copy, std.Eq, std.SoA)
+priv struct SimdParticle32 {
+    @align(32) x: f64,
+    @align(32) y: f64,
+    @align(32) z: f64,
+    mass: f32,
+}
+
+@derive(Copy, std.Eq, std.SoA)
+@std.SoA(align: 32)
+priv struct HeaderAlignedBody {
+    vx: f64,
+    vy: f64,
+    vz: f64,
+}
+
+@derive(Copy, std.Eq, std.SoA4)
+priv struct WideBody {
+    x: f64,
+    y: f64,
+    z: f64,
+    inv_mass: f64,
+}
+
+test "SoA supports @align(32) fields, @std.SoA(align: 32), and 4-wide Chunk4 views" {
+    let ps = SimdParticle32.SoA.with_capacity(4u64)
+    for i in 0u64..18u64 {
+        let v = i.to_f64()
+        ps.push(SimdParticle32 { x: v, y: v * 2.0, z: v * 3.0, mass: 1.0f32 })
+    }
+    let view = ps.view_of()
+    assert std.soa_slice_is_aligned_32(view.x)
+    assert std.soa_slice_is_aligned_32(view.y)
+    assert std.soa_slice_is_aligned_32(view.z)
+    assert ps.chunks4_len() == 4u64
+    let c0 = ps.chunk4(0u64)
+    assert c0 is Option.Some { value: ch } && ch.x.len == 4u64 && ch.x[3] == 3.0 && ch.y[2] == 4.0
+    assert ps.chunk4(4u64) is Option.None
+
+    // Mutate chunk 1 (lanes 4..8) in place via chunk4_mut
+    if ps.chunk4_mut(1u64) is Option.Some { value: cm } {
+        for lane in 0u64..4u64 { cm.x[lane] = cm.x[lane] + 100.0 }
+    } else { assert false }
+    assert ps.view_of().x[4] == 104.0 && ps.view_of().x[7] == 107.0
+
+    // Header-level @std.SoA(align: 32) aligns all columns even across reserve/push growth
+    let bodies = HeaderAlignedBody.SoA.new()
+    bodies.reserve(10u64)
+    for i in 0u64..32u64 {
+        bodies.push(HeaderAlignedBody { vx: i.to_f64(), vy: 0.0, vz: -1.0 })
+    }
+    let bv = bodies.view_of()
+    assert std.soa_slice_is_aligned_32(bv.vx)
+    assert std.soa_slice_is_aligned_32(bv.vy)
+    assert std.soa_slice_is_aligned_32(bv.vz)
+    assert bodies.chunks4_len() == 8u64
+}
+
+test "SoA4 packs 4-wide 32-byte-aligned AoSoA chunks for SIMD physics/particles" {
+    assert std.mem.align_of<WideBody.Chunk4>() >= 32u64
+    let table = WideBody.SoA4.with_capacity(2u64)
+    assert table.is_empty() && table.chunks_len() == 0u64 && table.len() == 0u64
+    for c in 0u64..6u64 {
+        let base = (c * 4u64).to_f64()
+        table.push_chunk(WideBody.Chunk4 {
+            x: std.SoaLanes4<f64> { lanes: [base, base + 1.0, base + 2.0, base + 3.0] },
+            y: std.SoaLanes4<f64> { lanes: [1.0, 1.0, 1.0, 1.0] },
+            z: std.SoaLanes4<f64> { lanes: [0.0, 0.0, 0.0, 0.0] },
+            inv_mass: std.SoaLanes4<f64> { lanes: [0.5, 0.5, 0.5, 0.5] },
+        })
+    }
+    assert table.chunks_len() == 6u64 && table.len() == 24u64
+    let chunks = table.view_chunks()
+    assert std.soa_slice_is_aligned_32(chunks)
+    assert chunks[5u64].x.lanes[3] == 23.0
+
+    let chunks_m = table.view_chunks_mut()
+    for lane in 0u64..4u64 {
+        chunks_m[0u64].y.lanes[lane] = chunks_m[0u64].y.lanes[lane] + chunks_m[0u64].inv_mass.lanes[lane]
+    }
+    assert table.view_chunks()[0u64].y.lanes[2] == 1.5
+    table.clear()
+    assert table.is_empty()
+}

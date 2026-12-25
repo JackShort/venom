@@ -1126,7 +1126,7 @@ priv fn vec_cast_to_f32_src(m: BirModule, fe: FnEmitter, kind: BirCastKind, src_
     match (kind, m.types[src_ty.to_u64()]) {
         (.IntToFloatSigned, .Scalar { scalar: .I32 }) => .Some((kind, .I32))
         (.IntToFloatUnsigned, .Scalar { scalar: .U32 }) => .Some((kind, .U32))
-        (.FloatExtend, .Scalar { scalar: .F16 }) if !pe_ext_should_canon_nan(fe.monotonic_contracts, fe.fp_strict) => .Some((kind, .F16))
+        (.FloatExtend, .Scalar { scalar: .F16 }) if !pe_ext_should_canon_nan_op(fe.monotonic_contracts, fe.fp_strict, FpCanonOp.Origin) => .Some((kind, .F16))
         _ => .None
     }
 }

@@ -271,7 +271,7 @@ priv fn emit_lane_fma(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: Opti
             emit_ir3(mut out, fe, ", ~0 ~1, ~0 ~2)\n", n, ctx.vt, bv, cv)
         }
     }
-    let res = if pe_ext_should_canon_nan(fe.monotonic_contracts, fe.fp_strict) && ctx.parts.float { emit_canon_nan_vec(mut out, mut fe, ctx.parts.scalar, ctx.parts.width, "%lfma_$n") } else { "%lfma_$n" }
+    let res = if pe_ext_should_canon_nan_op(fe.monotonic_contracts, fe.fp_strict, FpCanonOp.Arith) && ctx.parts.float { emit_canon_nan_vec(mut out, mut fe, ctx.parts.scalar, ctx.parts.width, "%lfma_$n") } else { "%lfma_$n" }
     bind_lane_vec(mut out, fe, d, ctx.vt, res, ctx.al)
 }
 
@@ -308,7 +308,7 @@ priv fn emit_lane_reduce_add(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, ds
             let last = ctx.w - 1
             let el = "%lra_e_${n}_$last"
             emit_ir3(mut out, fe, "  ~0 = extractelement ~1 ~2, i32 ~n\n", last, el, ctx.vt, vv)
-            if pe_ext_should_canon_nan(fe.monotonic_contracts, fe.fp_strict) {
+            if pe_ext_should_canon_nan_op(fe.monotonic_contracts, fe.fp_strict, FpCanonOp.Arith) {
                 let raw = "%lra_raw_${n}"
                 emit_scalar_fadd(mut out, mut fe, ctx.parts.scalar, acc, el, raw)
                 emit_canon_nan(mut out, mut fe, ctx.parts.scalar, dreg, raw)?

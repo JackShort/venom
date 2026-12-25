@@ -1,0 +1,15 @@
+/// Venom deterministic simulation boundary helpers.
+///
+/// Use `@deterministic` on functions/methods or `std.deterministic({ => ... })` inline blocks
+/// to statically enforce at compile time that no ambient host capability (`Clock`, `Rng`/`Random`,
+/// `Fs`, `Net`, `Process`, `Env`, `Stdio`, `Threads`, `PoolTasks`, `Libc`, `extern service`) or
+/// non-deterministic std/rt call (`std.sync.next_unique_id`, `std.time.now*`, `std.os.*`, etc.)
+/// can execute inside the deterministic region.
+namespace std;
+
+/// Evaluates `body` inside a compile-time `@deterministic`-checked block with zero runtime cost.
+/// Calls inside `body` are statically verified by Venom's `compiler/pe_ext` determinism checker.
+@inline(always)
+pub fn std.deterministic<R>(body: || -> R) -> R {
+    body()
+}

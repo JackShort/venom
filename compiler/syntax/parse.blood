@@ -551,6 +551,7 @@ priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScrat
                 tree.items[i].ns = current.clone()
                 tree.items[i].head = head
                 tree.items[i].ownership = ownership
+                pe_ext_desugar_item_attrs(mut tree, i)?
             } catch { Rejected { diags } => fail parse_eof_unclosed(c, diags) }
             continue
         };

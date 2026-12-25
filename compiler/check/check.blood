@@ -161,6 +161,54 @@ pub struct State {
     recovered_diags: Vec<blood.Diag> = []
     /// Caller stack `Option<Ei>` error slots recorded per concrete-failing callback actual.
     cb_fail_slots: Vec<CallbackFailEntry> = []
+    /// Venom (`compiler/pe_ext`): inside a `@deterministic`-marked function (inherited by nested closures).
+    deterministic: bool = false
+}
+
+/// Venom (`compiler/pe_ext`): verify that a service or layer path `path` is legal inside `@deterministic`.
+pub fn check_deterministic_service(env: Env, path: blood.SlotPath, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    let name = provide_row_name(env, path)
+    let sig = nominal_sig_view(env, path, at)?
+    match sig.node {
+        blood.SigNode.Service { origin, foreign, .. } => {
+            if compiler.pe_ext_det_check_service(name, foreign) is Option.Some(reason) {
+                fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Word { text: reason }])
+            }
+            if blood.service_cap(origin, foreign) != 0u32 {
+                let label = if name != "" { "`$name`" } else { "ambient host capability" }
+                fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Word { text: "@deterministic forbids non-deterministic capability ($label)" }])
+            }
+        }
+        blood.SigNode.Layer { services, needs, .. } => {
+            if compiler.pe_ext_det_check_service(name, false) is Option.Some(reason) {
+                fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Word { text: reason }])
+            }
+            for svc in services {
+                check_deterministic_service(env, rebase(env, path, svc, at)?, at)?
+            }
+            for need in needs {
+                check_deterministic_service(env, need_path(env, path, need, at)?, at)?
+            }
+        }
+        _ => {
+            if compiler.pe_ext_det_check_service(name, false) is Option.Some(reason) {
+                fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Word { text: reason }])
+            }
+        }
+    }
+}
+
+/// Venom (`compiler/pe_ext`): verify a direct function call inside `@deterministic`.
+pub fn check_deterministic_fn_call(env: Env, t: Target, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    let name = provide_row_name(env, t.path)
+    if compiler.pe_ext_det_check_call(name) is Option.Some(reason) {
+        fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Word { text: reason }])
+    }
+    if t.sig.node is blood.SigNode.Fn { needs, .. } {
+        for p in needs {
+            check_deterministic_service(env, need_path(env, t.path, p, at)?, at)?
+        }
+    }
 }
 
 /// A body's builder before checking: the unit type at 0, no locals, the default overflow mode.

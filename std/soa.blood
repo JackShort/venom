@@ -30,8 +30,99 @@
 /// allocation (since `std.Vec<T>` aligns to `alignof(T)`).
 namespace std;
 
+/// Header attributes for `@derive(std.SoA)`:
+/// - `align`: column buffer alignment in bytes (`0` = natural alignment, `32` = 32-byte aligned
+///   SIMD columns allocated via `std.rt.buf_alloc_exact_buf_aligned`). Individual fields may also
+///   specify `@align(32)` to opt specific columns into 32-byte alignment.
+pub struct std.SoaAttrs {
+    pub align: u32 = 0u32,
+}
+
+/// 32-byte aligned 4-wide SIMD lane block for packed AoSoA (`@derive(std.SoA4)`).
+/// Every `std.Vec<{T}.Chunk4>` whose fields use `std.SoaLanes4<F>` inherits `>= 32`-byte ABI
+/// alignment so Blood's buffer allocator keeps every allocation and growth 32-byte aligned.
+@repr(C)
+@align(32)
+@derive(Copy, std.Eq, std.Show)
+pub struct std.SoaLanes4<T> {
+    pub lanes: [T; 4],
+}
+
+priv fn soa_buf_from_parts<T: ?Discard>(data: u64, len: u64, cap: u64) -> buf<T> = @intrinsic("rt_buf_from_parts");
+priv fn soa_slice_ptr<T: ?Discard>(s: [T]) -> u64 = @intrinsic("rt_slice_ptr");
+priv fn soa_buf_drop_from<T: ?Discard>(move b: buf<T>, start: u64) = @intrinsic("buf_drop_from");
+
+/// Returns `true` when `s` is empty, executing in the BIR VM, or backed by a 32-byte-aligned
+/// address (`ptr % 32 == 0`).
+@inline
+pub fn std.soa_slice_is_aligned_32<T: ?Discard>(s: [T]) -> bool {
+    if s.len == 0u64 || std.perf.steps() != 0u64 { return true }
+    (soa_slice_ptr<T>(s) & 31u64) == 0u64
+}
+
+/// Allocates an empty `std.Vec<T>` backed by a 32-byte-aligned buffer of capacity `cap`.
+@overflow(trap)
+pub fn std.soa_vec_with_capacity_32<T: ?Discard>(cap: u64) -> std.Vec<T> {
+    if cap == 0u64 { return std.Vec.new<T>() }
+    if std.perf.steps() != 0u64 { return std.Vec.with_capacity<T>(cap) }
+    let sz: u64 = std.mem.size_of<T>()
+    if sz == 0u64 { return std.Vec.with_capacity<T>(cap) }
+    let ptr: u64 = std.rt.buf_alloc_exact_buf_aligned(cap, sz, 32u64, 0u64)
+    std.Vec<T> { items: soa_buf_from_parts<T>(ptr, 0u64, cap) }
+}
+
+/// Ensures `v` has room for at least `additional` more elements in a 32-byte-aligned backing
+/// buffer, reallocating through `std.rt.buf_alloc_exact_buf_aligned(..., 32)` when growing or
+/// upgrading an unaligned buffer.
+@overflow(trap)
+pub fn std.soa_vec_reserve_32<T: ?Discard>(mut v: std.Vec<T>, additional: u64) {
+    if additional == 0u64 { return }
+    if std.perf.steps() != 0u64 { v.reserve(additional); return }
+    let sz: u64 = std.mem.size_of<T>()
+    if sz == 0u64 { v.reserve(additional); return }
+    let len: u64 = v.len()
+    let cap: u64 = v.cap()
+    let needed: u64 = len + additional
+    if cap >= needed && (len == 0u64 || (soa_slice_ptr<T>(v.view_of()) & 31u64) == 0u64) {
+        if cap > 0u64 {
+            // Check raw buffer base alignment when len == 0 too via Vec header pointer.
+            let hdr: u64 = vec_hdr_addr<T>(v)
+            let data: u64 = if std.os.target_os() == 3u8 {
+                std.rt.cell_load_at<u32>(hdr).to_u64()
+            } else {
+                std.rt.cell_load_at<u64>(hdr)
+            }
+            if data != 0u64 && (data & 31u64) == 0u64 { return }
+        }
+    }
+    let doubled: u64 = if cap < 4u64 { 8u64 } else { cap * 2u64 }
+    let new_cap: u64 = if needed > doubled { needed } else { doubled }
+    let fresh: u64 = std.rt.buf_alloc_exact_buf_aligned(new_cap, sz, 32u64, 0u64)
+    if len > 0u64 {
+        let old_ptr: u64 = soa_slice_ptr<T>(v.view_of())
+        std.rt.rt_copy_bytes(fresh, 0u64, old_ptr, 0u64, len * sz)
+    }
+    let old_buf: buf<T> = move v.items
+    v.items = soa_buf_from_parts<T>(fresh, len, new_cap)
+    soa_buf_drop_from<T>(move old_buf, len)
+}
+
+/// Appends `x` to `v` while preserving 32-byte backing alignment across all buffer growths.
+@overflow(trap)
+pub fn std.soa_vec_push_32<T: ?Discard>(mut v: std.Vec<T>, move x: T) {
+    if std.perf.steps() == 0u64 {
+        let len: u64 = v.len()
+        let cap: u64 = v.cap()
+        if len >= cap || (len > 0u64 && (soa_slice_ptr<T>(v.view_of()) & 31u64) != 0u64) {
+            std.soa_vec_reserve_32<T>(mut v, 1u64)
+        }
+    }
+    v.push(move x)
+}
+
 @deriver(
     std.derive_soa,
+    attrs: std.SoaAttrs,
     outputs: [
         "struct {T}.SoA",
         "struct {T}.SoA.View",
@@ -54,6 +145,10 @@ namespace std;
         "fn {T}.SoA.iter",
         "fn {T}.SoA.Iter.next",
         "impl std.Default for {T}.SoA",
+        "struct {T}.SoA.Chunk4",
+        "fn {T}.SoA.chunks4_len",
+        "fn {T}.SoA.chunk4",
+        "fn {T}.SoA.chunk4_mut",
     ],
     forward_derives: ["{T}.SoA"],
     uses: [
@@ -73,9 +168,50 @@ namespace std;
         std.Option,
         std.NotFound,
         std.Default,
+        std.soa_vec_with_capacity_32,
+        std.soa_vec_reserve_32,
+        std.soa_vec_push_32,
     ],
 )
 pub trait std.SoA {}
+
+/// Packed 32-byte-aligned 4-wide AoSoA companion derive (`@derive(std.SoA4)`).
+///
+/// For a non-empty, non-linear struct `T`, emits:
+/// - `struct {T}.Chunk4`: one `pub std.SoaLanes4<F>` (32-byte aligned `[F; 4]`) per field.
+/// - `struct {T}.SoA4`: `priv chunks: std.Vec<{T}.Chunk4>` (every chunk allocation 32-byte aligned).
+/// - Operations `new`, `with_capacity`, `chunks_len`, `len`, `is_empty`, `push_chunk`, `clear`,
+///   `view_chunks`, `view_chunks_mut`, and `impl std.Default for {T}.SoA4`.
+@deriver(
+    std.derive_soa4,
+    outputs: [
+        "struct {T}.Chunk4",
+        "struct {T}.SoA4",
+        "fn {T}.SoA4.new",
+        "fn {T}.SoA4.with_capacity",
+        "fn {T}.SoA4.chunks_len",
+        "fn {T}.SoA4.len",
+        "fn {T}.SoA4.is_empty",
+        "fn {T}.SoA4.push_chunk",
+        "fn {T}.SoA4.clear",
+        "fn {T}.SoA4.view_chunks",
+        "fn {T}.SoA4.view_chunks_mut",
+        "impl std.Default for {T}.SoA4",
+    ],
+    uses: [
+        std.SoaLanes4,
+        std.Vec,
+        std.Vec.new,
+        std.Vec.with_capacity,
+        std.Vec.len,
+        std.Vec.push,
+        std.Vec.clear,
+        std.Vec.view_of,
+        std.Vec.slice_mut,
+        std.Default,
+    ],
+)
+pub trait std.SoA4 {}
 
 priv struct SoaUses {
     vec: std.meta.Def,
@@ -94,6 +230,9 @@ priv struct SoaUses {
     option: std.meta.Def,
     not_found: std.meta.Def,
     default_tr: std.meta.Def,
+    vec_with_cap_32: std.meta.Def,
+    vec_reserve_32: std.meta.Def,
+    vec_push_32: std.meta.Def,
 }
 
 priv struct SoaTypes {
@@ -102,11 +241,13 @@ priv struct SoaTypes {
     view_def: std.meta.Def,
     ref_def: std.meta.Def,
     iter_def: std.meta.Def,
+    chunk4_def: std.meta.Def,
     new_def: std.meta.Def,
     len_def: std.meta.Def,
     target_ty: std.meta.Ty,
     view_ty: std.meta.Ty,
     ref_ty: std.meta.Ty,
+    chunk4_ty: std.meta.Ty,
     u64_ty: std.meta.Ty,
 }
 
@@ -128,6 +269,9 @@ priv fn load_uses(s: std.meta.Schema) -> SoaUses fails { std.meta.Refused } {
         option: std.meta.declared_use(s, "std.Option")?,
         not_found: std.meta.declared_use(s, "std.NotFound")?,
         default_tr: std.meta.declared_use(s, "std.Default")?,
+        vec_with_cap_32: std.meta.declared_use(s, "std.soa_vec_with_capacity_32")?,
+        vec_reserve_32: std.meta.declared_use(s, "std.soa_vec_reserve_32")?,
+        vec_push_32: std.meta.declared_use(s, "std.soa_vec_push_32")?,
     }
 }
 
@@ -330,13 +474,15 @@ priv fn build_with_capacity_body(
     u: SoaUses,
     ts: SoaTypes,
     fields: std.Vec<std.meta.Field>,
+    col_aligns: std.Vec<u32>,
 ) -> std.meta.Expr {
     let n: u64 = fields.len();
     let inits: std.Vec<std.meta.FieldInit> = std.Vec.with_capacity<std.meta.FieldInit>(n);
     for i: u64 in 0..n {
         let f: std.meta.Field = fields[i];
         let cap: std.meta.Expr = std.meta.param(mut b, 0u32);
-        let val: std.meta.Expr = call_fn(mut b, u.vec_with_capacity, [f.ty], [std.meta.read_arg(cap)]);
+        let fn_def: std.meta.Def = if i < col_aligns.len() && col_aligns[i] == 32u32 { u.vec_with_cap_32 } else { u.vec_with_capacity };
+        let val: std.meta.Expr = call_fn(mut b, fn_def, [f.ty], [std.meta.read_arg(cap)]);
         inits.push(std.meta.FieldInit { name: f.name.clone(), value: val });
     }
     std.meta.push_expr(
@@ -347,6 +493,24 @@ priv fn build_with_capacity_body(
             fields: inits,
         },
     )
+}
+
+priv fn build_reserve_body(
+    mut b: std.meta.Builder,
+    u: SoaUses,
+    fields: std.Vec<std.meta.Field>,
+    col_aligns: std.Vec<u32>,
+) -> std.meta.Expr {
+    let n: u64 = fields.len();
+    let stmts: std.Vec<std.meta.Expr> = std.Vec.with_capacity<std.meta.Expr>(n);
+    for i: u64 in 0..n {
+        let f: std.meta.Field = fields[i];
+        let col: std.meta.Expr = col_field(mut b, 0u32, f.name);
+        let arg: std.meta.Expr = std.meta.param(mut b, 1u32);
+        let fn_def: std.meta.Def = if i < col_aligns.len() && col_aligns[i] == 32u32 { u.vec_reserve_32 } else { u.vec_reserve };
+        stmts.push(call_fn(mut b, fn_def, [f.ty], [std.meta.inout_arg(col), std.meta.read_arg(arg)]));
+    }
+    std.meta.block_stmts(mut b, stmts)
 }
 
 priv fn build_for_each_col(
@@ -376,6 +540,7 @@ priv fn build_push_body(
     u: SoaUses,
     ts: SoaTypes,
     fields: std.Vec<std.meta.Field>,
+    col_aligns: std.Vec<u32>,
 ) -> std.meta.Expr {
     let n: u64 = fields.len();
     let pfields: std.Vec<std.meta.PatField> = std.Vec.with_capacity<std.meta.PatField>(n);
@@ -387,7 +552,8 @@ priv fn build_push_body(
         pfields.push(std.meta.PatField { name: f.name.clone(), pat: bind });
         let col: std.meta.Expr = col_field(mut b, 0u32, f.name);
         let val: std.meta.Expr = std.meta.local(mut b, vname);
-        stmts.push(call_fn(mut b, u.vec_push, [f.ty], [std.meta.inout_arg(col), move_arg(val)]));
+        let fn_def: std.meta.Def = if i < col_aligns.len() && col_aligns[i] == 32u32 { u.vec_push_32 } else { u.vec_push };
+        stmts.push(call_fn(mut b, fn_def, [f.ty], [std.meta.inout_arg(col), move_arg(val)]));
     }
     let pat: std.meta.Pat = std.meta.push_pat(
         mut b,
@@ -731,7 +897,7 @@ priv fn build_iter_next_body(
     std.meta.if_expr(mut b, cond, none_e, step)
 }
 
-priv fn validate_target(s: std.meta.Schema) -> (str, std.Vec<std.meta.Field>) fails { std.meta.Refused } {
+priv fn validate_target(s: std.meta.Schema) -> (str, std.Vec<std.meta.Field>, std.Vec<u32>) fails { std.meta.Refused } {
     let info: std.meta.DefInfo = std.meta.def_info(s, s.target);
     if info.name.len == 0u64 {
         fail std.meta.Refused { field: "", reason: "SoA expects a named struct" }
@@ -752,21 +918,91 @@ priv fn validate_target(s: std.meta.Schema) -> (str, std.Vec<std.meta.Field>) fa
     if n == 0u64 {
         fail std.meta.Refused { field: "", reason: "SoA requires a struct with at least one field" }
     }
-    let lay: std.meta.Layout = std.meta.layout(s, s.target);
-    for i: u64 in 0..n {
-        let f: std.meta.Field = fields[i];
-        if i < lay.fields.len() && lay.fields[i] != 0u32 {
-            fail std.meta.Refused {
-                field: f.name.clone(),
-                reason: "SoA does not support fields with @align",
-            }
+    let hdr_align_i64: i64 = std.meta.attr_int(std.meta.def_attrs(s, s.target), "align", 0i64)?;
+    if hdr_align_i64 != 0i64 && hdr_align_i64 != 32i64 {
+        fail std.meta.Refused {
+            field: "",
+            reason: "@std.SoA(align: ...) supports only 0 (natural) or 32 (32-byte SIMD column alignment)",
         }
     }
-    (info.name, fields)
+    let hdr_align: u32 = hdr_align_i64.to_u32();
+    let lay: std.meta.Layout = std.meta.layout(s, s.target);
+    let col_aligns: std.Vec<u32> = std.Vec.with_capacity<u32>(n);
+    for i: u64 in 0..n {
+        let f: std.meta.Field = fields[i];
+        let fa: u32 = if i < lay.fields.len() { lay.fields[i] } else { 0u32 };
+        if fa != 0u32 && fa != 32u32 {
+            fail std.meta.Refused {
+                field: f.name.clone(),
+                reason: "SoA only supports natural alignment or @align(32) on fields",
+            }
+        }
+        col_aligns.push(if fa == 32u32 || hdr_align == 32u32 { 32u32 } else { 0u32 });
+    }
+    (info.name, fields, col_aligns)
+}
+
+priv fn build_chunks4_len_body(mut b: std.meta.Builder, ts: SoaTypes) -> std.meta.Expr {
+    let n_val: std.meta.Expr = build_len_call(mut b, ts);
+    let four: std.meta.Expr = std.meta.u64_lit(mut b, 4u64);
+    std.meta.bin(mut b, std.meta.BinOp.Div, n_val, four)
+}
+
+priv fn build_chunk4_body(
+    mut b: std.meta.Builder,
+    u: SoaUses,
+    ts: SoaTypes,
+    fields: std.Vec<std.meta.Field>,
+    is_mut: bool,
+) -> std.meta.Expr {
+    let n: u64 = fields.len();
+    let len_val: std.meta.Expr = build_len_call(mut b, ts);
+    let idx_p: std.meta.Expr = std.meta.param(mut b, 1u32);
+    let four_a: std.meta.Expr = std.meta.u64_lit(mut b, 4u64);
+    let base_val: std.meta.Expr = std.meta.bin(mut b, std.meta.BinOp.Mul, idx_p, four_a);
+    let base_l1: std.meta.Expr = std.meta.local(mut b, "__soa_lo");
+    let four_b: std.meta.Expr = std.meta.u64_lit(mut b, 4u64);
+    let end_val: std.meta.Expr = std.meta.bin(mut b, std.meta.BinOp.Add, base_l1, four_b);
+    let end_cmp: std.meta.Expr = std.meta.local(mut b, "__soa_hi");
+    let len_cmp: std.meta.Expr = std.meta.local(mut b, "__soa_n");
+    let oob: std.meta.Expr = std.meta.bin(mut b, std.meta.BinOp.Gt, end_cmp, len_cmp);
+    let none_e: std.meta.Expr = opt_none_expr(mut b, u, ts.chunk4_ty);
+    let inits: std.Vec<std.meta.FieldInit> = std.Vec.with_capacity<std.meta.FieldInit>(n);
+    for i: u64 in 0..n {
+        let f: std.meta.Field = fields[i];
+        let col: std.meta.Expr = col_field(mut b, 0u32, f.name);
+        let lo_e: std.meta.Expr = std.meta.local(mut b, "__soa_lo");
+        let hi_e: std.meta.Expr = std.meta.local(mut b, "__soa_hi");
+        let sl: std.meta.Expr = if is_mut {
+            call_fn(
+                mut b,
+                u.vec_slice_mut,
+                [f.ty],
+                [std.meta.inout_arg(col), std.meta.read_arg(lo_e), std.meta.read_arg(hi_e)],
+            )
+        } else {
+            let full: std.meta.Expr = call_fn(mut b, u.vec_view_of, [f.ty], [std.meta.read_arg(col)]);
+            std.meta.push_expr(mut b, std.meta.ExprNode.ByteSlice { base: full, start: lo_e, end: hi_e })
+        };
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: sl });
+    }
+    let chunk_e: std.meta.Expr = std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.StructInit {
+            ty: ts.chunk4_def,
+            type_args: std.Vec.new<std.meta.Ty>(),
+            fields: inits,
+        },
+    );
+    let some_e: std.meta.Expr = opt_some_expr(mut b, u, ts.chunk4_ty, chunk_e);
+    let branch: std.meta.Expr = std.meta.if_expr(mut b, oob, none_e, some_e);
+    let with_hi: std.meta.Expr = std.meta.let_expr(mut b, "__soa_hi", ts.u64_ty, end_val, branch);
+    let with_lo: std.meta.Expr = std.meta.let_expr(mut b, "__soa_lo", ts.u64_ty, base_val, with_hi);
+    std.meta.let_expr(mut b, "__soa_n", ts.u64_ty, len_val, with_lo)
 }
 
 priv fn build_soa_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
-    let (target_name, fields): (str, std.Vec<std.meta.Field>) = validate_target(s)?;
+    let (target_name, fields, col_aligns): (str, std.Vec<std.meta.Field>, std.Vec<u32>) = validate_target(s)?;
     let u: SoaUses = load_uses(s)?;
     let b: std.meta.Builder = std.meta.builder(s);
     let soa_name: str = target_name.concat(".SoA");
@@ -778,10 +1014,12 @@ priv fn build_soa_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let view_name: str = soa_name.concat(".View");
     let ref_name: str = soa_name.concat(".Ref");
     let iter_name: str = soa_name.concat(".Iter");
+    let chunk4_name: str = soa_name.concat(".Chunk4");
     let soa_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0u64 });
     let view_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 1u64 });
     let ref_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 2u64 });
     let iter_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 3u64 });
+    let chunk4_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 21u64 });
     let opt_target_ty: std.meta.Ty = std.meta.push_ty(
         mut b,
         std.meta.TyNode.Named { def: u.option, args: [target_ty] },
@@ -789,6 +1027,10 @@ priv fn build_soa_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let opt_ref_ty: std.meta.Ty = std.meta.push_ty(
         mut b,
         std.meta.TyNode.Named { def: u.option, args: [ref_ty] },
+    );
+    let opt_chunk4_ty: std.meta.Ty = std.meta.push_ty(
+        mut b,
+        std.meta.TyNode.Named { def: u.option, args: [chunk4_ty] },
     );
     let u64_ty: std.meta.Ty = std.meta.u64_ty(mut b);
     let bool_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Bool);
@@ -799,15 +1041,17 @@ priv fn build_soa_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         view_def: std.meta.emitted_def(1u64),
         ref_def: std.meta.emitted_def(2u64),
         iter_def: std.meta.emitted_def(3u64),
+        chunk4_def: std.meta.emitted_def(21u64),
         new_def: std.meta.emitted_def(4u64),
         len_def: std.meta.emitted_def(6u64),
         target_ty,
         view_ty,
         ref_ty,
+        chunk4_ty,
         u64_ty,
     };
 
-    let items: std.Vec<std.meta.Item> = std.Vec.with_capacity<std.meta.Item>(21u64);
+    let items: std.Vec<std.meta.Item> = std.Vec.with_capacity<std.meta.Item>(25u64);
     items.push(build_struct(mut b, u, soa_name, fields));
     items.push(build_projected_struct(mut b, move view_name, fields, true));
     items.push(build_projected_struct(mut b, move ref_name, fields, false));
@@ -816,7 +1060,7 @@ priv fn build_soa_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
     let new_body: std.meta.Expr = build_new_body(mut b, ts);
     items.push(fn_item(method_name(soa_name, "new"), std.Vec.new<std.meta.ParamSig>(), soa_ty, new_body));
 
-    let wc_body: std.meta.Expr = build_with_capacity_body(mut b, u, ts, fields);
+    let wc_body: std.meta.Expr = build_with_capacity_body(mut b, u, ts, fields, col_aligns);
     items.push(fn_item(
         method_name(soa_name, "with_capacity"),
         [param_sig("cap", u64_ty, std.meta.Convention.Read)],
@@ -840,7 +1084,7 @@ priv fn build_soa_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         empty_body,
     ));
 
-    let res_body: std.meta.Expr = build_for_each_col(mut b, u.vec_reserve, fields, true);
+    let res_body: std.meta.Expr = build_reserve_body(mut b, u, fields, col_aligns);
     items.push(fn_item(
         method_name(soa_name, "reserve"),
         [
@@ -851,7 +1095,7 @@ priv fn build_soa_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         res_body,
     ));
 
-    let push_body: std.meta.Expr = build_push_body(mut b, u, ts, fields);
+    let push_body: std.meta.Expr = build_push_body(mut b, u, ts, fields, col_aligns);
     items.push(fn_item(
         method_name(soa_name, "push"),
         [
@@ -967,6 +1211,35 @@ priv fn build_soa_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
         fns: [std.meta.ImplFn { name: "default", overflow: std.meta.OverflowMode.Default, body: dflt_body }],
     });
 
+    items.push(build_projected_struct(mut b, move chunk4_name, fields, true));
+    let c4_len_body: std.meta.Expr = build_chunks4_len_body(mut b, ts);
+    items.push(fn_item(
+        method_name(soa_name, "chunks4_len"),
+        [param_sig("s", soa_ty, std.meta.Convention.Read)],
+        u64_ty,
+        c4_len_body,
+    ));
+    let c4_body: std.meta.Expr = build_chunk4_body(mut b, u, ts, fields, false);
+    items.push(fn_item(
+        method_name(soa_name, "chunk4"),
+        [
+            param_sig("s", soa_ty, std.meta.Convention.Read),
+            param_sig("chunk_idx", u64_ty, std.meta.Convention.Read),
+        ],
+        opt_chunk4_ty,
+        c4_body,
+    ));
+    let c4m_body: std.meta.Expr = build_chunk4_body(mut b, u, ts, fields, true);
+    items.push(fn_item(
+        method_name(soa_name, "chunk4_mut"),
+        [
+            param_sig("s", soa_ty, std.meta.Convention.Inout),
+            param_sig("chunk_idx", u64_ty, std.meta.Convention.Read),
+        ],
+        opt_chunk4_ty,
+        c4m_body,
+    ));
+
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
 }
 
@@ -975,6 +1248,142 @@ priv fn build_soa_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 pub fn std.derive_soa(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {
         build_soa_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn build_soa4_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info: std.meta.DefInfo = std.meta.def_info(s, s.target);
+    if info.name.len == 0u64 {
+        fail std.meta.Refused { field: "", reason: "SoA4 expects a named struct" }
+    }
+    let fields: std.Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        std.meta.DefShape.Struct { linear: true, .. } => {
+            fail std.meta.Refused { field: "", reason: "SoA4 does not support linear structs" }
+        },
+        _ => fail std.meta.Refused { field: "", reason: "SoA4 only supports structs" },
+    };
+    if fields.len() == 0u64 {
+        fail std.meta.Refused { field: "", reason: "SoA4 requires a struct with at least one field" }
+    }
+    let lanes4_def = std.meta.declared_use(s, "std.SoaLanes4")?;
+    let vec_def = std.meta.declared_use(s, "std.Vec")?;
+    let vec_new = std.meta.declared_use(s, "std.Vec.new")?;
+    let vec_wc = std.meta.declared_use(s, "std.Vec.with_capacity")?;
+    let vec_len = std.meta.declared_use(s, "std.Vec.len")?;
+    let vec_push = std.meta.declared_use(s, "std.Vec.push")?;
+    let vec_clear = std.meta.declared_use(s, "std.Vec.clear")?;
+    let vec_view = std.meta.declared_use(s, "std.Vec.view_of")?;
+    let vec_slice_mut = std.meta.declared_use(s, "std.Vec.slice_mut")?;
+    let default_tr = std.meta.declared_use(s, "std.Default")?;
+
+    let b = std.meta.builder(s);
+    let chunk_name = info.name.concat(".Chunk4");
+    let soa4_name = info.name.concat(".SoA4");
+    let chunk_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0u64 });
+    let soa4_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 1u64 });
+    let chunk_slice_ty = std.meta.push_ty(mut b, std.meta.TyNode.Slice { elem: chunk_ty });
+    let u64_ty = std.meta.u64_ty(mut b);
+    let bool_ty = std.meta.push_ty(mut b, std.meta.TyNode.Bool);
+    let unit_ty = std.meta.push_ty(mut b, std.meta.TyNode.Unit);
+
+    let chunk_fields: std.Vec<std.meta.StructField> = std.Vec.with_capacity<std.meta.StructField>(fields.len());
+    for i: u64 in 0..fields.len() {
+        let f = fields[i];
+        let l4_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: lanes4_def, args: [f.ty] });
+        chunk_fields.push(std.meta.StructField { name: f.name.clone(), ty: l4_ty });
+    }
+    let chunks_vec_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec_def, args: [chunk_ty] });
+    let chunks_dflt = call_fn(mut b, vec_new, [chunk_ty], std.Vec.new<std.meta.CallArg>());
+    let soa4_def = std.meta.emitted_def(1u64);
+    let new_def = std.meta.emitted_def(2u64);
+
+    let items: std.Vec<std.meta.Item> = std.Vec.with_capacity<std.meta.Item>(12u64);
+    items.push(std.meta.Item.Struct { name: chunk_name, fields: chunk_fields });
+    items.push(std.meta.Item.Struct {
+        name: soa4_name.clone(),
+        fields: [std.meta.StructField { name: "chunks", ty: chunks_vec_ty, private: true, default: std.Option.Some { value: chunks_dflt } }],
+    });
+
+    // new
+    let new_body = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: soa4_def, type_args: [], fields: [] });
+    items.push(fn_item(method_name(soa4_name, "new"), [], soa4_ty, new_body));
+
+    // with_capacity
+    let cap_p = std.meta.param(mut b, 0u32);
+    let wc_chunks = call_fn(mut b, vec_wc, [chunk_ty], [std.meta.read_arg(cap_p)]);
+    let wc_body = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit {
+        ty: soa4_def, type_args: [], fields: [std.meta.FieldInit { name: "chunks", value: wc_chunks }],
+    });
+    items.push(fn_item(method_name(soa4_name, "with_capacity"), [param_sig("cap_chunks", u64_ty, std.meta.Convention.Read)], soa4_ty, wc_body));
+
+    // chunks_len
+    let cl_col = col_field(mut b, 0u32, "chunks");
+    let cl_body = call_fn(mut b, vec_len, [chunk_ty], [std.meta.read_arg(cl_col)]);
+    items.push(fn_item(method_name(soa4_name, "chunks_len"), [param_sig("s", soa4_ty, std.meta.Convention.Read)], u64_ty, cl_body));
+
+    // len = chunks.len() * 4
+    let l_col = col_field(mut b, 0u32, "chunks");
+    let l_cnt = call_fn(mut b, vec_len, [chunk_ty], [std.meta.read_arg(l_col)]);
+    let l_four = std.meta.u64_lit(mut b, 4u64);
+    let len_body = std.meta.bin(mut b, std.meta.BinOp.Mul, l_cnt, l_four);
+    items.push(fn_item(method_name(soa4_name, "len"), [param_sig("s", soa4_ty, std.meta.Convention.Read)], u64_ty, len_body));
+
+    // is_empty
+    let e_col = col_field(mut b, 0u32, "chunks");
+    let e_cnt = call_fn(mut b, vec_len, [chunk_ty], [std.meta.read_arg(e_col)]);
+    let e_zero = std.meta.u64_lit(mut b, 0u64);
+    let empty_body = std.meta.bin(mut b, std.meta.BinOp.Eq, e_cnt, e_zero);
+    items.push(fn_item(method_name(soa4_name, "is_empty"), [param_sig("s", soa4_ty, std.meta.Convention.Read)], bool_ty, empty_body));
+
+    // push_chunk
+    let p_col = col_field(mut b, 0u32, "chunks");
+    let p_arg = std.meta.param(mut b, 1u32);
+    let p_moved = std.meta.push_expr(mut b, std.meta.ExprNode.Move { value: p_arg });
+    let push_body = call_fn(mut b, vec_push, [chunk_ty], [std.meta.inout_arg(p_col), move_arg(p_moved)]);
+    items.push(fn_item(
+        method_name(soa4_name, "push_chunk"),
+        [param_sig("s", soa4_ty, std.meta.Convention.Inout), param_sig("chunk", chunk_ty, std.meta.Convention.Move)],
+        unit_ty,
+        push_body,
+    ));
+
+    // clear
+    let clr_col = col_field(mut b, 0u32, "chunks");
+    let clr_body = call_fn(mut b, vec_clear, [chunk_ty], [std.meta.inout_arg(clr_col)]);
+    items.push(fn_item(method_name(soa4_name, "clear"), [param_sig("s", soa4_ty, std.meta.Convention.Inout)], unit_ty, clr_body));
+
+    // view_chunks
+    let v_col = col_field(mut b, 0u32, "chunks");
+    let v_body = call_fn(mut b, vec_view, [chunk_ty], [std.meta.read_arg(v_col)]);
+    items.push(fn_item(method_name(soa4_name, "view_chunks"), [param_sig("s", soa4_ty, std.meta.Convention.Read)], chunk_slice_ty, v_body));
+
+    // view_chunks_mut
+    let vm_col = col_field(mut b, 0u32, "chunks");
+    let vm_col2 = col_field(mut b, 0u32, "chunks");
+    let vm_zero = std.meta.u64_lit(mut b, 0u64);
+    let vm_len = call_fn(mut b, vec_len, [chunk_ty], [std.meta.read_arg(vm_col2)]);
+    let vm_body = call_fn(mut b, vec_slice_mut, [chunk_ty], [std.meta.inout_arg(vm_col), std.meta.read_arg(vm_zero), std.meta.read_arg(vm_len)]);
+    items.push(fn_item(method_name(soa4_name, "view_chunks_mut"), [param_sig("s", soa4_ty, std.meta.Convention.Inout)], chunk_slice_ty, vm_body));
+
+    // impl Default
+    let dflt_body = call_fn(mut b, new_def, [], []);
+    items.push(std.meta.Item.Impl {
+        trait_def: default_tr,
+        self_type: soa4_ty,
+        fns: [std.meta.ImplFn { name: "default", overflow: std.meta.OverflowMode.Default, body: dflt_body }],
+    });
+
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+/// Deriver entry point for `@derive(std.SoA4)`.
+@budget(max_steps: 500000)
+pub fn std.derive_soa4(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_soa4_plan(s)?
     } catch {
         std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
     }

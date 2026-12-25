@@ -1,16 +1,17 @@
 /// Venom (`compiler/pe_ext`) strict IEEE-754 floating-point determinism extension seam.
 ///
 /// Kept isolated under `compiler/pe_ext/` so upstream `anomalyco/blood` merges stay clean while
-/// adding deterministic simulation guarantees for `--fp-strict`:
-/// - `FpStrictMode.Strict` stamps `"denormal-fp-math"="ieee,ieee"` onto function attribute groups
-///   alongside Blood's existing `"unsafe-fp-math"="false"` / `-ffp-contract=off` defaults.
-/// - Enables cross-architecture canonical quiet NaN lowering (`emit_canon_nan` /
-///   `emit_canon_nan_vec`) outside comptime so x86-64 (`0xfff8...`), ARM64, Wasm32, and the BIR
-///   VM produce identical NaN bit patterns (`0x7ff8_0000_0000_0000` / `0x7fc0_0000` / `0x7e00`).
-/// - Isolates shard, object, emitter, and finished-build cache keys (`fp=strict`) from default
-///   builds while preserving default (`FpStrictMode.Off`) emitted IR byte-for-byte.
-/// - Runs a fail-closed LLVM IR audit (`pe_ext_audit_fp_strict_ir`) rejecting any fast-math flags,
-///   `@llvm.fmuladd.*` / `@llvm.fma.*` calls, unsafe FP attributes, or missing IEEE denormal mode.
+/// adding deterministic simulation guarantees for `--fp-strict[=strict|full-nan]`:
+/// - `FpStrictMode.Strict` (default `--fp-strict`): stamps `"denormal-fp-math"="ieee,ieee"` onto
+///   function attribute groups alongside Blood's existing `"unsafe-fp-math"="false"` /
+///   `-ffp-contract=off` defaults, runs the fail-closed LLVM IR audit rejecting fast-math flags and
+///   `@llvm.fma`/`@llvm.fmuladd`, and canonicalizes NaNs at NaN-origin / payload-changing ops
+///   (`fdiv`, `frem`, `sqrt`/math unary, `fpext`/`fptrunc`) so normal `fadd`/`fsub`/`fmul` inner
+///   loops run at ~1.0x Clang `-O3` speed.
+/// - `FpStrictMode.FullNan` (`--fp-strict=full-nan`): additionally canonicalizes every scalar and
+///   SIMD FP arithmetic op (`fadd`, `fsub`, `fmul`, `reduce_add`) for full bitwise NaN sealing.
+/// - Isolates shard, object, emitter, and finished-build cache keys (`fp=strict` / `fp=full-nan`)
+///   from default builds while preserving default (`FpStrictMode.Off`) emitted IR byte-for-byte.
 namespace compiler;
 
 /// Strict floating-point determinism mode threaded through LLVM unit lowering and shard emission.
@@ -18,18 +19,57 @@ namespace compiler;
 pub enum FpStrictMode {
     Off,
     Strict,
+    FullNan,
+}
+
+/// Classification of an IEEE-754 operation for NaN canonicalization under `--fp-strict`:
+/// - `Origin`: operations that can originate a NaN from finite inputs or alter a NaN payload
+///   (`fdiv`, `frem`, `sqrt`/unary math, `fpext`, `fptrunc`) — canonicalized in both `Strict` and
+///   `FullNan`.
+/// - `Arith`: normal finite-closed arithmetic (`fadd`, `fsub`, `fmul`, SIMD `reduce_add`, `fma`) —
+///   canonicalized only under `FullNan` (and `monotonic_contracts` comptime), keeping default
+///   `--fp-strict` at ~1.0x Clang `-O3` throughput.
+@derive(std.Eq, std.Show, Copy)
+pub enum FpCanonOp {
+    Arith,
+    Origin,
 }
 
 /// Whether `mode` enforces Venom's strict cross-architecture IEEE-754 determinism policy.
 pub fn FpStrictMode.is_strict(mode: FpStrictMode) -> bool {
-    mode is FpStrictMode.Strict
+    !(mode is FpStrictMode.Off)
 }
 
-/// Short canonical tag used in cache keys and emitter flags (`off`, `strict`).
+/// Whether `mode` canonicalizes NaNs on every FP arithmetic op (`--fp-strict=full-nan`).
+pub fn FpStrictMode.is_full_nan(mode: FpStrictMode) -> bool {
+    mode is FpStrictMode.FullNan
+}
+
+/// Compact wire/cache discriminator (`0` = off, `1` = strict, `2` = full-nan).
+pub fn FpStrictMode.code(mode: FpStrictMode) -> u8 {
+    match mode {
+        FpStrictMode.Off => 0u8,
+        FpStrictMode.Strict => 1u8,
+        FpStrictMode.FullNan => 2u8,
+    }
+}
+
+/// Parse an explicit `--fp-strict=<value>` mode selector.
+pub fn FpStrictMode.from_value(raw: str) -> Option<FpStrictMode> {
+    match raw {
+        "off" => .Some(FpStrictMode.Off),
+        "strict" => .Some(FpStrictMode.Strict),
+        "full-nan" => .Some(FpStrictMode.FullNan),
+        _ => .None,
+    }
+}
+
+/// Short canonical tag used in cache keys and emitter flags (`off`, `strict`, `full-nan`).
 pub fn FpStrictMode.tag(mode: FpStrictMode) -> str {
     match mode {
         FpStrictMode.Off => "off",
         FpStrictMode.Strict => "strict",
+        FpStrictMode.FullNan => "full-nan",
     }
 }
 
@@ -38,6 +78,7 @@ pub fn FpStrictMode.flag(mode: FpStrictMode) -> Option<str> {
     match mode {
         FpStrictMode.Off => .None,
         FpStrictMode.Strict => .Some("--fp-strict"),
+        FpStrictMode.FullNan => .Some("--fp-strict=full-nan"),
     }
 }
 
@@ -46,14 +87,25 @@ pub fn FpStrictMode.flag(mode: FpStrictMode) -> Option<str> {
 pub fn pe_ext_fp_strict_attr_fragment(mode: FpStrictMode) -> str {
     match mode {
         FpStrictMode.Off => "",
-        FpStrictMode.Strict => " \"denormal-fp-math\"=\"ieee,ieee\"",
+        FpStrictMode.Strict | FpStrictMode.FullNan => " \"denormal-fp-math\"=\"ieee,ieee\"",
     }
 }
 
-/// Whether scalar/SIMD floating-point operations should canonicalize NaN outputs to the
-/// architecture-independent positive quiet NaN (`0x7e00` / `0x7fc0_0000` / `0x7ff8_0000_0000_0000`).
+/// Whether an FP op of class `op` should canonicalize NaN outputs to the architecture-independent
+/// positive quiet NaN (`0x7e00` / `0x7fc0_0000` / `0x7ff8_0000_0000_0000`).
+pub fn pe_ext_should_canon_nan_op(monotonic_contracts: bool, mode: FpStrictMode, op: FpCanonOp) -> bool {
+    if monotonic_contracts { return true }
+    match mode {
+        FpStrictMode.Off => false,
+        FpStrictMode.Strict => op is FpCanonOp.Origin,
+        FpStrictMode.FullNan => true,
+    }
+}
+
+/// Back-compat wrapper matching NaN-origin canonicalization (returns true for both `Strict` and
+/// `FullNan`, plus `monotonic_contracts`).
 pub fn pe_ext_should_canon_nan(monotonic_contracts: bool, mode: FpStrictMode) -> bool {
-    monotonic_contracts || mode.is_strict()
+    pe_ext_should_canon_nan_op(monotonic_contracts, mode, FpCanonOp.Origin)
 }
 
 /// Fold `mode` into a `;`-delimited `UnitEmitterId.tool_flags` string. Returns `base_flags`

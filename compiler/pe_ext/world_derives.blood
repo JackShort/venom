@@ -1,0 +1,138 @@
+/// Venom (`compiler/pe_ext`) compile-time schema metadata, stable component ID hashing, and
+/// `@world_coord` floating-origin frame-shift verification.
+///
+/// Mirrors and validates the invariants enforced by `@component` (`std.Component`), `@state`
+/// (`std.State`), and `@world_coord` (`std.WorldCoord`):
+/// - Deterministic canonical JSON schema emission (strict sorted/canonical field order, zero
+///   runtime reflection).
+/// - Stable 64-bit FNV-1a component type ID from qualified type path + canonical field schema.
+/// - Compile-time `WorldCoord` audit: guarantees every `std.WorldPos` (direct, `Option`, `Vec`,
+///   or transitively nested inside another struct) is shifted by `shift_frame(delta)`, rejecting
+///   structs that hold an unshifted nested `WorldPos` without `@world_coord`.
+namespace compiler;
+
+/// Field descriptor for `@component` / `@state` schema generation.
+@derive(std.Eq, std.Show)
+pub struct PeSchemaField {
+    pub name: str,
+    pub json_type: str,
+    pub optional: bool = false,
+}
+
+/// Stable 64-bit FNV-1a hash (offset basis `0xcbf29ce484222325`, prime `0x100000001b3`) used
+/// for deterministic compile-time component/state schema IDs across all architectures.
+@overflow(wrap)
+pub fn pe_ext_fnv1a_64(text: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let n = text.len()
+    for i in 0u64..n {
+        h = (h ^ text.byte(i).to_u64()) * 0x0000_0100_0000_01b3u64
+    }
+    h
+}
+
+/// Escapes a string for embedding inside a JSON string literal.
+priv fn pe_ext_json_escape(s: str) -> str {
+    let out: str = ""
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 34u8 { out.push("\\\"") }
+        else if b == 92u8 { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 13u8 { out.push("\\r") }
+        else if b == 9u8 { out.push("\\t") }
+        else { out.push(s[i..(i + 1u64)]) }
+    }
+    out
+}
+
+/// Computes the deterministic canonical JSON schema metadata string for a `@component` or `@state`
+/// struct, plus its stable 64-bit component ID.
+pub fn pe_ext_canonical_schema_json(
+    kind: str,
+    type_path: str,
+    fields: [PeSchemaField],
+) -> (str, u64) {
+    let fjson: str = "["
+    let sig: str = "${kind}:${type_path}:"
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        if i > 0u64 { fjson.push(",") }
+        let opt_s = if f.optional { "true" } else { "false" }
+        let ename = pe_ext_json_escape(f.name)
+        let ety = pe_ext_json_escape(f.json_type)
+        fjson.push("{\"name\":\"${ename}\",\"optional\":${opt_s},\"type\":\"${ety}\"}")
+        sig.push("${f.name}:${f.json_type}:${opt_s};")
+    }
+    fjson.push("]")
+    let cid = pe_ext_fnv1a_64(sig)
+    let ep = pe_ext_json_escape(type_path)
+    let ek = pe_ext_json_escape(kind)
+    let doc = "{\"fields\":${fjson},\"id\":${cid},\"kind\":\"${ek}\",\"type\":\"${ep}\"}"
+    (doc, cid)
+}
+
+/// Classification of a field inside a `@world_coord` struct for compile-time `shift_frame` audit.
+@derive(std.Eq, std.Show, Copy)
+pub enum PeWorldFieldKind {
+    /// Non-spatial field (e.g. `f64`, `u32`, `Quat`, `Vec3` velocity) — untouched by origin shift.
+    Scalar,
+    /// Direct `std.WorldPos` field — shifted via `WorldPos.sub(f, delta)`.
+    DirectWorldPos,
+    /// `Option<std.WorldPos>` field — shifted when `Some`.
+    OptionWorldPos,
+    /// `Vec<std.WorldPos>` field — shifts every element in-place.
+    VecWorldPos,
+    /// Nested struct implementing `std.WorldCoord` — delegates `WorldCoord.shift_frame(mut f, delta)`.
+    NestedWorldCoord,
+    /// Nested struct/container that transitively holds `std.WorldPos` WITHOUT `@world_coord`!
+    UnhandledWorldPos,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PeWorldFieldSpec {
+    pub name: str,
+    pub kind: PeWorldFieldKind,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PeWorldCoordPlan {
+    pub shifted_fields: Vec<str>,
+}
+
+/// Compile-time audit of a `@world_coord` struct's fields:
+/// - Rejects any `UnhandledWorldPos` field (catching forgotten nested `@world_coord` derives
+///   before a floating-origin bug can ever reach runtime).
+/// - Rejects structs with zero shiftable `WorldPos` / nested `WorldCoord` fields unless
+///   `allow_empty` is explicitly set.
+pub fn pe_ext_audit_world_coord(
+    struct_name: str,
+    allow_empty: bool,
+    fields: [PeWorldFieldSpec],
+) -> Result<PeWorldCoordPlan, PeLayoutError> {
+    let shifted: Vec<str> = []
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        match f.kind {
+            PeWorldFieldKind.Scalar => (),
+            PeWorldFieldKind.DirectWorldPos
+            | PeWorldFieldKind.OptionWorldPos
+            | PeWorldFieldKind.VecWorldPos
+            | PeWorldFieldKind.NestedWorldCoord => shifted.push(f.name.clone()),
+            PeWorldFieldKind.UnhandledWorldPos => {
+                return .Err(PeLayoutError {
+                    field: f.name.clone(),
+                    reason: "@world_coord struct `${struct_name}` has field `${f.name}` that contains `std.WorldPos` without implementing `std.WorldCoord`; add `@world_coord` / `@derive(std.WorldCoord)` on its type",
+                })
+            }
+        }
+    }
+    if shifted.len() == 0u64 && !allow_empty {
+        return .Err(PeLayoutError {
+            field: "",
+            reason: "@world_coord struct `${struct_name}` has no `std.WorldPos` or nested `WorldCoord` fields to shift (pass `@std.WorldCoord(allow_empty: true)` if intentional)",
+        })
+    }
+    .Ok(PeWorldCoordPlan { shifted_fields: shifted })
+}

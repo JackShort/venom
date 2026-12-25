@@ -1,0 +1,334 @@
+/// Deterministic intra-tick spin-then-park thread pool for 60 Hz simulation kernels.
+///
+/// Mirrors `PsychoEngine/crates/world/src/parallel.rs` without ambient scheduler capabilities or
+/// OS-condvar wakeup jitter:
+/// - `SimPool.par_ranges`: dynamic contiguous range fan-out across `1..=16` workers (serial on
+///   `wasm32`, BIR VM, and re-entrant calls).
+/// - `SimPool.par_chunks_mut`: provably disjoint contiguous mutable sub-slice processing using
+///   `std.rt.SlicePin<T>` + `std.rt.rt_slice_mut_at<T>` with zero `unsafe` in user code.
+/// - `ColorGraphProof` + `SimPool.par_disjoint_scatter`: graph-colored parallel scatter where
+///   `ColorGraphProof.verify` certifies every color batch's target indices are strictly in-bounds
+///   and pairwise disjoint, granting exclusive `mut T` access per element in parallel with zero
+///   `unsafe` and bit-exact determinism across `1, 2, 4, 8` threads and `wasm32`.
+namespace std.sync;
+
+/// Upper bound on worker threads used by intra-tick simulation parallelism.
+pub const SIM_POOL_MAX_THREADS: u64 = std.rt.SIM_POOL_MAX_THREADS;
+
+/// Spin iterations before a worker or caller parks on its futex word (`1024`).
+pub const SIM_POOL_SPIN_ITERS: u32 = std.rt.SIM_POOL_SPIN_ITERS;
+
+/// Pieces per worker for dynamic range claiming (matches `parallel.rs`'s `PIECES = 12`).
+priv const SIM_POOL_PIECES: u64 = 12u64;
+
+/// Namespace anchor for Venom's deterministic intra-tick simulation thread pool.
+@derive(Copy)
+pub struct SimPool {}
+
+priv fn sim_pool_check(ok: bool) requires ok {}
+
+/// Sets the process-wide thread count override (`0` restores automatic selection, `1..=16` pins
+/// the count). No-op on `wasm32`.
+pub fn SimPool.set_threads(count: u64) {
+    std.rt.sim_pool_set_threads(count)
+}
+
+/// Effective `SimPool` thread count for the calling thread (`1` on `wasm32`, BIR VM, or when
+/// already inside a `SimPool` dispatch).
+pub fn SimPool.configured_threads() -> u64 {
+    std.rt.sim_pool_configured_threads()
+}
+
+/// Runs `f` with a scoped thread-local thread count override (`1..=16`), restoring the prior
+/// override on exit.
+pub fn SimPool.with_threads<R>(threads: u64, f: || -> R) -> R {
+    if std.os.target() is .Wasm { return f() }
+    let clamped = if threads < 1u64 { 1u64 } else if threads > SIM_POOL_MAX_THREADS { SIM_POOL_MAX_THREADS } else { threads }
+    let prev = std.rt.sim_pool_swap_scoped_threads(clamped)
+    defer { let _ = std.rt.sim_pool_swap_scoped_threads(prev) }
+    f()
+}
+
+/// Computes how many worker threads (including the caller) should execute `work_items` given a
+/// minimum work-item threshold to leave the serial path.
+@inline
+pub fn SimPool.worker_count(work_items: u64, threshold: u64) -> u64 {
+    let min_items = if threshold < 2u64 { 2u64 } else { threshold }
+    if work_items < min_items { return 1u64 }
+    let cfg = SimPool.configured_threads()
+    let capped = if cfg < work_items { cfg } else { work_items }
+    if capped < 1u64 { 1u64 } else { capped }
+}
+
+/// Runs `f(worker_id)` on the caller (worker `0`) and up to `total_threads - 1` persistent
+/// spin-then-park workers (`1..total_threads`), blocking until every joined worker finishes.
+pub fn SimPool.run_scoped(total_threads: u64, f: |u64| -> () from {}) {
+    if total_threads <= 1u64 || std.os.target() is .Wasm || std.perf.steps() != 0u64 || std.rt.sim_pool_in_scope() {
+        f(0u64)
+        return
+    }
+    std.rt.sim_pool_run_scoped_raw(total_threads, || -> () {
+        f(std.rt.sim_pool_current_worker_id())
+    })
+}
+
+/// Processes `[0, total)` in contiguous sub-ranges `[lo, hi)` of at least `min_chunk` items in
+/// parallel across `SimPool` workers. Every index in `0..total` is visited exactly once.
+/// Traps `requires_violation` when `min_chunk == 0`; does nothing when `total == 0`.
+pub fn SimPool.par_ranges(total: u64, min_chunk: u64, f: |u64, u64| -> () from {}) {
+    sim_pool_check(min_chunk > 0u64)
+    if total == 0u64 { return }
+    let threads = SimPool.configured_threads()
+    if threads <= 1u64 || total <= min_chunk {
+        f(0u64, total)
+        return
+    }
+    let pieces = threads * SIM_POOL_PIECES
+    let raw_chunk = (total + pieces - 1u64) / pieces
+    let chunk = if raw_chunk < min_chunk { min_chunk } else { raw_chunk }
+    let num_chunks = (total + chunk - 1u64) / chunk
+    if num_chunks <= 1u64 {
+        f(0u64, total)
+        return
+    }
+    let use_threads = if num_chunks < threads { num_chunks } else { threads }
+    let next = Atomic.new<u64>(0u64)
+    let next_addr = std.rt.atomic_addr<u64>(next)
+    SimPool.run_scoped(use_threads, |_wid| {
+        loop {
+            let lo = std.rt.atomic_fetch_add_at<u64>(next_addr, chunk, Ordering.AcqRel)
+            if lo >= total { break }
+            let hi = if lo + chunk < total { lo + chunk } else { total }
+            f(lo, hi)
+        }
+    })
+    let _ = Atomic.load<u64>(next, Ordering.Relaxed)
+}
+
+/// Splits `items` into provably disjoint contiguous mutable chunks of `chunk_len` elements (the
+/// final chunk shorter when `items.len` is not a multiple) and runs `f(chunk_idx, mut chunk)` in
+/// parallel across `SimPool` workers with zero `unsafe` in user code.
+/// Traps `requires_violation` when `chunk_len == 0`; does nothing when `items.len == 0`.
+pub fn SimPool.par_chunks_mut<T: std.Portable>(mut items: [T], chunk_len: u64, f: |u64, mut [T]| -> () from {}) {
+    sim_pool_check(chunk_len > 0u64)
+    let n = items.len()
+    if n == 0u64 { return }
+    let num_chunks = (n - 1u64) / chunk_len + 1u64
+    let threads = SimPool.configured_threads()
+    if threads <= 1u64 || num_chunks <= 1u64 {
+        for i in 0u64..num_chunks {
+            let lo = i * chunk_len
+            let rem = n - lo
+            let step = if rem < chunk_len { rem } else { chunk_len }
+            f(i, mut items[lo..lo + step])
+        }
+        return
+    }
+    let use_threads = if num_chunks < threads { num_chunks } else { threads }
+    let whole = std.rt.SlicePin<T> { slice: items }
+    let whole_addr = std.rt.slice_pin_addr<T>(whole)
+    let next = Atomic.new<u64>(0u64)
+    let next_addr = std.rt.atomic_addr<u64>(next)
+    SimPool.run_scoped(use_threads, |_wid| {
+        loop {
+            let chunk_idx = std.rt.atomic_fetch_add_at<u64>(next_addr, 1u64, Ordering.AcqRel)
+            if chunk_idx >= num_chunks { break }
+            let lo = chunk_idx * chunk_len
+            let rem = n - lo
+            let step = if rem < chunk_len { rem } else { chunk_len }
+            let base_slice: [T] = std.rt.cell_load_at<[T]>(whole_addr)
+            let sub = std.rt.SlicePin<T> { slice: base_slice[lo..lo + step] }
+            let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
+            f(chunk_idx, mut chunk)
+        }
+    })
+    let _ = whole.slice.len
+    let _ = Atomic.load<u64>(next, Ordering.Relaxed)
+}
+
+/// Violation reported by [[ColorGraphProof.verify]] when a graph coloring batch contains an
+/// out-of-bounds or duplicate target index.
+@derive(std.Eq, std.Show)
+pub struct DisjointViolation {
+    pub batch: u64,
+    pub index: u32,
+    pub reason: str,
+}
+
+/// Proof token certifying that every color batch `batches[b]` consists of strictly in-bounds
+/// (`< target_len`) and pairwise disjoint target element indices.
+///
+/// Because `batches` and `target_len` are `priv`, a `ColorGraphProof` can only be constructed
+/// through [[ColorGraphProof.verify]], allowing [[SimPool.par_disjoint_scatter]] to grant
+/// exclusive `mut T` element access across parallel workers with zero `unsafe` in engine code.
+pub struct ColorGraphProof {
+    priv batches: Vec<Vec<u32>>,
+    priv target_len: u64,
+}
+
+/// Verifies that every batch in `batches` has pairwise disjoint indices strictly below
+/// `target_len`, returning a sealed [[ColorGraphProof]] token in `O(target_len + sum(|batch|))`
+/// time.
+pub fn ColorGraphProof.verify(move batches: Vec<Vec<u32>>, target_len: u64) -> Result<ColorGraphProof, DisjointViolation> {
+    let seen: Vec<u32> = Vec.filled(target_len, 0u32)
+    for b in 0u64..batches.len() {
+        let stamp: u32 = (b + 1u64).to_u32()
+        // If > u32::MAX - 1 batches ever occurred, reset seen; realistic color counts are < 64.
+        if stamp == 0u32 {
+            for k in 0u64..target_len { seen[k] = 0u32 }
+        }
+        let batch = batches[b].view_of()
+        for pos in 0u64..batch.len() {
+            let idx = batch[pos]
+            let idx_u64 = idx.to_u64()
+            if idx_u64 >= target_len {
+                return .Err(DisjointViolation {
+                    batch: b,
+                    index: idx,
+                    reason: "target index ${idx} out of bounds for target_len ${target_len}",
+                })
+            }
+            if seen[idx_u64] == stamp && stamp != 0u32 {
+                return .Err(DisjointViolation {
+                    batch: b,
+                    index: idx,
+                    reason: "duplicate target index ${idx} within color batch ${b}",
+                })
+            }
+            seen[idx_u64] = stamp
+        }
+    }
+    .Ok(ColorGraphProof { batches, target_len })
+}
+
+/// Number of color batches carried by `proof`.
+@inline
+pub fn ColorGraphProof.batch_count(proof: ColorGraphProof) -> u64 {
+    proof.batches.len()
+}
+
+/// Number of disjoint scatter indices in color batch `batch_idx`.
+@inline
+pub fn ColorGraphProof.batch_len(proof: ColorGraphProof, batch_idx: u64) -> u64 {
+    proof.batches[batch_idx].len()
+}
+
+/// Verified minimum target slice length certified by `proof`.
+@inline
+pub fn ColorGraphProof.target_len(proof: ColorGraphProof) -> u64 {
+    proof.target_len
+}
+
+/// Read-only view of the certified disjoint index list for color batch `batch_idx`.
+@inline
+pub fn ColorGraphProof.batch_indices(proof: ColorGraphProof, batch_idx: u64) -> [u32] {
+    proof.batches[batch_idx].view_of()
+}
+
+/// Executes `f(pos, target_idx, mut target[target_idx], ctx)` in parallel across every element in
+/// color batch `batch_idx` of `proof`.
+///
+/// Soundness: `proof` guarantees all `target_idx` in `batch_idx` are strictly `< proof.target_len`
+/// (`<= target.len()`) and pairwise disjoint, so every worker holds exclusive mutable access to
+/// distinct elements of `target`.
+/// Determinism: every element in the batch is touched at most once with no cross-element order
+/// dependence, producing bit-identical results across `1, 2, 4, 8` threads and `wasm32`.
+pub fn SimPool.par_disjoint_scatter<T: std.Portable, Ctx: std.Shareable>(
+    mut target: [T],
+    proof: ColorGraphProof,
+    batch_idx: u64,
+    ctx: Ctx,
+    f: |u64, u32, mut T, Ctx| -> () from {},
+) {
+    sim_pool_check(batch_idx < proof.batches.len())
+    sim_pool_check(target.len() >= proof.target_len)
+    let indices = proof.batches[batch_idx].view_of()
+    let m = indices.len()
+    if m == 0u64 { return }
+    let threads = SimPool.configured_threads()
+    if threads <= 1u64 || m <= 1u64 {
+        for pos in 0u64..m {
+            let idx = indices[pos]
+            f(pos, idx, mut target[idx.to_u64()], ctx)
+        }
+        return
+    }
+    let whole = std.rt.SlicePin<T> { slice: target }
+    let whole_addr = std.rt.slice_pin_addr<T>(whole)
+    let use_threads = if m < threads { m } else { threads }
+    let pieces = use_threads * SIM_POOL_PIECES
+    let chunk = (m + pieces - 1u64) / pieces
+    let step_len = if chunk < 1u64 { 1u64 } else { chunk }
+    let next = Atomic.new<u64>(0u64)
+    let next_addr = std.rt.atomic_addr<u64>(next)
+    SimPool.run_scoped(use_threads, |_wid| {
+        loop {
+            let lo = std.rt.atomic_fetch_add_at<u64>(next_addr, step_len, Ordering.AcqRel)
+            if lo >= m { break }
+            let hi = if lo + step_len < m { lo + step_len } else { m }
+            for pos in lo..hi {
+                let idx = indices[pos]
+                std.rt.slice_elem_mut_at<T>(whole_addr, idx.to_u64(), |mut elem| {
+                    f(pos, idx, mut elem, ctx)
+                })
+            }
+        }
+    })
+    let _ = whole.slice.len
+    let _ = Atomic.load<u64>(next, Ordering.Relaxed)
+}
+
+/// Sweeps every color batch `0..proof.batch_count()` in canonical deterministic batch order,
+/// executing each batch in parallel via [[SimPool.run_scoped]] with a full barrier between color
+/// batches.
+pub fn SimPool.par_disjoint_scatter_all<T: std.Portable, Ctx: std.Shareable>(
+    mut target: [T],
+    proof: ColorGraphProof,
+    ctx: Ctx,
+    f: |u64, u64, u32, mut T, Ctx| -> () from {},
+) {
+    sim_pool_check(target.len() >= proof.target_len)
+    let nb = proof.batches.len()
+    let threads = SimPool.configured_threads()
+    if threads <= 1u64 {
+        for b in 0u64..nb {
+            let indices = proof.batches[b].view_of()
+            let m = indices.len()
+            for pos in 0u64..m {
+                let idx = indices[pos]
+                f(b, pos, idx, mut target[idx.to_u64()], ctx)
+            }
+        }
+        return
+    }
+    let whole = std.rt.SlicePin<T> { slice: target }
+    let whole_addr = std.rt.slice_pin_addr<T>(whole)
+    for b in 0u64..nb {
+        let indices = proof.batches[b].view_of()
+        let m = indices.len()
+        if m == 0u64 { continue }
+        let use_threads = if m < threads { m } else { threads }
+        let pieces = use_threads * SIM_POOL_PIECES
+        let chunk = (m + pieces - 1u64) / pieces
+        let step_len = if chunk < 1u64 { 1u64 } else { chunk }
+        let next = Atomic.new<u64>(0u64)
+        let next_addr = std.rt.atomic_addr<u64>(next)
+        SimPool.run_scoped(use_threads, |_wid| {
+            loop {
+                let lo = std.rt.atomic_fetch_add_at<u64>(next_addr, step_len, Ordering.AcqRel)
+                if lo >= m { break }
+                let hi = if lo + step_len < m { lo + step_len } else { m }
+                for pos in lo..hi {
+                    let idx = indices[pos]
+                    let idx_u = idx.to_u64()
+                    let base_slice: [T] = std.rt.cell_load_at<[T]>(whole_addr)
+                    let sub = std.rt.SlicePin<T> { slice: base_slice[idx_u..idx_u + 1u64] }
+                    let cell: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
+                    f(b, pos, idx, mut cell[0u64], ctx)
+                }
+            }
+        })
+        let _ = Atomic.load<u64>(next, Ordering.Relaxed)
+    }
+    let _ = whole.slice.len
+}

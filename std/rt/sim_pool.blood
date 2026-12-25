@@ -1,0 +1,436 @@
+/// Venom `SimPool` native runtime: persistent bounded spin-then-park thread pool for deterministic
+/// 60 Hz intra-tick fan-out (`std.sync.SimPool`).
+///
+/// Matches `PsychoEngine/crates/world/src/parallel.rs`'s single-word atomic dispatch protocol with
+/// zero-mutex lock-free futex wake (`park_u32` / `wake_one_u32`):
+/// - Single 64-bit state word `SIM_STATE_OFF = (generation << 10) | (running << 5) | open`:
+///   `open` (`0..=15`) is how many pool workers may join this dispatch; `running` (`0..=15`) is how
+///   many joined and have not yet finished. Both mutate atomically so a late worker can never join
+///   a closed or finished dispatch whose caller stack frame has exited.
+/// - Binary-tree wake (`2 * id + 1`, `2 * id + 2`) with a read-only `parked == 0` fast path so
+///   warm intra-tick dispatches pay zero atomic RMWs and zero syscalls when workers are spinning.
+/// - `SIM_POOL_SPIN_ITERS = 1024` spin-loop-hinted iterations before futex parking, keeping idle
+///   workers at 0% CPU between 60 Hz ticks while delivering sub-microsecond intra-tick barriers.
+/// - Workers are spawned lazily via [[thread_spawn_raw]] (inheriting full Blood `RtTls`, arena,
+///   `sigaltstack`, and trap firewall) and promoted to `QOS_CLASS_USER_INITIATED` on macOS so
+///   Apple Silicon schedules simulation workers onto Performance cores.
+/// - On `wasm32` and under the BIR VM (`std.perf.steps() != 0`), `SimPool` never spawns threads
+///   and executes the identical serial path on worker `0`.
+namespace std.rt;
+
+pub const SIM_POOL_MAX_THREADS: u64 = 16u64;
+pub const SIM_POOL_SPIN_ITERS: u32 = 1024u32;
+
+/// Single-word state bitfield constants (`generation << 10 | running << 5 | open`).
+priv const SIM_FIELD: u64 = 31u64;
+priv const SIM_RUNNING: u64 = 32u64;
+priv const SIM_GEN_SHIFT: u64 = 10u64;
+
+/// 4096-byte cache-line-aligned (128 B Apple Silicon lines) control page.
+priv const SIM_POOL_PAGE_BYTES: u64 = 4096u64;
+priv const SIM_POOL_PAGE_ALIGN: u64 = 128u64;
+
+/// Line 0 (`0..128`): cold dispatch mutex, spawned worker count, monotonic generation, CPU default.
+priv const SIM_DISPATCH_LOCK_OFF: u64 = 0u64;
+priv const SIM_SPAWNED_OFF: u64 = 8u64;
+priv const SIM_LAST_GEN_OFF: u64 = 16u64;
+priv const SIM_DEFAULT_THREADS_OFF: u64 = 24u64;
+
+/// Line 1 (`128..256`): hot dispatch state word and active job descriptor.
+priv const SIM_STATE_OFF: u64 = 128u64;
+priv const SIM_JOB_CODE_OFF: u64 = 136u64;
+priv const SIM_JOB_ENV_OFF: u64 = 144u64;
+priv const SIM_JOB_TRAP_OFF: u64 = 152u64;
+
+/// Line 2 (`256..384`): caller completion park flag and futex word.
+priv const SIM_CALLER_PARKED_OFF: u64 = 256u64;
+priv const SIM_DONE_FUTEX_OFF: u64 = 260u64;
+
+/// Lines 3..18 (`384..2432`): 16 × 128-byte per-worker wake/park lines (worker `id` at
+/// `SIM_WORKER_BASE_OFF + id * 128`, `+0` = `parked: u32`, `+4` = `wake_seq: u32`).
+priv const SIM_WORKER_BASE_OFF: u64 = 384u64;
+priv const SIM_WORKER_STRIDE: u64 = 128u64;
+priv const SIM_WORKER_PARKED_OFF: u64 = 0u64;
+priv const SIM_WORKER_WAKE_OFF: u64 = 4u64;
+
+@target(os: "macos")
+priv shareable extern service SimQosMacSys {
+    fn set_self_qos(qos_class: u32, rel_prio: i32) -> i32 = "pthread_set_qos_class_self_np";
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sim_worker_line(page: u64, id: u64) -> u64 {
+    page + SIM_WORKER_BASE_OFF + id * SIM_WORKER_STRIDE
+}
+
+/// Current thread's `SimPool` worker index (`0` on the calling thread, `1..15` on pool workers).
+@inline(always)
+pub fn sim_pool_current_worker_id() -> u64 {
+    tls_get(TLS_SIM_WORKER_ID)
+}
+
+/// Whether the calling thread is already executing inside a `SimPool` dispatch or worker.
+@inline(always)
+pub fn sim_pool_in_scope() -> bool {
+    tls_get(TLS_SIM_IN_SCOPE) != 0u64
+}
+
+/// Sets the process-wide `SimPool` thread override (`0` restores automatic selection).
+/// No-op on Wasm.
+pub fn sim_pool_set_threads(count: u64) {
+    if std.os.target() is .Wasm { return }
+    let clamped = if count > SIM_POOL_MAX_THREADS { SIM_POOL_MAX_THREADS } else { count }
+    std.rt.atomic_store_at<u64>(root_at(ROOT_SIM_POOL_THREADS), clamped, .Relaxed)
+}
+
+/// Returns the scoped thread-count override currently active on this thread (`0` if unset).
+@inline(always)
+pub fn sim_pool_get_scoped_threads() -> u64 {
+    tls_get(TLS_SIM_THREADS)
+}
+
+/// Installs a scoped thread-count override on this thread (`0` clears) and returns the prior value.
+@inline(always)
+pub fn sim_pool_swap_scoped_threads(next: u64) -> u64 {
+    let prev = tls_get(TLS_SIM_THREADS)
+    tls_set(TLS_SIM_THREADS, next)
+    prev
+}
+
+/// Effective `SimPool` thread count for the calling thread:
+/// - Always `1` on `wasm32`, under the BIR VM (`std.perf.steps() != 0`), or when re-entrant.
+/// - Otherwise: scoped `with_threads` override -> global `set_threads` override -> host `cpu_count`,
+///   clamped to `1..=SIM_POOL_MAX_THREADS`.
+pub fn sim_pool_configured_threads() -> u64 {
+    if std.os.target() is .Wasm || std.perf.steps() != 0u64 { return 1u64 }
+    if tls_get(TLS_SIM_IN_SCOPE) != 0u64 { return 1u64 }
+    let scoped = tls_get(TLS_SIM_THREADS)
+    if scoped != 0u64 {
+        return if scoped > SIM_POOL_MAX_THREADS { SIM_POOL_MAX_THREADS } else { scoped }
+    }
+    let global_ov = std.rt.atomic_load_at<u64>(root_at(ROOT_SIM_POOL_THREADS), .Relaxed)
+    if global_ov != 0u64 {
+        return if global_ov > SIM_POOL_MAX_THREADS { SIM_POOL_MAX_THREADS } else { global_ov }
+    }
+    let cpus = cpu_count()
+    if cpus < 1u64 { 1u64 } else if cpus > SIM_POOL_MAX_THREADS { SIM_POOL_MAX_THREADS } else { cpus }
+}
+
+/// Lazily allocates and publishes the single 128-byte-aligned process-lifetime `SimPoolPage`.
+@overflow(wrap)
+priv fn sim_pool_page() -> u64 {
+    let slot = root_at(ROOT_SIM_POOL_PAGE)
+    let existing = std.rt.atomic_load_at<u64>(slot, .Acquire)
+    if existing != 0u64 { return existing }
+    let fresh = rt_host_alloc_aligned(SIM_POOL_PAGE_BYTES, SIM_POOL_PAGE_ALIGN)
+    if fresh == 0u64 { return 0u64 }
+    // Zero-initialize the entire 4 KiB page before publication.
+    let i: u64 = 0u64
+    while i < SIM_POOL_PAGE_BYTES {
+        rt_store_u64(fresh, i, 0u64)
+        i += 8u64
+    }
+    let (prev, won) = std.rt.atomic_cas_at<u64>(slot, 0u64, fresh, .AcqRel, .Acquire)
+    if won {
+        fresh
+    } else {
+        rt_host_free(fresh)
+        prev
+    }
+}
+
+/// Acquires the outer dispatch futex mutex (`0` unlocked, `1` locked uncontended, `2` contended).
+@overflow(wrap)
+priv fn sim_pool_lock_dispatch(page: u64) {
+    let lock_addr = page + SIM_DISPATCH_LOCK_OFF
+    let (seen, won) = std.rt.atomic_cas_at<u32>(lock_addr, 0u32, 1u32, .Acquire, .Relaxed)
+    if won { return }
+    let cur = seen
+    loop {
+        if cur == 2u32 || std.rt.atomic_cas_at<u32>(lock_addr, 1u32, 2u32, .Relaxed, .Relaxed).1 {
+            std.rt.park_u32(lock_addr, 2u32)
+        }
+        let (now, ok) = std.rt.atomic_cas_at<u32>(lock_addr, 0u32, 2u32, .Acquire, .Relaxed)
+        if ok { return }
+        cur = now
+    }
+}
+
+/// Releases the outer dispatch futex mutex, waking one waiter only when contended.
+@overflow(wrap)
+priv fn sim_pool_unlock_dispatch(page: u64) {
+    let lock_addr = page + SIM_DISPATCH_LOCK_OFF
+    if std.rt.atomic_swap_at<u32>(lock_addr, 0u32, .Release) == 2u32 {
+        std.rt.wake_one_u32(lock_addr)
+    }
+}
+
+/// Wakes worker `id` if it has marked itself parked. When workers are warm-spinning (`parked == 0`),
+/// performs a single read-only load with zero atomic RMWs and zero syscalls.
+@inline
+@overflow(wrap)
+priv fn sim_pool_wake(page: u64, id: u64) {
+    let line = sim_worker_line(page, id)
+    let parked_addr = line + SIM_WORKER_PARKED_OFF
+    if std.rt.atomic_load_at<u32>(parked_addr, .SeqCst) == 0u32 { return }
+    if std.rt.atomic_swap_at<u32>(parked_addr, 0u32, .SeqCst) != 0u32 {
+        let wake_addr = line + SIM_WORKER_WAKE_OFF
+        let _ = std.rt.atomic_fetch_add_at<u32>(wake_addr, 1u32, .Release)
+        std.rt.wake_one_u32(wake_addr)
+    }
+}
+
+/// Binary-tree fan-out wake: thread `id` wakes children `2*id + 1` and `2*id + 2` within `1..=open`.
+@inline
+@overflow(wrap)
+priv fn sim_pool_wake_below(page: u64, id: u64, open: u64) {
+    let left = (id << 1u64) + 1u64
+    if left <= open {
+        sim_pool_wake(page, left)
+        let right = left + 1u64
+        if right <= open {
+            sim_pool_wake(page, right)
+        }
+    }
+}
+
+/// Attempts to join the active job on `page` for worker `id` (`1..15`) if open and unseen (`gen != seen`).
+/// Returns `(joined, code, env, open)`.
+@inline
+@overflow(wrap)
+priv fn sim_pool_join(page: u64, id: u64, mut seen: u64) -> (bool, u64, u64, u64) {
+    let state_addr = page + SIM_STATE_OFF
+    let word = std.rt.atomic_load_at<u64>(state_addr, .SeqCst)
+    loop {
+        let open = word & SIM_FIELD
+        let gen = word >> SIM_GEN_SHIFT
+        if id > open || gen == seen {
+            return (false, 0u64, 0u64, 0u64)
+        }
+        let (now, won) = std.rt.atomic_cas_at<u64>(state_addr, word, word + SIM_RUNNING, .SeqCst, .SeqCst)
+        if won {
+            seen = gen
+            let code = std.rt.atomic_load_at<u64>(page + SIM_JOB_CODE_OFF, .Relaxed)
+            let env = std.rt.atomic_load_at<u64>(page + SIM_JOB_ENV_OFF, .Relaxed)
+            return (true, code, env, open)
+        }
+        word = now
+    }
+}
+
+/// Persistent spin-then-park worker loop executed on each dedicated `SimPool` OS thread (`id = 1..15`).
+@overflow(wrap)
+priv fn sim_pool_worker_loop(page: u64, id: u64) {
+    tls_set(TLS_SIM_IN_SCOPE, 1u64)
+    tls_set(TLS_SIM_WORKER_ID, id)
+    if std.os.target() is .MacOs {
+        let _ = provide { SimQosMacSys } {
+            SimQosMacSys.set_self_qos(MACOS_QOS_CLASS_USER_INITIATED, 0i32)
+        }
+    }
+    let line = sim_worker_line(page, id)
+    let parked_addr = line + SIM_WORKER_PARKED_OFF
+    let wake_addr = line + SIM_WORKER_WAKE_OFF
+    let state_addr = page + SIM_STATE_OFF
+    let caller_parked_addr = page + SIM_CALLER_PARKED_OFF
+    let done_futex_addr = page + SIM_DONE_FUTEX_OFF
+    let seen: u64 = 0u64
+    while page != 0u64 {
+        let code: u64 = 0u64
+        let env: u64 = 0u64
+        let open: u64 = 0u64
+        // Wait phase: spin SIM_POOL_SPIN_ITERS then park on per-worker futex word.
+        loop {
+            let found = false
+            let spin: u32 = 0u32
+            while spin < SIM_POOL_SPIN_ITERS {
+                let (ok, c, e, o) = sim_pool_join(page, id, mut seen)
+                if ok {
+                    code = c
+                    env = e
+                    open = o
+                    found = true
+                    break
+                }
+                spin_loop_hint()
+                spin += 1u32
+            }
+            if found { break }
+            let seq = std.rt.atomic_load_at<u32>(wake_addr, .Acquire)
+            std.rt.atomic_store_at<u32>(parked_addr, 1u32, .SeqCst)
+            // Re-check after setting parked so a job published concurrently cannot miss us.
+            let (ok2, c2, e2, o2) = sim_pool_join(page, id, mut seen)
+            if ok2 {
+                std.rt.atomic_store_at<u32>(parked_addr, 0u32, .Relaxed)
+                code = c2
+                env = e2
+                open = o2
+                break
+            }
+            if std.rt.atomic_load_at<u32>(wake_addr, .SeqCst) == seq {
+                std.rt.park_u32(wake_addr, seq)
+            }
+            std.rt.atomic_store_at<u32>(parked_addr, 0u32, .Relaxed)
+        }
+
+        // Propagate wakeup down binary tree while executing our own job.
+        sim_pool_wake_below(page, id, open)
+
+        // Execute the job inside `rt_job_run_uncounted` (resets worker scratch arena watermark and
+        // isolates traps without killing the persistent worker thread).
+        let trap = rt_job_run_uncounted(code, env)
+        if trap != 0u32 {
+            let _ = std.rt.atomic_cas_at<u32>(page + SIM_JOB_TRAP_OFF, 0u32, trap, .AcqRel, .Relaxed)
+        }
+
+        // Leave the running count; never touch job pointers after this atomic decrement.
+        let before = std.rt.atomic_fetch_sub_at<u64>(state_addr, SIM_RUNNING, .SeqCst)
+        if ((before >> 5u64) & SIM_FIELD) == 1u64
+            && std.rt.atomic_load_at<u32>(caller_parked_addr, .SeqCst) != 0u32 {
+            let _ = std.rt.atomic_fetch_add_at<u32>(done_futex_addr, 1u32, .Release)
+            std.rt.wake_one_u32(done_futex_addr)
+        }
+    }
+}
+
+/// Ensures at least `needed` (`1..=15`) persistent workers are spawned on `page` (caller holds
+/// dispatch lock). Returns the actual count of spawned workers.
+@overflow(wrap)
+priv fn sim_pool_ensure_workers(page: u64, needed: u64) -> u64 {
+    let spawned = rt_load_u64(page, SIM_SPAWNED_OFF)
+    while spawned < needed {
+        let id = spawned + 1u64
+        let parts = thread_spawn_parts_new(16u64)
+        let parts_addr = thread_spawn_parts_addr(parts)
+        let created = thread_spawn_raw(
+            { => sim_pool_worker_loop(page, id) },
+            parts_addr,
+            .Some("venom-sim-${id}"),
+            .None,
+        )
+        let _ = std.u64.black_box(parts_addr)
+        if created.cb == 0u64 { break }
+        spawned += 1u64
+        rt_store_u64(page, SIM_SPAWNED_OFF, spawned)
+    }
+    spawned
+}
+
+/// Closes the current dispatch to late workers and waits (spin-then-park) for all joined workers
+/// to finish before releasing the caller's stack-borrowed job environment.
+@overflow(wrap)
+priv fn sim_pool_close(page: u64) {
+    let state_addr = page + SIM_STATE_OFF
+    // Atomically clear the `open` bits (low 5 bits) via CAS loop.
+    let mask = SIM_FIELD ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    let word = std.rt.atomic_load_at<u64>(state_addr, .SeqCst)
+    loop {
+        let cleared = word & mask
+        if cleared == word { break }
+        let (now, won) = std.rt.atomic_cas_at<u64>(state_addr, word, cleared, .SeqCst, .SeqCst)
+        if won { break }
+        word = now
+    }
+    // Spin before parking on the completion futex.
+    let spin: u32 = 0u32
+    while spin < SIM_POOL_SPIN_ITERS {
+        if ((std.rt.atomic_load_at<u64>(state_addr, .SeqCst) >> 5u64) & SIM_FIELD) == 0u64 {
+            std.rt.atomic_store_at<u64>(page + SIM_JOB_CODE_OFF, 0u64, .Relaxed)
+            std.rt.atomic_store_at<u64>(page + SIM_JOB_ENV_OFF, 0u64, .Relaxed)
+            return
+        }
+        spin_loop_hint()
+        spin += 1u32
+    }
+    let caller_parked_addr = page + SIM_CALLER_PARKED_OFF
+    let done_futex_addr = page + SIM_DONE_FUTEX_OFF
+    loop {
+        if ((std.rt.atomic_load_at<u64>(state_addr, .SeqCst) >> 5u64) & SIM_FIELD) == 0u64 { break }
+        let seq = std.rt.atomic_load_at<u32>(done_futex_addr, .Acquire)
+        std.rt.atomic_store_at<u32>(caller_parked_addr, 1u32, .SeqCst)
+        if ((std.rt.atomic_load_at<u64>(state_addr, .SeqCst) >> 5u64) & SIM_FIELD) != 0u64
+            && std.rt.atomic_load_at<u32>(done_futex_addr, .SeqCst) == seq {
+            std.rt.park_u32(done_futex_addr, seq)
+        }
+        std.rt.atomic_store_at<u32>(caller_parked_addr, 0u32, .Relaxed)
+    }
+    std.rt.atomic_store_at<u64>(page + SIM_JOB_CODE_OFF, 0u64, .Relaxed)
+    std.rt.atomic_store_at<u64>(page + SIM_JOB_ENV_OFF, 0u64, .Relaxed)
+}
+
+/// Runs `job` concurrently on the calling thread (worker `0`) and up to `total_threads - 1`
+/// persistent spin-then-park workers (`1..total_threads`), blocking until every joined worker
+/// completes. Falls back cleanly to a zero-overhead serial call on `wasm32`, under the BIR VM,
+/// when `total_threads <= 1`, or when called re-entrantly.
+@overflow(wrap)
+pub fn sim_pool_run_scoped_raw(total_threads: u64, job: || -> ()) {
+    if total_threads <= 1u64
+        || std.os.target() is .Wasm
+        || std.perf.steps() != 0u64
+        || tls_get(TLS_SIM_IN_SCOPE) != 0u64 {
+        let prev_wid = tls_get(TLS_SIM_WORKER_ID)
+        tls_set(TLS_SIM_WORKER_ID, 0u64)
+        defer tls_set(TLS_SIM_WORKER_ID, prev_wid)
+        job()
+        return
+    }
+    let page = sim_pool_page()
+    if page == 0u64 {
+        let prev_wid = tls_get(TLS_SIM_WORKER_ID)
+        tls_set(TLS_SIM_WORKER_ID, 0u64)
+        defer tls_set(TLS_SIM_WORKER_ID, prev_wid)
+        job()
+        return
+    }
+    let prev_scope = tls_get(TLS_SIM_IN_SCOPE)
+    let prev_wid = tls_get(TLS_SIM_WORKER_ID)
+    tls_set(TLS_SIM_IN_SCOPE, 1u64)
+    tls_set(TLS_SIM_WORKER_ID, 0u64)
+    defer {
+        tls_set(TLS_SIM_IN_SCOPE, prev_scope)
+        tls_set(TLS_SIM_WORKER_ID, prev_wid)
+    }
+
+    sim_pool_lock_dispatch(page)
+    defer sim_pool_unlock_dispatch(page)
+
+    let capped = if total_threads > SIM_POOL_MAX_THREADS { SIM_POOL_MAX_THREADS } else { total_threads }
+    let desired_pool = capped - 1u64
+    let spawned = sim_pool_ensure_workers(page, desired_pool)
+    let pool_workers = if spawned < desired_pool { spawned } else { desired_pool }
+    if pool_workers == 0u64 {
+        job()
+        return
+    }
+
+    let next_gen = rt_load_u64(page, SIM_LAST_GEN_OFF) + 1u64
+    if next_gen == 0u64 { next_gen = 1u64 }
+    rt_store_u64(page, SIM_LAST_GEN_OFF, next_gen)
+
+    let parts = rt_job_parts_fn(job)
+    let code = parts.0
+    let env = if parts.2 == 0u64 { 0u64 } else { parts.1 }
+
+    std.rt.atomic_store_at<u32>(page + SIM_JOB_TRAP_OFF, 0u32, .Relaxed)
+    std.rt.atomic_store_at<u64>(page + SIM_JOB_CODE_OFF, code, .Relaxed)
+    std.rt.atomic_store_at<u64>(page + SIM_JOB_ENV_OFF, env, .Relaxed)
+
+    let word = (next_gen << SIM_GEN_SHIFT) | pool_workers
+    std.rt.atomic_store_at<u64>(page + SIM_STATE_OFF, word, .SeqCst)
+    sim_pool_wake_below(page, 0u64, pool_workers)
+
+    // Run worker 0 on the calling thread inside the per-job trap firewall so stack-borrowed `env`
+    // outlives every joined worker even if worker 0 traps.
+    let caller_trap = rt_job_run_uncounted(code, env)
+    sim_pool_close(page)
+    let _ = std.u64.black_box(parts.1)
+
+    let worker_trap = std.rt.atomic_load_at<u32>(page + SIM_JOB_TRAP_OFF, .Acquire)
+    let trap = if worker_trap != 0u32 { worker_trap } else { caller_trap }
+    if trap != 0u32 {
+        rt_trap_code(trap.to_u8(), 0u64)
+    }
+}
+
+priv fn rt_trap_code(kind: u8, site: u64) = @intrinsic("rt_trap");

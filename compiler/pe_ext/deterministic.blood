@@ -1,0 +1,128 @@
+/// Venom (`compiler/pe_ext`) compile-time `@deterministic` enforcement seam.
+///
+/// Functions marked `@deterministic` are statically checked by `blood.check` to guarantee
+/// simulation determinism across platforms and thread counts:
+/// - Rejects ambient host/non-deterministic capabilities in declared `needs { ... }`, `provide { ... }`,
+///   service calls (`Service.op(...)`), and callee signatures (`Clock`, `Random`/`Rng`, `Fs`,
+///   `Net`, `Dns`, `Unix`, `Process`, `Env`, `Stdio`, `Tty`, `Host`, `HostTelemetry`, `Threads`,
+///   `Tasks`/`PoolTasks`, `Signals`, `Poll`, `Db`, `TlsRoots`, `Libc`, `Unsafe`, and any `extern service`).
+/// - Allows pure computation, `std.mem.Arena`, `std.sync.SimPool`, deterministic engine services
+///   (e.g. `SimClock`, `SimRng` / user-defined deterministic services without ambient caps).
+/// - Rejects direct calls to known non-deterministic `std` / `std.rt` functions that bypass
+///   capability services (e.g. `std.sync.next_unique_id`, `std.sync.latch_process_seed`,
+///   `std.rt.monotonic_ns`, `std.rt.wall_ns`, `std.rt.now_ns`, `std.mem.trim_heap`, `std.os.*`,
+///   `std.time.now*`, `std.rand.*`, `std.tasks.PoolTasks.*`, `std.perf.*`).
+namespace compiler;
+
+/// Returns a human-readable refusal reason if service `name` (or any `extern service` when
+/// `foreign` is true) violates `@deterministic`, or `None` when allowed.
+pub fn pe_ext_det_check_service(name: str, foreign: bool) -> Option<str> {
+    if foreign {
+        let label = if name.len() > 0u64 { "`$name`" } else { "an `extern service`" }
+        return .Some("@deterministic forbids foreign `extern service` $label (host FFI is non-deterministic)")
+    }
+    if name.len() == 0u64 { return .None }
+    match name {
+        "std.sys.Clock" | "std.sys.Clock.Live" | "std.sys.SystemClock" =>
+            return .Some("@deterministic forbids wall/monotonic `Clock` capability (`$name`); pass deterministic tick/dt state instead"),
+        "std.sys.Random" | "std.sys.Random.Live" | "std.sys.SystemRandom" =>
+            return .Some("@deterministic forbids host `Random`/`Rng` capability (`$name`); use an explicit seeded deterministic PRNG"),
+        "std.sys.Fs" | "std.sys.Fs.Live" | "std.sys.SystemFs" =>
+            return .Some("@deterministic forbids filesystem `Fs` capability (`$name`)"),
+        "std.sys.Net" | "std.sys.Net.Live" | "std.sys.SystemNet"
+        | "std.sys.Dns" | "std.sys.Dns.Live" | "std.sys.Unix" | "std.sys.Unix.Live"
+        | "std.sys.TlsRoots" | "std.sys.TlsRoots.Live" =>
+            return .Some("@deterministic forbids network `Net` capability (`$name`)"),
+        "std.sys.Process" | "std.sys.Process.Live" | "std.sys.SystemProcess" =>
+            return .Some("@deterministic forbids subprocess `Process` capability (`$name`)"),
+        "std.sys.Env" | "std.sys.Env.Live" | "std.sys.SystemEnv" =>
+            return .Some("@deterministic forbids environment `Env` capability (`$name`)"),
+        "std.sys.Stdio" | "std.sys.Stdio.Live" | "std.sys.SystemStdio"
+        | "std.sys.Tty" | "std.sys.Tty.Live" =>
+            return .Some("@deterministic forbids `Stdio`/`Tty` capability (`$name`)"),
+        "std.sys.Host" | "std.sys.Host.Live" | "std.sys.HostTelemetry" =>
+            return .Some("@deterministic forbids host bundle/telemetry capability (`$name`)"),
+        "std.sys.Threads" | "std.sys.Threads.Live" | "std.sys.Signals" | "std.sys.Poll"
+        | "std.sys.Db" | "std.sys.Caps" =>
+            return .Some("@deterministic forbids host OS capability (`$name`)"),
+        "std.tasks.Tasks" | "std.tasks.PoolTasks" =>
+            return .Some("@deterministic forbids non-deterministic task scheduler (`$name`); use `std.sync.SimPool`"),
+        "std.os.Libc" | "std.Unsafe" =>
+            return .Some("@deterministic forbids unchecked host/unsafe capability (`$name`)"),
+        _ => (),
+    }
+    if pe_ext_det_is_forbidden_short_service(name) {
+        return .Some("@deterministic forbids non-deterministic capability (`$name`)")
+    }
+    if name.starts_with("std.sys.") {
+        return .Some("@deterministic forbids host system service/layer (`$name`)")
+    }
+    .None
+}
+
+/// Checks short/unqualified or custom-namespace non-deterministic service names (`Clock`, `Rng`,
+/// `Random`, `Fs`, `Net`, `Process`, `Env`) while explicitly permitting deterministic simulation
+/// services such as `SimClock`, `SimRng`, `SimPool`, and `Arena`.
+priv fn pe_ext_det_is_forbidden_short_service(name: str) -> bool {
+    let tail = pe_ext_det_last_segment(name)
+    match tail {
+        "Clock" | "Rng" | "Random" | "Fs" | "Net" | "Process" | "Env"
+        | "PoolTasks" | "SystemClock" | "SystemRandom" | "SystemFs"
+        | "SystemNet" | "SystemProcess" | "SystemEnv" | "Host" | "Libc" => true,
+        _ => false,
+    }
+}
+
+priv fn pe_ext_det_last_segment(name: str) -> str {
+    let i = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == 46u8 {
+            return name[(i + 1u64)..name.len()].clone()
+        }
+    }
+    name.clone()
+}
+
+/// Checks a direct function call target `name` inside a `@deterministic` function/closure.
+/// Rejects known non-deterministic `std` / `std.rt` functions that operate without an ambient
+/// capability service (wall/monotonic clocks, process-unique IDs/seeds, OS/thread/heap probes).
+pub fn pe_ext_det_check_call(name: str) -> Option<str> {
+    if name.len() == 0u64 { return .None }
+    match name {
+        "std.sync.next_unique_id" | "std.sync.latch_process_seed" =>
+            return .Some("@deterministic forbids process-global non-deterministic state (`$name`)"),
+        "std.mem.trim_heap" =>
+            return .Some("@deterministic forbids host allocator side-effect (`$name`)"),
+        "std.rt.monotonic_ns" | "std.rt.wall_ns" | "std.rt.now_ns"
+        | "std.rt.wall_clock_ns" | "std.rt.wall_clock_secs" =>
+            return .Some("@deterministic forbids host clock intrinsic (`$name`)"),
+        _ => (),
+    }
+    if name.starts_with("std.os.") && name != "std.os.target" && name != "std.os.target_os" && name != "std.os.host_cpu" {
+        return .Some("@deterministic forbids OS host call (`$name`)")
+    }
+    if name.starts_with("std.sys.") {
+        return .Some("@deterministic forbids host system call (`$name`)")
+    }
+    if name.starts_with("std.time.now") || name.starts_with("std.time.Instant.")
+        || name.starts_with("std.time.SystemTime.") || name.starts_with("std.time.sleep") {
+        return .Some("@deterministic forbids wall/monotonic time call (`$name`)")
+    }
+    if name.starts_with("std.rand.") {
+        return .Some("@deterministic forbids ambient RNG call (`$name`); use an explicit seeded PRNG")
+    }
+    if name.starts_with("std.tasks.PoolTasks.") || name.starts_with("std.tasks.par_") {
+        return .Some("@deterministic forbids `std.tasks` dynamic scheduling (`$name`); use `std.sync.SimPool`")
+    }
+    if name.starts_with("std.perf.") {
+        return .Some("@deterministic forbids hardware/perf counter probe (`$name`)")
+    }
+    .None
+}
+
+/// Checks whether a `std.meta.ExprNode` concurrency construct (`scope`/`fork`/`all`/`race`/
+/// `with_timeout`) is allowed inside `@deterministic`.
+pub fn pe_ext_det_forbid_conc_reason() -> str {
+    "@deterministic forbids unstructured/racing `scope`/`fork`/`all`/`race`/`with_timeout` concurrency; use `std.sync.SimPool` for deterministic parallel fan-out"
+}

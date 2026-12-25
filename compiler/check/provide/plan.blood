@@ -117,6 +117,14 @@ pub fn provide_items(env: Env, mut s: State, r: Request, items: Vec<std.meta.Pro
             services.push(entry)
         }
     }
+    if s.deterministic {
+        for entry in services {
+            check_deterministic_service(env, entry.path, at)?
+            for svc in provided_entry_services(env, entry, at)? {
+                check_deterministic_service(env, svc, at)?
+            }
+        }
+    }
     if !provide_opens_region(env, services, at)? { return provide_wired(env, mut s, r, services, calls, eager_ps, bundle_ps, body, at)? }
     // A layer named for `Arena` is the region the bare service opens (Issue #148): its block owns
     // what it bumps, frees it on every exit, and refuses a slice that would outlive it.

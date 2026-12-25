@@ -1,26 +1,60 @@
 /// Unit tests for Venom's `compiler/pe_ext` strict IEEE-754 floating-point determinism seam.
 namespace compiler;
 
-test "FpStrictMode helpers, attr fragment, NaN gate, and tool-flag isolation" {
+test "FpStrictMode two-tier helpers, attr fragment, selective NaN gate, and tool-flag isolation" {
     assert !FpStrictMode.Off.is_strict()
     assert FpStrictMode.Strict.is_strict()
+    assert FpStrictMode.FullNan.is_strict()
+    assert !FpStrictMode.Off.is_full_nan()
+    assert !FpStrictMode.Strict.is_full_nan()
+    assert FpStrictMode.FullNan.is_full_nan()
+
+    assert FpStrictMode.Off.code() == 0u8
+    assert FpStrictMode.Strict.code() == 1u8
+    assert FpStrictMode.FullNan.code() == 2u8
+    assert FpStrictMode.from_value("off") == .Some(FpStrictMode.Off)
+    assert FpStrictMode.from_value("strict") == .Some(FpStrictMode.Strict)
+    assert FpStrictMode.from_value("full-nan") == .Some(FpStrictMode.FullNan)
+    assert FpStrictMode.from_value("bogus") is .None
+
     assert FpStrictMode.Off.tag() == "off"
     assert FpStrictMode.Strict.tag() == "strict"
+    assert FpStrictMode.FullNan.tag() == "full-nan"
     assert FpStrictMode.Off.flag() is .None
     assert FpStrictMode.Strict.flag() == .Some("--fp-strict")
+    assert FpStrictMode.FullNan.flag() == .Some("--fp-strict=full-nan")
 
     assert pe_ext_fp_strict_attr_fragment(FpStrictMode.Off) == ""
     assert pe_ext_fp_strict_attr_fragment(FpStrictMode.Strict) == " \"denormal-fp-math\"=\"ieee,ieee\""
+    assert pe_ext_fp_strict_attr_fragment(FpStrictMode.FullNan) == " \"denormal-fp-math\"=\"ieee,ieee\""
+
+    // Two-tier NaN canonicalization gate:
+    // - Off: never outside monotonic_contracts
+    // - Strict: canonicalizes NaN-origin ops (fdiv/frem/sqrt/fpext/fptrunc), NOT fadd/fsub/fmul
+    // - FullNan: canonicalizes both Arith and Origin ops
+    assert !pe_ext_should_canon_nan_op(false, FpStrictMode.Off, FpCanonOp.Arith)
+    assert !pe_ext_should_canon_nan_op(false, FpStrictMode.Off, FpCanonOp.Origin)
+    assert pe_ext_should_canon_nan_op(true, FpStrictMode.Off, FpCanonOp.Arith)
+    assert pe_ext_should_canon_nan_op(true, FpStrictMode.Off, FpCanonOp.Origin)
+
+    assert !pe_ext_should_canon_nan_op(false, FpStrictMode.Strict, FpCanonOp.Arith)
+    assert pe_ext_should_canon_nan_op(false, FpStrictMode.Strict, FpCanonOp.Origin)
+    assert pe_ext_should_canon_nan_op(true, FpStrictMode.Strict, FpCanonOp.Arith)
+
+    assert pe_ext_should_canon_nan_op(false, FpStrictMode.FullNan, FpCanonOp.Arith)
+    assert pe_ext_should_canon_nan_op(false, FpStrictMode.FullNan, FpCanonOp.Origin)
 
     assert !pe_ext_should_canon_nan(false, FpStrictMode.Off)
     assert pe_ext_should_canon_nan(true, FpStrictMode.Off)
     assert pe_ext_should_canon_nan(false, FpStrictMode.Strict)
-    assert pe_ext_should_canon_nan(true, FpStrictMode.Strict)
+    assert pe_ext_should_canon_nan(false, FpStrictMode.FullNan)
 
     assert pe_ext_fp_strict_tool_flags("-O3", FpStrictMode.Off) == "-O3"
     assert pe_ext_fp_strict_tool_flags("", FpStrictMode.Strict) == "fp=strict"
+    assert pe_ext_fp_strict_tool_flags("", FpStrictMode.FullNan) == "fp=full-nan"
     assert pe_ext_fp_strict_tool_flags("-O3", FpStrictMode.Strict) == "-O3;fp=strict"
-    assert pe_ext_fp_strict_tool_flags("-O3;fp=strict", FpStrictMode.Strict) == "-O3;fp=strict"
+    assert pe_ext_fp_strict_tool_flags("-O3;fp=strict", FpStrictMode.FullNan) == "-O3;fp=full-nan"
+    assert pe_ext_fp_strict_tool_flags("-O3;fp=full-nan", FpStrictMode.Strict) == "-O3;fp=strict"
     assert pe_ext_fp_strict_tool_flags("-O3;fp=off;sanitizer=asan", FpStrictMode.Strict) == "-O3;sanitizer=asan;fp=strict"
     // Segment matching is `;`-delimited: a custom segment ending in `fp=off` stays intact.
     assert pe_ext_fp_strict_tool_flags("my_fp=off;-O3", FpStrictMode.Strict) == "my_fp=off;-O3;fp=strict"
@@ -28,12 +62,17 @@ test "FpStrictMode helpers, attr fragment, NaN gate, and tool-flag isolation" {
     let base = test_emitter_id(77, "-O3")?
     let e_off = unit_emitter_id_fp_strict(base.clone(), FpStrictMode.Off)
     let e_strict = unit_emitter_id_fp_strict(base.clone(), FpStrictMode.Strict)
+    let e_full = unit_emitter_id_fp_strict(base.clone(), FpStrictMode.FullNan)
     let h_base = hash_hex(unit_blob_key("b2.pe-ext.fp.v1", base, "x"), 64)
     let h_off = hash_hex(unit_blob_key("b2.pe-ext.fp.v1", e_off, "x"), 64)
     let h_strict = hash_hex(unit_blob_key("b2.pe-ext.fp.v1", e_strict.clone(), "x"), 64)
+    let h_full = hash_hex(unit_blob_key("b2.pe-ext.fp.v1", e_full.clone(), "x"), 64)
     assert h_off == h_base
     assert h_strict != h_base
+    assert h_full != h_base
+    assert h_full != h_strict
     assert hash_hex(unit_blob_key("b2.pe-ext.fp.v1", unit_emitter_id_fp_strict(e_strict, FpStrictMode.Strict), "x"), 64) == h_strict
+    assert hash_hex(unit_blob_key("b2.pe-ext.fp.v1", unit_emitter_id_fp_strict(e_full, FpStrictMode.FullNan), "x"), 64) == h_full
 }
 
 test "pe_ext_audit_fp_strict_ir accepts clean strict IR and ignores %nsz, fastcc, comments, and strings" {
@@ -87,24 +126,57 @@ test "pe_ext_audit_fp_strict_ir rejects fast-math flags, llvm.fma/fmuladd, and m
     assert reasons.contains("denormal-fp-math")
 }
 
-test "UnitInput.fp_strict emits ieee denormals, preserves Off bytes, and moves unit_input_key" {
+test "UnitInput.fp_strict emits ieee denormals, preserves Off bytes, and isolates Strict vs FullNan keys" {
     let w = three_fn_wire(11, true)
     let base = fixture_unit_input(w, 1, StepCount.Off, false)?
     let ir_default = emit_fn_unit(base.clone())?
 
     let u_off = UnitInput { fp_strict: FpStrictMode.Off, ..base.clone() }
     let u_strict = UnitInput { fp_strict: FpStrictMode.Strict, ..base.clone() }
+    let u_full = UnitInput { fp_strict: FpStrictMode.FullNan, ..base.clone() }
 
     let ir_off = emit_fn_unit(u_off.clone())?
     let ir_strict = emit_fn_unit(u_strict.clone())?
+    let ir_full = emit_fn_unit(u_full.clone())?
 
     assert ir_off == ir_default
     assert !ir_off.contains("\"denormal-fp-math\"=\"ieee,ieee\"")
     assert ir_strict.contains("\"denormal-fp-math\"=\"ieee,ieee\"")
+    assert ir_full.contains("\"denormal-fp-math\"=\"ieee,ieee\"")
     assert pe_ext_audit_fp_strict_ir("unit_strict", ir_strict).len() == 0u64
+    assert pe_ext_audit_fp_strict_ir("unit_full", ir_full).len() == 0u64
 
     let em = test_emitter_id(1, "-O3")?
     let k_off = hash_hex(unit_input_key(u_off, em.clone()), 64)
-    let k_strict = hash_hex(unit_input_key(u_strict, em), 64)
+    let k_strict = hash_hex(unit_input_key(u_strict, em.clone()), 64)
+    let k_full = hash_hex(unit_input_key(u_full, em), 64)
     assert k_off != k_strict
+    assert k_full != k_off
+    assert k_full != k_strict
+}
+
+test "CLI parse accepts --fp-strict, --fp-strict=strict, --fp-strict=full-nan, --fp-strict=off, and rejects bad values" {
+    let inv_default = blood.drive.parse_args(["build", "app.main", "-o", "/tmp/a"], "", blood.diag.RenderFormat.Compact)?
+    assert inv_default.cmd is blood.drive.Command.Build { fp_strict: FpStrictMode.Off, .. }
+
+    let inv_bare = blood.drive.parse_args(["build", "--fp-strict", "app.main", "-o", "/tmp/a"], "", blood.diag.RenderFormat.Compact)?
+    assert inv_bare.cmd is blood.drive.Command.Build { fp_strict: FpStrictMode.Strict, .. }
+
+    let inv_strict = blood.drive.parse_args(["build", "--fp-strict=strict", "app.main", "-o", "/tmp/a"], "", blood.diag.RenderFormat.Compact)?
+    assert inv_strict.cmd is blood.drive.Command.Build { fp_strict: FpStrictMode.Strict, .. }
+
+    let inv_full = blood.drive.parse_args(["build", "--fp-strict=full-nan", "app.main", "-o", "/tmp/a"], "", blood.diag.RenderFormat.Compact)?
+    assert inv_full.cmd is blood.drive.Command.Build { fp_strict: FpStrictMode.FullNan, .. }
+
+    let inv_off = blood.drive.parse_args(["build", "--fp-strict=off", "app.main", "-o", "/tmp/a"], "", blood.diag.RenderFormat.Compact)?
+    assert inv_off.cmd is blood.drive.Command.Build { fp_strict: FpStrictMode.Off, .. }
+
+    let rejected = try {
+        let _ = blood.drive.parse_args(["build", "--fp-strict=fast", "app.main", "-o", "/tmp/a"], "", blood.diag.RenderFormat.Compact)?
+        false
+    } catch {
+        blood.drive.CliError.BadOperand { .. } => true,
+        _ => false,
+    }
+    assert rejected
 }

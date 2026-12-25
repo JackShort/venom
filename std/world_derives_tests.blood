@@ -1,0 +1,179 @@
+/// Unit tests for `std.Component`, `std.State`, and `std.WorldCoord` (canonical JSON schema,
+/// canonical binary snapshot/restore with NaN canonicalization, BLAKE3 state hash, and
+/// compiler-checked `shift_frame(delta)`).
+namespace std.world_derives_tests;
+
+@derive(std.Eq, std.Show, std.Component, std.WorldCoord)
+priv struct TransformComp {
+    pos: std.WorldPos,
+    scale: f64,
+    anchor: Option<std.WorldPos>,
+}
+
+@derive(std.Eq, std.Show, std.Component, std.WorldCoord)
+priv struct BodyEntity {
+    id: u64,
+    transform: TransformComp,
+    trail: Vec<std.WorldPos>,
+    label: str,
+}
+
+@derive(std.Eq, std.Show, std.State)
+priv struct SimSnapshot {
+    tick: u64,
+    dt: f64,
+    bodies: Vec<BodyEntity>,
+    active: bool,
+}
+
+test "std.Component emits canonical JSON schema, stable ID, and lossless binary snapshot with NaN canonicalization" {
+    let cid = std.Component.component_id<TransformComp>()
+    assert cid != 0u64
+    let schema = std.Component.component_schema_json<TransformComp>()
+    assert schema.contains("\"kind\":\"component\"")
+    assert schema.contains("\"name\":\"pos\"") && schema.contains("\"type\":\"std.WorldPos\"")
+    assert schema.contains("\"name\":\"anchor\"") && schema.contains("\"optional\":true")
+
+    let t = TransformComp {
+        pos: std.WorldPos.new(1000.5, -250.25, 42.0),
+        scale: 1.25,
+        anchor: .Some(std.WorldPos.new(10.0, 20.0, 30.0)),
+    }
+    let buf: Vec<u8> = []
+    std.Component.snapshot_encode(t, mut buf)
+    let cur: u64 = 0u64
+    let back = std.Component.snapshot_decode<TransformComp>(buf.view_of(), mut cur)
+    assert cur == buf.len()
+    assert back == .Ok(t)
+
+    // Non-canonical negative-payload NaN canonicalizes to 0x7ff8_0000_0000_0000 on snapshot encode
+    let nan_a = TransformComp { pos: std.WorldPos.new(std.f64.from_bits(0xfff8_0000_0000_0123u64), 0.0, 0.0), scale: 1.0, anchor: .None }
+    let nan_b = TransformComp { pos: std.WorldPos.new(std.f64.from_bits(0x7ff8_0000_0000_0000u64), 0.0, 0.0), scale: 1.0, anchor: .None }
+    let ba: Vec<u8> = []
+    let bb: Vec<u8> = []
+    std.Component.snapshot_encode(nan_a, mut ba)
+    std.Component.snapshot_encode(nan_b, mut bb)
+    assert ba == bb
+}
+
+test "std.WorldCoord shifts direct, Option, Vec, and nested WorldCoord fields consistently" {
+    let body = BodyEntity {
+        id: 7u64,
+        transform: TransformComp {
+            pos: std.WorldPos.new(10000.0, 200.0, -5000.0),
+            scale: 2.0,
+            anchor: .Some(std.WorldPos.new(10010.0, 205.0, -4990.0)),
+        },
+        trail: [std.WorldPos.new(9999.0, 200.0, -5000.0), std.WorldPos.new(10000.0, 200.0, -5000.0)],
+        label: "hero",
+    }
+    assert std.WorldCoord.world_coord_field_count<TransformComp>() == 2u64
+    assert std.WorldCoord.world_coord_field_count<BodyEntity>() == 2u64
+
+    let delta = std.WorldPos.new(10000.0, 0.0, -5000.0)
+    std.WorldCoord.shift_frame(mut body, delta)
+
+    assert body.transform.pos == std.WorldPos.new(0.0, 200.0, 0.0)
+    assert body.transform.scale == 2.0
+    assert body.transform.anchor == .Some(std.WorldPos.new(10.0, 205.0, 10.0))
+    assert body.trail[0u64] == std.WorldPos.new(-1.0, 200.0, 0.0)
+    assert body.trail[1u64] == std.WorldPos.new(0.0, 200.0, 0.0)
+    assert body.id == 7u64 && body.label == "hero"
+}
+
+test "std.State encodes, restores, and computes deterministic BLAKE3 state_hash" {
+    let snap = SimSnapshot {
+        tick: 120u64,
+        dt: 1.0 / 60.0,
+        bodies: [
+            BodyEntity {
+                id: 1u64,
+                transform: TransformComp { pos: std.WorldPos.new(1.0, 2.0, 3.0), scale: 1.0, anchor: .None },
+                trail: [std.WorldPos.new(0.5, 1.5, 2.5)],
+                label: "crate",
+            },
+        ],
+        active: true,
+    }
+    let schema = std.State.state_schema_json<SimSnapshot>()
+    assert schema.contains("\"kind\":\"state\"") && schema.contains("\"name\":\"bodies\"")
+
+    let bytes: Vec<u8> = []
+    std.State.state_encode(snap, mut bytes)
+    let cur: u64 = 0u64
+    let restored = std.State.state_decode<SimSnapshot>(bytes.view_of(), mut cur)
+    assert cur == bytes.len()
+    let .Ok(snap2) = restored else { assert false; return }
+    assert snap2 == snap
+    assert std.State.state_hash(snap) == std.State.state_hash(snap2)
+    assert std.State.state_hash(snap) == std.hash.blake3(bytes.view_of())
+}
+
+test "derive_world_coord refuses struct containing unshifted nested WorldPos without WorldCoord impl" {
+    // Def 0: Outer { inner: Inner }, Def 1: WorldCoord trait, Def 2: Inner { p: std.WorldPos }, Def 3: std.WorldPos
+    // `implemented` is empty so Inner does NOT implement WorldCoord!
+    let wp_def = std.meta.DefInfo {
+        name: "WorldPos",
+        has_origin: true,
+        shape: std.meta.DefShape.Struct { linear: false, fields: [] },
+        path: "std.WorldPos",
+        generic_path: "",
+        type_args: [],
+    }
+    let inner_def = std.meta.DefInfo {
+        name: "Inner",
+        has_origin: true,
+        shape: std.meta.DefShape.Struct {
+            linear: false,
+            fields: [std.meta.Field { name: "p", ty: std.meta.Ty { id: 0u64 }, born: "p", attrs: [], refined: .None }],
+        },
+        path: "t.Inner",
+        generic_path: "",
+        type_args: [],
+    }
+    let outer_def = std.meta.DefInfo {
+        name: "Outer",
+        has_origin: true,
+        shape: std.meta.DefShape.Struct {
+            linear: false,
+            fields: [std.meta.Field { name: "inner", ty: std.meta.Ty { id: 1u64 }, born: "inner", attrs: [], refined: .None }],
+        },
+        path: "t.Outer",
+        generic_path: "",
+        type_args: [],
+    }
+    let tr_def = std.meta.DefInfo {
+        name: "WorldCoord",
+        has_origin: true,
+        shape: std.meta.DefShape.Trait { fns: [] },
+        path: "std.WorldCoord",
+        generic_path: "",
+        type_args: [],
+    }
+    let helper_defs: Vec<std.meta.DefInfo> = [
+        outer_def,
+        tr_def,
+        inner_def,
+        wp_def,
+        std.meta.DefInfo { name: "shift", has_origin: true, shape: std.meta.DefShape.Other, path: "std.WorldPos.shift", generic_path: "", type_args: [] },
+        std.meta.DefInfo { name: "world_shift_opt_pos", has_origin: true, shape: std.meta.DefShape.Other, path: "std.world_shift_opt_pos", generic_path: "", type_args: [] },
+        std.meta.DefInfo { name: "world_shift_vec_pos", has_origin: true, shape: std.meta.DefShape.Other, path: "std.world_shift_vec_pos", generic_path: "", type_args: [] },
+    ]
+    let s = std.meta.Schema {
+        target: std.meta.Def { id: 0u64 },
+        trait_def: std.meta.Def { id: 1u64 },
+        defs: helper_defs,
+        types: [
+            std.meta.TyNode.Named { def: std.meta.Def { id: 3u64 }, args: [] },
+            std.meta.TyNode.Named { def: std.meta.Def { id: 2u64 }, args: [] },
+        ],
+        implemented: [],
+        uses: [std.meta.Def { id: 3u64 }, std.meta.Def { id: 4u64 }, std.meta.Def { id: 5u64 }, std.meta.Def { id: 6u64 }],
+        layouts: [],
+        def_attrs: [],
+    }
+    assert match std.derive_world_coord(s) {
+        std.meta.DerivePlan.Refuse { field, reason } => field == "inner" && reason.contains("std.WorldPos"),
+        _ => false,
+    }
+}
