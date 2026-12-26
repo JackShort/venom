@@ -122,7 +122,7 @@ pub fn FailureId.text(id: FailureId) -> str {
 /// On free drivers (`campaign`, `sweep`, `simulate`, `simulate_with`), a non-empty `name` takes
 /// precedence over the positional `name` argument. When both are empty, `Spec` and free drivers
 /// fall back to `"campaign"` or `"sweep"` so emitted `bt1_` replay tokens carry a non-empty suite
-/// (call-site `file:line` naming awaits `std.Site` / `@caller` in `std`).
+/// (call-site `file:line` naming from a `@caller` parameter is not built yet).
 pub struct CampaignOptions {
     pub seed: u64 = 1u64,
     pub trials: u64 = 128u64,

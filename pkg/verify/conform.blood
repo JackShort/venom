@@ -31,7 +31,7 @@ pub trait Snapshot<Snap> {
 /// Options for `Spec.conform` and `Spec.try_conform`.
 ///
 /// - `name`: suite name stamped onto failure ids and verdict details. When empty, defaults to
-///   `"conform"` (call-site `file:line` derivation awaits `std.Site` / `@caller` in `std`).
+///   `"conform"` (call-site `file:line` derivation from a `@caller` parameter is not built yet).
 /// - `mode`: whether to stop at the first failure (`.FirstFailure`) or harvest every distinct
 ///   failure id (`.HarvestAll`).
 pub struct ConformOptions {
@@ -42,7 +42,7 @@ pub struct ConformOptions {
 /// Options for `Spec.refine`, `Spec.try_refine`, `Spec.refine_out`, and `Spec.try_refine_out`.
 ///
 /// - `name`: suite name stamped onto failure ids and verdict details. When empty, defaults to
-///   `"refine"` (call-site `file:line` derivation awaits `std.Site` / `@caller` in `std`).
+///   `"refine"` (call-site `file:line` derivation from a `@caller` parameter is not built yet).
 /// - `max_stutter`: maximum accepted stuttering retries per legal edge where the projected state
 ///   stays at the source state before progressing to the target state.
 /// - `mode`: whether to stop at the first failure (`.FirstFailure`) or harvest every distinct

@@ -1,0 +1,43 @@
+/// `@caller`: a function learns the place of its call, and a wrapper hands its own caller's on.
+namespace std;
+
+priv fn site_of(label: str, @caller site: Site) -> Site { let _ = label; site }
+
+priv fn site_wrapped(@caller site: Site) -> Site { site_of("inner") }
+
+priv fn site_plain() -> Site { site_of("plain") }
+
+/// The line of a shown `file:line`, or 0 when the build carries no sources.
+priv fn line_in(place: str) -> u64 {
+    let .Some(colon) = (try std.text.rfind(place, ":")).ok() else { return 0 }
+    (try std.text.parse_u64(place[colon + 1..])).ok() ?? 0
+}
+
+test "std.Site: two calls on different lines show different places" {
+    let first = site_of("a")
+    let second = site_of("b")
+    assert "$first" == "" || "$first" != "$second"
+}
+
+test "std.Site: one call shows one place each time it runs" {
+    let same = [site_of("loop") for i in 0u64..2u64]
+    assert "${same[0]}" == "${same[1]}"
+}
+
+test "std.Site: the line counts up with the calls" {
+    let first = site_of("a")
+    let second = site_of("b")
+    assert "$first" == "" || line_in("$second") == line_in("$first") + 1u64
+}
+
+test "std.Site: a wrapper reports its caller, a plain function itself" {
+    let direct = site_of("here"); let wrapped = site_wrapped()
+    assert "$direct" == "$wrapped"
+    assert "$direct" == "" || "${site_plain()}" != "$direct"
+}
+
+test "std.Site: a site passed by hand is kept" {
+    let mine = site_of("a")
+    let kept = site_of("b", mine)
+    assert "$kept" == "$mine"
+}

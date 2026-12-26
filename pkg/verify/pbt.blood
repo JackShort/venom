@@ -16,7 +16,7 @@ namespace verify
 /// (`verify.check_compare`, `verify.compare`) drivers.
 ///
 /// - `seed == 0` derives a deterministic non-zero seed via FNV-1a from the resolved suite name
-///   (call-site `file:line` derivation awaits `std.Site` / `@caller` in `std`).
+///   (call-site `file:line` derivation from a `@caller` parameter is not built yet).
 /// - `name == ""` defaults to `"property"` (or `"compare"` for differential checks) so emitted
 ///   `bt1_` replay tokens carry a non-empty suite and round-trip via `replay:`.
 /// - Non-empty `replay` runs only that `bt1_` token strictly, ignoring `trials` and `regress`.

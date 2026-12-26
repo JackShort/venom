@@ -111,6 +111,15 @@ priv fn diag_location(site: u64) -> (u64, u64) {
     (base, n)
 }
 
+/// The `file:line` text a located site names, copied out of its record, or `""` when the site is
+/// not located. `site` is `0`, a compact `wasm32` tag or the address of a record the emitter wrote;
+/// [[std.Site]] is the type that can only hold one of those.
+pub fn std.rt.site_location(site: u64) -> str {
+    let (base, len) = diag_location(site)
+    if len == 0u64 { return "" }
+    std.text.from_utf8_lossy(diag_slice(DiagBytes { addr: base, bytes: len }, base, len))
+}
+
 /// The writes that make up one diagnostic line: the first `count` entries of `ptrs` and `lens`, in
 /// order. `ptrs` borrow the site's location, the caller's text, static literals or `buf`, so the
 /// caller keeps the site and the text live until the last write. `buf` is the heap block a

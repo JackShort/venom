@@ -31,7 +31,7 @@ pub fn Call.indeterminate<A>(client: u16, invoke_t: u64, key: u64, move op: A) -
 }
 
 /// Default suite name stamped when `LinearOptions.name` is empty (call-site `file:line` naming
-/// awaits `std.Site` / `@caller` in `std`).
+/// from a `@caller` parameter is not built yet).
 priv const DEFAULT_LINEAR_SUITE: str = "linearizable"
 
 /// Options for `Spec.linearizable` and `Spec.try_linearizable`.
@@ -44,7 +44,7 @@ priv const DEFAULT_LINEAR_SUITE: str = "linearizable"
 /// - `shrink_replays`: replays a shrink may spend minimizing a failing history.
 /// - `name`: suite name stamped onto failure ids, details, and `bt1_` replay tokens. When empty,
 ///   defaults to `"linearizable"` so emitted tokens carry a non-empty suite and round-trip via
-///   `replay:` (call-site `file:line` derivation awaits `std.Site` / `@caller` in `std`).
+///   `replay:` (call-site `file:line` derivation from a `@caller` parameter is not built yet).
 /// - `replay`: when non-empty, strictly replays only this saved `bt1_` token instead of running
 ///   the full linearizability search.
 pub struct LinearOptions {

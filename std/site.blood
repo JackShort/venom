@@ -1,0 +1,30 @@
+/// std: where a call was written.
+///
+/// A function whose last parameter is `@caller site: std.Site` learns the place of the call that
+/// reached it, without the caller writing anything:
+///
+/// ```
+/// fn need(ok: bool, what: str, @caller site: std.Site) {
+///     if !ok { report("$site: $what") }
+/// }
+/// ```
+///
+/// A function with a `@caller` parameter of its own passes it on, so a wrapper reports its own
+/// caller's line. A site is one word, the address of a record the emitter already keeps, so it
+/// costs a constant. The compiler fills it (compiler/check/call/args.blood).
+namespace std;
+
+/// The mark of a function's last parameter that receives its call's site: `@caller site: std.Site`.
+@derive(Copy)
+pub struct caller {}
+
+/// The place of one call, which only the compiler makes. Native builds know its file and line;
+/// a freestanding `wasm32` image does not.
+@derive(Copy)
+pub struct Site { priv record: u64 }
+
+/// A site shows as its call's `file:line`, or as `""` when the build does not know it. There are
+/// no methods: a function that takes a site last is one whose caller fills it.
+impl std.Show for Site {
+    fn show(x: Self, mut out: str) { out.push(std.rt.site_location(x.record)) }
+}
