@@ -900,6 +900,84 @@ impl<T: std.Json> std.Json for Vec<T> {
     fn absent() -> Vec<T> fails { std.json.Bad } { [] }
 }
 
+/// Opens a JSON list of a fixed number of items, and returns the depth of its items.
+priv fn json_array_open(bytes: [u8], mut at: u64, depth: u64) -> u64 fails { std.json.Bad } {
+    let start: u64 = std.json.skip_ws(bytes, at)
+    if start >= bytes.len || bytes[start] != '[' { fail json_bad_at(bytes, mut at, start, "a list") }
+    if depth >= std.json.MAX_DEPTH { fail json_bad_depth(start, false) }
+    at = start + 1
+    depth + 1
+}
+
+/// Passes the `,` before another item, or the `]` after the last one: a list of any other length
+/// fails with `wanted`, which names both.
+priv fn json_array_step(bytes: [u8], mut at: u64, sign: u8, wanted: str) fails { std.json.Bad } {
+    let p: u64 = std.json.skip_ws(bytes, at)
+    if p >= bytes.len || bytes[p] != sign { fail json_bad_punct_at(bytes, mut at, p, wanted) }
+    at = p + 1
+}
+
+/// Writes the items of a fixed-size array as a JSON list.
+priv fn json_put_array<T: std.Json>(items: [T], mut out: [u8], mut at: u64) {
+    json_put_byte(mut out, mut at, '[')
+    for i in 0..items.len {
+        if i > 0 { json_put_byte(mut out, mut at, ',') }
+        std.Json.to_json(items[i], mut out, mut at)
+    }
+    json_put_byte(mut out, mut at, ']')
+}
+
+/// A fixed-size array, such as a point `[f64; 3]`, is a JSON list of exactly that many items.
+impl<T: std.Json> std.Json for [T; 2] {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { json_put_array(x, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let inner = json_array_open(bytes, mut at, depth)?
+        let a: T = std.Json.from_json_at(bytes, mut at, inner)?
+        json_array_step(bytes, mut at, ',', "`,` (a list of 2)")?
+        let b: T = std.Json.from_json_at(bytes, mut at, inner)?
+        json_array_step(bytes, mut at, ']', "`]` (a list of 2)")?;
+        [a, b]
+    }
+    fn absent() -> Self fails { std.json.Bad } { [std.Json.absent<T>()?, std.Json.absent<T>()?] }
+}
+
+/// A list of exactly three items.
+impl<T: std.Json> std.Json for [T; 3] {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { json_put_array(x, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let inner = json_array_open(bytes, mut at, depth)?
+        let a: T = std.Json.from_json_at(bytes, mut at, inner)?
+        json_array_step(bytes, mut at, ',', "`,` (a list of 3)")?
+        let b: T = std.Json.from_json_at(bytes, mut at, inner)?
+        json_array_step(bytes, mut at, ',', "`,` (a list of 3)")?
+        let c: T = std.Json.from_json_at(bytes, mut at, inner)?
+        json_array_step(bytes, mut at, ']', "`]` (a list of 3)")?;
+        [a, b, c]
+    }
+    fn absent() -> Self fails { std.json.Bad } { [std.Json.absent<T>()?, std.Json.absent<T>()?, std.Json.absent<T>()?] }
+}
+
+/// A list of exactly four items.
+impl<T: std.Json> std.Json for [T; 4] {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { json_put_array(x, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let inner = json_array_open(bytes, mut at, depth)?
+        let a: T = std.Json.from_json_at(bytes, mut at, inner)?
+        json_array_step(bytes, mut at, ',', "`,` (a list of 4)")?
+        let b: T = std.Json.from_json_at(bytes, mut at, inner)?
+        json_array_step(bytes, mut at, ',', "`,` (a list of 4)")?
+        let c: T = std.Json.from_json_at(bytes, mut at, inner)?
+        json_array_step(bytes, mut at, ',', "`,` (a list of 4)")?
+        let d: T = std.Json.from_json_at(bytes, mut at, inner)?
+        json_array_step(bytes, mut at, ']', "`]` (a list of 4)")?;
+        [a, b, c, d]
+    }
+    fn absent() -> Self fails { std.json.Bad } { [std.Json.absent<T>()?, std.Json.absent<T>()?, std.Json.absent<T>()?, std.Json.absent<T>()?] }
+}
+
 /// An `Option` is its value or `null`.
 impl<T: std.Json> std.Json for Option<T> {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {

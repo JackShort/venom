@@ -1,0 +1,35 @@
+/// Fixed-size arrays as JSON lists: exact lengths, nesting, fields of a derived struct.
+namespace std.json.array_tests;
+
+@derive(std.Json)
+priv struct Spot { at: [f64; 3], uv: [f64; 2] = [0.5, 0.5], tint: Option<[f32; 4]>, names: [str; 2] = ["a", "b"] }
+
+/// What a refused text wanted and where, or `""` when it was read.
+priv fn refused<T: std.Json>(text: str) -> str {
+    match try std.json.decode<T>(text) {
+        .Ok(_) => ""
+        .Err(bad) => "${bad.expected} at ${bad.at}"
+    }
+}
+
+test "std.json: an array is a list and reads back" {
+    let spot = std.json.decode<Spot>("{ \"at\" : [ 1 , 2.5,-3 ], \"tint\":[0,0.5,1,1], \"names\":[\"x\",\"y z\"] }")?
+    assert spot.at[1] == 2.5 && spot.uv[0] == 0.5 && spot.names[1] == "y z"
+    let text = std.json.encode(spot)
+    assert text == "{\"at\":[1.0,2.5,-3.0],\"uv\":[0.5,0.5],\"tint\":[0.0,0.5,1.0,1.0],\"names\":[\"x\",\"y z\"]}"
+    assert std.json.encode(std.json.decode<Spot>(text)?) == text
+}
+
+test "std.json: arrays nest in lists and in each other" {
+    let rows = std.json.decode<Vec<[[u32; 2]; 2]>>("[[[1,2],[3,4]],[[5,6],[7,8]]]")?
+    assert rows.len() == 2 && rows[1][0][1] == 6u32
+    assert std.json.encode(rows) == "[[[1,2],[3,4]],[[5,6],[7,8]]]"
+}
+
+test "std.json: a list of another length is refused where it differs" {
+    assert refused<[f64; 3]>("[1,2]") == "`,` (a list of 3) at 4"
+    assert refused<[f64; 3]>("[1,2,3,4]") == "`]` (a list of 3) at 6"
+    assert refused<[f64; 2]>("[]") == "f64 at 1"
+    assert refused<[f64; 2]>("7") == "a list at 0"
+    assert refused<Spot>("{\"at\":[1,2,null]}") != ""
+}
