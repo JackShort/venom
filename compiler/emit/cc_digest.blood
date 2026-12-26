@@ -776,7 +776,7 @@ priv fn emit_read_regular_obj(path: str) -> Option<Vec<u8>> needs { std.os.Libc 
 
 /// Rebuild `spec` with `spec_digest` replaced, cloning `spec.members` once.
 priv fn emit_shard_spec_with_digest(spec: ShardSpec, spec_digest: blood.Hash) -> ShardSpec {
-    ShardSpec { kind: spec.kind, spec_digest, members: spec.members.clone() }
+    ShardSpec { kind: spec.kind, spec_digest, members: spec.members.clone(), opt_override: spec.opt_override }
 }
 
 /// Pack `base` followed by `entries` (deduplicated last-write-wins, sorted ascending by name)

@@ -892,8 +892,15 @@ pub fn std.f64.pow(x: f64, y: f64) -> f64 {
     let uy: u64 = y.to_bits()
     let top_x: u64 = ux >> 52u64
     let ay: u64 = uy & 0x7fff_ffff_ffff_ffffu64
-    if top_x - 1u64 < 0x7feu64 && ay < 0x4400_0000_0000_0000u64 && uy != 0x3ff0_0000_0000_0000u64 {
+    if top_x - 1u64 < 0x7feu64 && ay < 0x4400_0000_0000_0000u64 {
+        if ux == 0x3ff0_0000_0000_0000u64 || ay == 0u64 { return 1.0 }
+        if uy == 0x3ff0_0000_0000_0000u64 { return x }
+        if uy == 0x4000_0000_0000_0000u64 { return x * x }
+        if uy == 0x3fe0_0000_0000_0000u64 { return x.sqrt() }
         return pow_pos64_norm(ux, top_x, 0i64, y)
+    }
+    if ux == 0u64 && uy > 0u64 && uy < 0x7ff0_0000_0000_0000u64 {
+        return 0.0
     }
     pow64_slow(x, y)
 }
@@ -958,10 +965,76 @@ pub fn std.f64.cbrt(x: f64) -> f64 {
     }
 }
 
-/// `x^y` at `f32` width: [[std.f64.pow]] in `f64`, rounded once, keeping the same C99/IEEE-754
-/// special cases and staying within 1 ulp of a correctly rounded `powf`.
-@inline
+/// Fast plain-`f64` table-driven `x^y` for positive normal `f32` bases (`x` promoted to `f64`)
+/// and finite `|y| < 2^31`, reusing `POW_INV_C`/`POW_LOG2_HI`/`POW_LOG2_LO`/`POW_EXP2_HI`
+/// without Veltkamp double-double arithmetic. Pure IEEE-754 (zero FMA, 100% `--fp-strict`
+/// deterministic), exact on all powers of 2, and strictly within `< 0.51` ulp across `f32`
+/// (including `f32` subnormals, which remain normal in `f64` and round once on `.to_f32()`).
+@inline @overflow(wrap)
+priv fn pow_pos32_norm(x: f64, y: f64) -> f32 {
+    let ux: u64 = x.to_bits()
+    let top_x: u64 = ux >> 52u64
+    let tmp: u64 = ux.wrapping_add(0x0000_1000_0000_0000u64)
+    let top: u64 = tmp >> 52u64
+    let k: i64 = top.to_i64() - 1023i64
+    let i: u64 = (tmp >> 45u64) & 127u64
+    let carry: u64 = top.wrapping_sub(top_x) << 52u64
+    let m_bits: u64 = (ux & 0x000f_ffff_ffff_ffffu64) | 0x3ff0_0000_0000_0000u64.wrapping_sub(carry)
+    let m: f64 = std.f64.from_bits(m_bits)
+    let inv_c: f64 = std.f64.from_bits(POW_INV_C[i])
+    let log_hi: f64 = std.f64.from_bits(POW_LOG2_HI[i])
+    let log_lo: f64 = std.f64.from_bits(POW_LOG2_LO[i])
+
+    // |r| <= 1/256; degree-5 Estrin polynomial for ln(1 + r) has truncation error < 2^-50.
+    let r: f64 = m * inv_c - 1.0
+    let r2: f64 = r * r
+    let p0: f64 = -0.5 + r * std.f64.from_bits(0x3fd5_5555_5555_5555u64)
+    let p1: f64 = -0.25 + r * 0.2
+    let ln_r: f64 = r + r2 * (p0 + r2 * p1)
+    let l2: f64 = (k.to_f64() + log_hi) + (log_lo + ln_r * std.f64.from_bits(IVLN2_FULL_BITS))
+
+    let p: f64 = y * l2
+    if p > 129.0 { return std.f32.from_bits(std.f32.INF) }
+    if p < -152.0 { return 0.0f32 }
+
+    let shift: f64 = std.f64.from_bits(EXP2_SHIFT_BITS)
+    let z: f64 = p + shift
+    let kd: f64 = z - shift
+    let nu: u64 = z.to_bits().wrapping_sub(0x42d7_ffff_fffe_f000u64)
+    let j: u64 = nu & 63u64
+    let ku: u64 = nu >> 6u64
+
+    // |f| <= 1/128; degree-4 Estrin polynomial for 2^f - 1 has truncation error < 2^-43.
+    let f: f64 = p - kd
+    let f2: f64 = f * f
+    let e0: f64 = std.f64.from_bits(0x3fe6_2e42_fefa_39efu64) + f * std.f64.from_bits(0x3fce_bfbd_ff82_c58fu64)
+    let e1: f64 = std.f64.from_bits(0x3fac_6b08_d704_a0c0u64) + f * std.f64.from_bits(0x3f83_b2ab_6fba_4e77u64)
+    let epoly: f64 = f * (e0 + f2 * e1)
+
+    let th: f64 = std.f64.from_bits(POW_EXP2_HI[j])
+    let res: f64 = th + th * epoly
+    (res * std.f64.from_bits((ku - 65u64) << 52u64)).to_f32()
+}
+
+/// `x^y` at `f32` width: fast plain-`f64` table-driven `2^(y * log2(x))` on positive normal bases
+/// (falling back to [[std.f64.pow]] for negative bases, subnormals, infinities, NaN, and huge `y`),
+/// preserving all C99/IEEE-754 special cases and staying within 1 ulp of a correctly rounded `powf`.
+@inline @overflow(wrap)
 pub fn std.f32.pow(x: f32, y: f32) -> f32 {
+    let ux: u32 = x.to_bits()
+    let uy: u32 = y.to_bits()
+    let top_x: u32 = ux >> 23u32
+    let ay: u32 = uy & 0x7fff_ffffu32
+    if top_x - 1u32 < 0xfeu32 && ay < 0x4f00_0000u32 {
+        if ux == 0x3f80_0000u32 || ay == 0u32 { return 1.0f32 }
+        if uy == 0x3f80_0000u32 { return x }
+        if uy == 0x4000_0000u32 { return x * x }
+        if uy == 0x3f00_0000u32 { return x.sqrt() }
+        return pow_pos32_norm(x.to_f64(), y.to_f64())
+    }
+    if ux == 0u32 && uy > 0u32 && uy < 0x7f80_0000u32 {
+        return 0.0f32
+    }
     std.f64.pow(x.to_f64(), y.to_f64()).to_f32()
 }
 

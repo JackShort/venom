@@ -4168,3 +4168,87 @@ test "dev and test plans at k=256 use Body indices 240..=255 alongside monomorph
         assert total_members == body_count + 1
     }
 }
+
+test "LTO shard classes colocate same-key Body sole-caller helpers when a large Body namespace splits" {
+    let base = efc_sample_table(blood.drive_core.host_target_triple(), false)?
+    let units: Vec<DirectFnUnit> = []
+    let labels: Vec<(blood.link.UnitId, str)> = []
+    let wops = Map.new<blood.link.UnitId, u64>()
+    let calls = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>()
+    let id_block = blood.link.unit_id_name(compiler.public_symbol("art.bc7_encode_block"))
+    let id_rgba = blood.link.unit_id_name(compiler.public_symbol("art.bc7_encode_rgba"))
+    units.push(DirectFnUnit { id: id_block, ..ed_dummy_fn_unit("art_bc7_encode_block", 400u64) })
+    units.push(DirectFnUnit { id: id_rgba, refs: [Option.Some(blood.link.DefRef.Unit { id: id_block })], ..ed_dummy_fn_unit("art_bc7_encode_rgba", 300u64) })
+    labels.push((id_block, "art.bc7_encode_block")); wops.insert(id_block, 600u64)
+    labels.push((id_rgba, "art.bc7_encode_rgba")); wops.insert(id_rgba, 400u64)
+    calls.insert(id_rgba, [(id_block, 16u64)])
+    // Populate enough sibling `Body` units in namespace `art` to force `pieces_by_key > 1`.
+    for i in 0u64..16u64 {
+        let name = "art.extra_kernel_${i}"
+        let uid = blood.link.unit_id_name(compiler.public_symbol(name))
+        units.push(DirectFnUnit { id: uid, ..ed_dummy_fn_unit("art_extra_${i}", 600u64) })
+        labels.push((uid, name)); wops.insert(uid, 900u64)
+    }
+    let tbl = EmitFrozenTable { labels: labels.clone(), ..base }
+    let lmap = emit_label_map_from_pairs(labels.view_of())
+    let hints = ReleaseShardHints { wops, calls }
+    let (_, rows, shards, _, _) = emit_fn_shards_from_units_core(tbl, lmap, units.view_of(), Map.new(), .Release, Option.Some(hints), 2u64, true, Option.None, false, true)
+    assert shards.len() > 1u64
+    assert rows[0].bucket.class == ShardClass.Body && rows[1].bucket.class == ShardClass.Body
+    assert rows[0].bucket == rows[1].bucket
+}
+
+test "B7 --pkg-opt partitions overridden packages into disjoint shards with opt_override and unit cc/level" {
+    let base = efc_sample_table(blood.drive_core.host_target_triple(), false)?
+    let id_world = blood.link.unit_id_name(compiler.public_symbol("world_world.solve"))
+    let id_twin = blood.link.unit_id_name(compiler.private_symbol("$$own", "twin_solve"))
+    let id_ui = blood.link.unit_id_name(compiler.public_symbol("ui_ui.draw"))
+    let id_math = blood.link.unit_id_name(compiler.public_symbol("pe_math_pe_math.dot3"))
+    let units: Vec<DirectFnUnit> = [
+        DirectFnUnit { id: id_world, ..ed_dummy_fn_unit("world_solve", 400u64) },
+        DirectFnUnit { id: id_twin, source_base: Option.Some(id_world), ..ed_dummy_fn_unit("own_twin_solve", 400u64) },
+        DirectFnUnit { id: id_ui, ..ed_dummy_fn_unit("ui_draw", 400u64) },
+        DirectFnUnit { id: id_math, ..ed_dummy_fn_unit("pe_math_dot3", 200u64) },
+    ]
+    let labels: Vec<(blood.link.UnitId, str)> = [
+        (id_world, "world_world.solve"),
+        (id_twin, "priv.__own.twin_solve"),
+        (id_ui, "ui_ui.draw"),
+        (id_math, "pe_math_pe_math.dot3"),
+    ]
+    let wops = Map.new<blood.link.UnitId, u64>()
+    wops.insert(id_world, 500u64); wops.insert(id_twin, 500u64); wops.insert(id_ui, 500u64); wops.insert(id_math, 50u64)
+    let tbl = EmitFrozenTable { labels: labels.clone(), ..base }
+    let lmap = emit_label_map_from_pairs(labels.view_of())
+    let hints = ReleaseShardHints { wops, calls: Map.new() }
+    let pkg_opt: Vec<blood.drive_core.PkgOptOverride> = [
+        blood.drive_core.PkgOptOverride { pkg: "pe_math", opt: .O3 },
+        blood.drive_core.PkgOptOverride { pkg: "world", opt: .O3 },
+    ]
+    let (_, rows, shards, _, _) = emit_fn_shards_from_units_core(
+        tbl, lmap, units.view_of(), Map.new(), .Release, Option.Some(hints), 2u64, true, Option.None, false, true, pkg_opt, Option.Some(.Oz),
+    )
+    // World + its `$$own` move twin + pe_math live in O3 shards; ui lives in default (None -> Oz) shard.
+    let seen_buckets = Set.new<ShardBucket>()
+    let opt_of_bucket = Map.new<ShardBucket, Option<blood.drive_core.OptLevel>>()
+    for sh in shards {
+        let ShardKind.FnShard { bucket } = sh.kind else { continue }
+        assert seen_buckets.insert(bucket)
+        opt_of_bucket.insert(bucket, sh.opt_override)
+    }
+    assert opt_of_bucket.get_cloned(rows[0].bucket) == Option.Some(Option.Some(blood.drive_core.OptLevel.O3))
+    assert opt_of_bucket.get_cloned(rows[1].bucket) == Option.Some(Option.Some(blood.drive_core.OptLevel.O3))
+    assert opt_of_bucket.get_cloned(rows[2].bucket) == Option.Some(Option<blood.drive_core.OptLevel>.None)
+    assert opt_of_bucket.get_cloned(rows[3].bucket) == Option.Some(Option.Some(blood.drive_core.OptLevel.O3))
+    assert rows[0].bucket != rows[2].bucket && rows[1].bucket != rows[2].bucket
+
+    // Verify per-unit `CcIdentity` and `emit_unit_opt_level` switch between -Oz and -O3 cleanly.
+    let oz_cc = CcIdentity { version: "clang 20", target: "wasm32-unknown-unknown", flags: ["-Oz", "-flto=thin"], backend: .Clang }
+    let u_def = EmittedUnit { name: "shard_0", ir: "", key: compiler.DefHash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 }, bytes_hex: "00", shared: [] }
+    let u_o3 = EmittedUnit { name: "shard_128", ir: "", key: compiler.DefHash { a: 2u64, b: 0u64, c: 0u64, d: 0u64 }, bytes_hex: "00", shared: [], opt_override: Option.Some(.O3) }
+    assert emit_unit_opt_level(u_def, oz_cc) == LIBLLVM_LEVEL_OZ
+    assert emit_unit_opt_level(u_o3, oz_cc) == 3i32
+    assert emit_cc_for_unit(oz_cc, u_o3.opt_override).flags.contains("-O3")
+    assert !emit_cc_for_unit(oz_cc, u_o3.opt_override).flags.contains("-Oz")
+    assert !blood.Hash.of_def(emit_obj_key(emit_cc_for_unit(oz_cc, u_o3.opt_override), "00")).eq(blood.Hash.of_def(emit_obj_key(oz_cc, "00")))
+}

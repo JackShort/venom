@@ -146,6 +146,30 @@ priv fn projs_stay_inline(m: BirModule, start_ty: u32, projs: Vec<BirProj>, from
     true
 }
 
+/// Whether projections `projs[from..]` stay strictly inside the starting object's own storage or
+/// heap-owned `Buf` elements (`Struct`/`Tuple` fields and `Array`/`Buf` element indices),
+/// excluding `Deref`, `Slice`, `Variant`, and `UnionField`. A `Buf` data pointer is heap/rodata
+/// storage and cannot alias a non-`hard_escaped` local stack `alloca`.
+priv fn projs_stay_inline_or_buf(m: BirModule, start_ty: u32, projs: Vec<BirProj>, from: u64) -> bool {
+    let ty = start_ty
+    for i in from..projs.len() {
+        let tu = ty.to_u64()
+        if tu >= m.types.len() { return false }
+        match projs[i] {
+            .Field { field_ty, .. } => {
+                if !(m.types[tu] is .Struct { .. } || m.types[tu] is .Tuple { .. }) { return false }
+                ty = field_ty
+            }
+            .Index { elem_ty, .. } => {
+                if !(m.types[tu] is .Array { .. } || m.types[tu] is .Buf { .. }) { return false }
+                ty = elem_ty
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
 /// Whether `pl` (already accepted by [[copy_borrow_source_ok]]) addresses bytes strictly within
 /// the `ParamBorrow` parameter's own `noalias readonly` object: an unpacked slice's element buffer
 /// on a leading `Index`, or a non-`View` `RefPtr` pointee.
@@ -198,11 +222,14 @@ priv fn disjoint_copy_store_place(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops
     let distinct_local = !ro_param && pg != group(st.slots, dst_pl.root)
         && !(st.slots[su] is .BorrowPtr || st.slots[su] is .Staged)
         && !(st.slots[pgu] is .BorrowPtr || st.slots[pgu] is .Staged || st.slots[pgu] is .SretOut)
-        && plain_slot(c, st.escaped, su) && plain_slot(c, st.escaped, pgu)
         && !st.view_escaped.get(su) && !st.view_escaped.get(pgu)
         && !st.slot_lent.get(su) && !st.slot_lent.get(pgu)
         && projs_stay_inline(m, f.slots[su].ty, pl.projections, 0u64)
         && projs_stay_inline(m, f.slots[su].ty, op_pl.projections, 0u64)
+        && ((plain_slot(c, st.escaped, su) && plain_slot(c, st.escaped, pgu))
+            || (plain_slot(c, st.hard_escaped, su) && plain_slot(c, st.hard_escaped, pgu)
+                && !st.lend_escaped.get(su) && !st.lend_escaped.get(pgu)
+                && projs_stay_inline_or_buf(m, f.slots[du].ty, dst_pl.projections, 0u64)))
     if ro_param || distinct_local { .Some(pl) } else { .None }
 }
 
@@ -639,9 +666,8 @@ priv fn own_param_use_safe(m: BirModule, mut memo: AbiMemo, op: BirOp, reg: u32,
                 if a is .ByValue { reg: arg, .. } && arg == reg { break true }
             } else { false }
             if !used { return true }
-            let .Some(row) = fn_row(memo.functions, callee) else { return false }
+            let .Some(abi) = callee_abi_known(m, mut memo, callee) else { return false }
             if !home_charge_budget(mut budget, args.len() + 1u64) { return false }
-            let abi = callee_abi(m, mut memo, callee, m.functions[row].function)
             for i in 0..args.len() {
                 let .ByValue { reg: arg, .. } = args[i] else { continue }
                 if arg != reg { continue }

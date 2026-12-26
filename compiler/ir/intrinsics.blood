@@ -268,6 +268,12 @@ pub enum IntrinsicId {
     SimdSqrt,
     /// Lane-wise IEEE-754 absolute value (`simd<f32|f64, N> -> simd<f32|f64, N>`).
     SimdAbs,
+    /// IEEE-754 scalar nearest-integer rounding (`round` ties away from zero, `round_even` ties to even).
+    /// Appended after `SimdAbs` so existing `IntrinsicId` wire ordinals stay unchanged.
+    F32Round,
+    F64Round,
+    F32RoundEven,
+    F64RoundEven,
 }
 
 pub struct Row {
@@ -483,6 +489,10 @@ priv const ROW_F32_TRUNC: Row = Row { id: IntrinsicId.F32Trunc, total: true, det
 priv const ROW_F64_FLOOR: Row = Row { id: IntrinsicId.F64Floor, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Float { bits: 64 }], ret: Want.Float { bits: 64 } }
 priv const ROW_F64_CEIL: Row = Row { id: IntrinsicId.F64Ceil, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Float { bits: 64 }], ret: Want.Float { bits: 64 } }
 priv const ROW_F64_TRUNC: Row = Row { id: IntrinsicId.F64Trunc, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Float { bits: 64 }], ret: Want.Float { bits: 64 } }
+priv const ROW_F32_ROUND: Row = Row { id: IntrinsicId.F32Round, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Float { bits: 32 }], ret: Want.Float { bits: 32 } }
+priv const ROW_F64_ROUND: Row = Row { id: IntrinsicId.F64Round, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Float { bits: 64 }], ret: Want.Float { bits: 64 } }
+priv const ROW_F32_ROUND_EVEN: Row = Row { id: IntrinsicId.F32RoundEven, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Float { bits: 32 }], ret: Want.Float { bits: 32 } }
+priv const ROW_F64_ROUND_EVEN: Row = Row { id: IntrinsicId.F64RoundEven, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Float { bits: 64 }], ret: Want.Float { bits: 64 } }
 priv const ROW_RT_BIND_BORROW: Row = Row { id: IntrinsicId.RtBindBorrow, total: true, deterministic: true, worker_sync: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView], views_first: true, caps: blood.Cap.Unsafe.bit(), types: [Want.CellValue, Want.CellValue], ret: Want.CellValue }
 priv const ROW_CARRYING_ADD: Row = Row { id: IntrinsicId.CarryingAdd, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.Uint, Want.Uint, Want.Bool], ret: Want.AtomFlag }
 priv const ROW_BORROWING_SUB: Row = Row { id: IntrinsicId.BorrowingSub, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView, Slot.AnyView], types: [Want.Uint, Want.Uint, Want.Bool], ret: Want.AtomFlag }
@@ -503,7 +513,7 @@ priv const ROW_OFFSET_OF: Row = Row { id: .OffsetOf, total: true, deterministic:
 priv const ROW_SIMD_SQRT: Row = Row { id: IntrinsicId.SimdSqrt, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Simd], ret: Want.Simd }
 priv const ROW_SIMD_ABS: Row = Row { id: IntrinsicId.SimdAbs, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Simd], ret: Want.Simd }
 
-pub const ROWS: [Row; 174] = [
+pub const ROWS: [Row; 178] = [
     ROW_SIZE_OF, ROW_ALIGN_OF, ROW_ATOMIC_ADDR, ROW_ATOMIC_COMPARE_EXCHANGE, ROW_ATOMIC_COMPARE_EXCHANGE_AT, ROW_ATOMIC_FENCE,
     ROW_ATOMIC_FETCH_ADD, ROW_ATOMIC_FETCH_ADD_AT, ROW_ATOMIC_FETCH_AND, ROW_ATOMIC_FETCH_AND_AT, ROW_ATOMIC_FETCH_OR, ROW_ATOMIC_FETCH_OR_AT,
     ROW_ATOMIC_FETCH_SUB, ROW_ATOMIC_FETCH_SUB_AT, ROW_ATOMIC_INTO_INNER, ROW_ATOMIC_LOAD, ROW_ATOMIC_LOAD_AT, ROW_ATOMIC_STORE,
@@ -538,6 +548,7 @@ pub const ROWS: [Row; 174] = [
     ROW_VOLATILE_LOAD_AT, ROW_VOLATILE_STORE_AT,
     ROW_OFFSET_OF,
     ROW_SIMD_SQRT, ROW_SIMD_ABS,
+    ROW_F32_ROUND, ROW_F64_ROUND, ROW_F32_ROUND_EVEN, ROW_F64_ROUND_EVEN,
 ]
 
 /// Packed copy metadata word per intrinsic row, derived at compile time from `ROWS` so
@@ -555,11 +566,11 @@ priv const META_TOTAL: u64 = 1 << 8
 priv const META_DETERMINISTIC: u64 = 1 << 9
 priv const META_TARGET_ABI: u64 = 1 << 10
 
-priv const ROW_META: [u64; 174] = {
-    let out: [u64; 174] = [0; 174]
+priv const ROW_META: [u64; 178] = {
+    let out: [u64; 178] = [0; 178]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
-    for k in 0..174 {
+    for k in 0..178 {
         let r = rows[k]
         let argc = r.args.len()
         let _ = out[if argc <= 10 { 0 } else { out.len }]
@@ -589,8 +600,8 @@ priv const ROW_META: [u64; 174] = {
 
 /// Pure copy 1-byte ordinal-to-id table derived at compile time from `ROWS`, so `from_ordinal`
 /// reads `.rodata` directly without copying or retaining the non-copy `ROWS` array.
-priv const ROW_IDS: [IntrinsicId; 174] = {
-    let out: [IntrinsicId; 174] = [.SizeOf; 174]
+priv const ROW_IDS: [IntrinsicId; 178] = {
+    let out: [IntrinsicId; 178] = [.SizeOf; 178]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
     for k in 0..out.len {
@@ -682,6 +693,8 @@ pub fn row_at(id: IntrinsicId) -> Row {
         .VolatileLoadAt => ROW_VOLATILE_LOAD_AT, .VolatileStoreAt => ROW_VOLATILE_STORE_AT,
         .OffsetOf => ROW_OFFSET_OF,
         .SimdSqrt => ROW_SIMD_SQRT, .SimdAbs => ROW_SIMD_ABS,
+        .F32Round => ROW_F32_ROUND, .F64Round => ROW_F64_ROUND,
+        .F32RoundEven => ROW_F32_ROUND_EVEN, .F64RoundEven => ROW_F64_ROUND_EVEN,
     }
 }
 
@@ -756,6 +769,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "black_box" => Option.Some(IntrinsicId.BlackBox), "buf_slice" => Option.Some(IntrinsicId.BufSlice),
             "clmul_u64" => Option.Some(IntrinsicId.ClmulU64),
             "f32_floor" => Option.Some(IntrinsicId.F32Floor), "f32_trunc" => Option.Some(IntrinsicId.F32Trunc),
+            "f32_round" => Option.Some(IntrinsicId.F32Round), "f64_round" => Option.Some(IntrinsicId.F64Round),
             "f64_floor" => Option.Some(IntrinsicId.F64Floor), "f64_trunc" => Option.Some(IntrinsicId.F64Trunc),
             "rt_memcmp" => Option.Some(IntrinsicId.RtMemcmp), "rt_memcpy" => Option.Some(IntrinsicId.RtMemcpy),
             "simd_lane" => Option.Some(IntrinsicId.SimdLane), "simd_load" => Option.Some(IntrinsicId.SimdLoad), "simd_sqrt" => Option.Some(IntrinsicId.SimdSqrt), "slice_len" => Option.Some(IntrinsicId.SliceLen),
@@ -806,7 +820,8 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
         },
         14 => match text {
             "atomic_load_at" => Option.Some(IntrinsicId.AtomicLoadAt), "atomic_swap_at" => Option.Some(IntrinsicId.AtomicSwapAt),
-            "buf_copy_bytes" => Option.Some(IntrinsicId.BufCopyBytes), "rt_bind_borrow" => Option.Some(IntrinsicId.RtBindBorrow), "str_slice_copy" => Option.Some(IntrinsicId.StrSliceCopy),
+            "buf_copy_bytes" => Option.Some(IntrinsicId.BufCopyBytes), "f32_round_even" => Option.Some(IntrinsicId.F32RoundEven),
+            "f64_round_even" => Option.Some(IntrinsicId.F64RoundEven), "rt_bind_borrow" => Option.Some(IntrinsicId.RtBindBorrow), "str_slice_copy" => Option.Some(IntrinsicId.StrSliceCopy),
             "target_os_enum" => Option.Some(IntrinsicId.TargetOsEnum), "trailing_zeros" => Option.Some(IntrinsicId.TrailingZeros),
             _ => Option.None
         },

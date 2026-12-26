@@ -1355,6 +1355,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--emit" { return ["build", "app.main", "-o", "out", "--emit", "cdylib"] }
         if flag == "-o" { return ["build", "app.main", "-o", "out"] }
         if flag == "--opt" { return ["build", "app.main", "-o", "out", "--opt", "2"] }
+        if flag == "--pkg-opt" { return ["build", "app.main", "-o", "out", "--pkg-opt", "world=3"] }
         if flag == "--lto" { return ["build", "app.main", "-o", "out", "--lto", "thin"] }
         if flag == "--pgo" { return ["build", "app.main", "-o", "out", "--pgo", "generate"] }
         if flag == "--patch-def" { return ["build", "app.main", "-o", "out.dylib", "--emit", "patch-dylib", "--patch-def", "app.hot"] }
@@ -2412,8 +2413,8 @@ test "cli_parse: build --std-store rejects all other build-local flags and keeps
             if tok == "" { continue }
             let name = flag_base_name(tok)
             if name == "--std-store" { continue }
-            let val = if name == "--emit" { "exe" } else { "val" }
-            let argv: Vec<str> = if tok.ends_with("=") { ["build", "--std-store", "/tmp/ss", name.clone(), val] } else { ["build", "--std-store", "/tmp/ss", name.clone()] }
+            let val = if name == "--emit" { "exe" } else if name == "--pkg-opt" { "world=3" } else { "val" }
+            let argv: Vec<str> = if tok.ends_with("=") || tok.ends_with("=+") { ["build", "--std-store", "/tmp/ss", name.clone(), val] } else { ["build", "--std-store", "/tmp/ss", name.clone()] }
             assert try { let _ = pa(argv)?; false } catch {
                 CliError.BadOperand { verb: "build", arg, refusal: true, .. } => arg == name
                 _ => ?
@@ -3506,4 +3507,32 @@ test "cli_parse: Phase 5 --emit wgsl, --hot-swap, and --emit patch-dylib --patch
     assert (try pa(["build", "--emit", "patch-dylib", "game.main", "-o", "/tmp/p.dylib"])) is Result.Err
     assert (try pa(["build", "--patch-def", "game.compute_damage", "game.main", "-o", "/tmp/p"])) is Result.Err
     assert (try pa(["build", "--hot-swap", "--cdylib", "game", "-o", "/tmp/g.dylib"])) is Result.Err
+}
+
+test "cli_parse: B7 --pkg-opt supports comma lists, repeats, last-wins dedup, normalization, and validation" {
+    match pa(["build", "--target", "wasm32", "--opt", "z", "--pkg-opt", "world=3,art=3,pe-math=3", "--pkg-opt", "render=2", "--pkg-opt=art=s", "app.main", "-o", "app.wasm"])?.cmd {
+        .Build { opt, pkg_opt, .. } => {
+            assert opt == Option.Some(blood.drive_core.OptLevel.Oz)
+            assert pkg_opt.len() == 4u64
+            assert pkg_opt[0] == blood.drive_core.PkgOptOverride { pkg: "art", opt: .Os }
+            assert pkg_opt[1] == blood.drive_core.PkgOptOverride { pkg: "pe_math", opt: .O3 }
+            assert pkg_opt[2] == blood.drive_core.PkgOptOverride { pkg: "render", opt: .O2 }
+            assert pkg_opt[3] == blood.drive_core.PkgOptOverride { pkg: "world", opt: .O3 }
+        }
+        _ => assert false
+    }
+    // Order-independent canonical sort produces equal `pkg_opt`.
+    let a = pa(["build", "--pkg-opt", "world=3,art=2", "app.main"])?
+    let b = pa(["build", "--pkg-opt", "art=2", "--pkg-opt", "world=3", "app.main"])?
+    match (a.cmd, b.cmd) {
+        (.Build { pkg_opt: pa_opt, .. }, .Build { pkg_opt: pb_opt, .. }) => assert pa_opt == pb_opt
+        _ => assert false
+    }
+    // Refusals: missing '=', invalid level, empty item, bad pkg name, and --emit-ir combo.
+    assert (try pa(["build", "--pkg-opt", "world", "app.main"])) is Result.Err
+    assert (try pa(["build", "--pkg-opt", "world=4", "app.main"])) is Result.Err
+    assert (try pa(["build", "--pkg-opt", "world=3,", "app.main"])) is Result.Err
+    assert (try pa(["build", "--pkg-opt", "=3", "app.main"])) is Result.Err
+    assert (try pa(["build", "--pkg-opt", "-bad=3", "app.main"])) is Result.Err
+    assert (try pa(["build", "--emit=ir", "-o", "/tmp/ir", "--pkg-opt", "world=3", "app.main"])) is Result.Err
 }

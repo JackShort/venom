@@ -41,16 +41,39 @@ pub fn emit_target_cpu_attrs(cc: CcIdentity) -> compiler.TargetCpuAttrs {
 /// same IR text at different tiers would share one object, which cannot happen — a data shard's IR
 /// defines no function and a code shard's tier follows its definitions — and would only ever cost a
 /// tier, never correctness.
+priv fn emit_opt_level_to_libllvm(level: blood.drive_core.OptLevel) -> i32 {
+    match level {
+        .O0 => 0i32
+        .O1 => 1i32
+        .O2 => 2i32
+        .O3 => 3i32
+        .Os => LIBLLVM_LEVEL_OS
+        .Oz => LIBLLVM_LEVEL_OZ
+    }
+}
+
+priv fn emit_cc_for_unit(cc: CcIdentity, opt_override: Option<blood.drive_core.OptLevel>) -> CcIdentity {
+    if opt_override is Option.Some(ov) {
+        CcIdentity { flags: emit_cc_flags_with_opt(cc.flags, Option.Some(ov)), ..cc.clone() }
+    } else {
+        cc.clone()
+    }
+}
+
 pub fn emit_unit_opt_level(u: EmittedUnit, cc: CcIdentity) -> i32 {
     let o = emit_llvm_options(cc)
-    if !(cc.backend is CcBackend.LibLlvm) || o.level <= 0 { return o.level }
+    let eff = match u.opt_override {
+        Option.Some(ov) => emit_opt_level_to_libllvm(ov)
+        Option.None => o.level
+    }
+    if !(cc.backend is CcBackend.LibLlvm) || eff <= 0 { return eff }
     if std.text.starts_with(u.name, "const_shard_") { return 0 }
     if u.name == "stage_ids" { return 0 }
-    if libllvm_level_is_size(o.level) { return o.level }
+    if libllvm_level_is_size(eff) { return eff }
     if u.name == "entry" { return LIBLLVM_LEVEL_COLD }
     if std.text.starts_with(u.name, "glue_shard_") { return 1 }
-    if std.text.starts_with(u.name, "shard_") && emit_ir_all_cold(u.ir) { return LIBLLVM_LEVEL_COLD }
-    o.level
+    if u.opt_override is Option.None && std.text.starts_with(u.name, "shard_") && emit_ir_all_cold(u.ir) { return LIBLLVM_LEVEL_COLD }
+    eff
 }
 
 /// Whether every function `ir` defines is a cold path: a symbol in `compiler.cold_symbol`'s

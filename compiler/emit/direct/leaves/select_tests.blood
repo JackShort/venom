@@ -425,10 +425,13 @@ test "StdArchive leaf policy keeps tiny marked chains to max depth without spend
     )?
     assert prog.contains(a1_id)
     assert prog.contains(a2_tiny_id)
+    assert prog.contains(h3_id)
+    assert prog.contains(h4_id)
+    assert !prog.contains(h5_id)
     assert !prog.contains(a2_big_id)
     assert !prog.contains(big_fit_id)
     assert !prog.contains(tiny_fit_id)
-    assert prog.len() == 2 + DIRECT_SHARD_AI_MIN_WOPS / tiny_ops
+    assert prog.len() == 4 + DIRECT_SHARD_AI_MIN_WOPS / tiny_ops
 
     sel.policy = .StdArchive
     let arch = emit_direct_bucket_leaf_ids(
@@ -544,4 +547,60 @@ test "StdArchive leaf policy bounds non-tiny depth-4 always and prunes depth-6 s
     assert !d_picked.contains(short_id)
     assert !d_picked.contains(huge_id)
     assert d_picked.len() == 4
+}
+
+test "emit_direct_bucket_leaf_ids transitively mirrors @inline callees of admitted wrappers even when fast pool is full" {
+    let caller_id = ed_sel_id("bench.demo.ic_caller")
+    let wrap_id = ed_sel_id("pe_math.DMat3.mul_vec3")
+    let hop2_id = ed_sel_id("pe_math.mat3_mul_vec3")
+    let hop3_id = ed_sel_id("pe_math.dot3")
+    let hop4_id = ed_sel_id("pe_math.fma_add")
+    let hop5_id = ed_sel_id("pe_math.too_deep")
+    let filler_ids = [ed_sel_id("pkg.demo.ic_fill_$i") for i in 0..DIRECT_SHARD_FAST_MAX_LEAVES]
+    let caller_refs: Vec<blood.link.UnitId> = [wrap_id]
+    for id in filler_ids { caller_refs.push(id) }
+    let all: Vec<DirectFnUnit> = [
+        ed_sel_unit("caller", caller_id, caller_refs),
+        ed_sel_unit("wrap", wrap_id, [hop2_id]),
+        ed_sel_unit("z_hop2", hop2_id, [hop3_id]),
+        ed_sel_unit("z_hop3", hop3_id, [hop4_id]),
+        ed_sel_unit("z_hop4", hop4_id, [hop5_id]),
+        ed_sel_unit("z_hop5", hop5_id, []),
+    ]
+    for i in 0..DIRECT_SHARD_FAST_MAX_LEAVES {
+        all.push(ed_sel_unit("a_fill_$i", filler_ids[i], []))
+    }
+    let acyclic = Set.new<blood.link.UnitId>()
+    for i in 1..all.len() { let _ = acyclic.insert(all[i].id) }
+    let meta = Map.new<blood.link.UnitId, LeafMeta>()
+    // Wrapper is tiny @inline (admitted in marked_pri); hop2..hop5 are larger soft @inline
+    // (exceeding Tier-0 and competing with 256 smaller fast-pool fillers).
+    meta.insert(wrap_id, LeafMeta { ops: 8, flags: LEAF_HINT })
+    meta.insert(hop2_id, LeafMeta { ops: 39, flags: LEAF_HINT })
+    meta.insert(hop3_id, LeafMeta { ops: 35, flags: LEAF_HINT })
+    meta.insert(hop4_id, LeafMeta { ops: 24, flags: LEAF_HINT })
+    meta.insert(hop5_id, LeafMeta { ops: 20, flags: LEAF_HINT })
+    for id in filler_ids {
+        meta.insert(id, LeafMeta { ops: 18, flags: LEAF_HINT })
+    }
+    let calls = Map.new<blood.link.UnitId, Vec<blood.link.UnitId>>()
+    calls.insert(wrap_id, [hop2_id])
+    calls.insert(hop2_id, [hop3_id])
+    calls.insert(hop3_id, [hop4_id])
+    calls.insert(hop4_id, [hop5_id])
+    let all_wops = Map.new<blood.link.UnitId, u64>()
+    all_wops.insert(caller_id, 4000)
+    let sel = LeafSelect {
+        acyclic, meta, calls, all_wops,
+        rt_leaf_ids: [], rt_leaf_set: Set.new<blood.link.UnitId>(),
+    }
+    let picked = emit_direct_bucket_leaf_ids(
+        [0], all.view_of(), leaf_test_unit_index(all.view_of()), sel,
+        leaf_test_labels(all.len()), Map.new<str, blood.link.UnitId>(), .None,
+    )?
+    assert picked.contains(wrap_id)
+    assert picked.contains(hop2_id)
+    assert picked.contains(hop3_id)
+    assert picked.contains(hop4_id)
+    assert !picked.contains(hop5_id)
 }

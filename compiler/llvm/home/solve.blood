@@ -9,7 +9,7 @@ priv enum HomeScanOutcome { InvalidSlot, NoCells, HasCells }
 priv struct HomeState {
     priv regs: Vec<RegHome>, priv slots: Vec<SlotHome>, priv windows: Vec<SlotWindow>, priv chains: BlockChains
     priv start: buf<u64>, priv blk: buf<u64>, priv touch: Vec<u32>, priv touch_at: buf<u64>, priv sc_defs: Vec<u32>, priv sc_reads: Vec<u32>
-    priv escaped: buf<bool>, priv hard_escaped: buf<bool>, priv other: buf<bool>, priv borrow_bad: buf<bool>, priv ro_borrow_ptr: buf<bool>
+    priv escaped: buf<bool>, priv hard_escaped: buf<bool>, priv lend_escaped: buf<bool>, priv other: buf<bool>, priv borrow_bad: buf<bool>, priv ro_borrow_ptr: buf<bool>
     priv lends: Vec<LendSite>, priv str_ok: buf<bool>, priv inline_ok: buf<bool>
     priv defs: Vec<SiteCount>, priv uses: Vec<SiteCount>, priv use_block: Vec<SiteCount>
     priv drop_at: Vec<SiteCount>, priv drop_block: Vec<SiteCount>
@@ -35,6 +35,7 @@ priv fn home_state_new(f: BirFunction, nops: u64, owned: bool) -> HomeState {
         touch: Vec.with_capacity(nops), touch_at: std.buf.filled<u64>(nops + 1, 0u64),
         sc_defs: Vec.with_capacity(4u64), sc_reads: Vec.with_capacity(8u64),
         escaped: std.buf.filled<bool>(ns, false), hard_escaped: std.buf.filled<bool>(ns, false),
+        lend_escaped: std.buf.filled<bool>(ns, false),
         other: std.buf.filled<bool>(ns, false), borrow_bad: std.buf.filled<bool>(ns, false),
         ro_borrow_ptr: std.buf.filled<bool>(ns, false),
         lends: [], str_ok: std.buf.filled<bool>(nr, true), inline_ok: std.buf.filled<bool>(nr, true),
@@ -98,7 +99,7 @@ priv fn home_scan_function(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<Bi
             home_push_operands(ops[k], mut st.sc_defs, mut st.sc_reads, mut st.touch)
             own_slots(f.blocks[b].insts[j].ownership, mut st.touch)
             if ops[k] is .CCall { sig, .. } && is_setjmp_sym(sig.symbol) { st.returns_twice = true }
-            note_addr_captured(m, mut abi, c, ops[k], f.blocks[b].insts[j].ownership, b, j, mut st.escaped, mut st.hard_escaped, mut st.lends)
+            note_addr_captured(m, mut abi, c, ops[k], f.blocks[b].insts[j].ownership, b, j, mut st.escaped, mut st.hard_escaped, mut st.lend_escaped, mut st.lends)
             note_value_escapes(ops[k], f.blocks[b].insts[j].ownership, mut st.val_escaped)
             note_move_args(ops[k], mut st.move_args)
             for di in 0..st.sc_defs.len() { note_site(mut st.defs, st.sc_defs[di], k) }
@@ -661,7 +662,7 @@ priv fn home_phase_h6_dest_field(m: BirModule, mut memo: EmitMemo, c: FnCtx, ops
                 let rty = body_reg_ty(c, rr)
                 let is_compact = match src {
                     .Struct => compact_field(m, memo.abi, dty, rty) is .Some
-                    .Tuple => false
+                    .Tuple | .Array => compact_field(m, memo.abi, dty, rty) is .Some
                     .Enum { row, vi } =>
                         compact_variant_field(m, memo.abi, m.enums[row].def, vi.to_u32(), rty)
                             is .Some

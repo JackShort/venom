@@ -15,7 +15,7 @@ namespace std.sync;
 /// Upper bound on worker threads used by intra-tick simulation parallelism.
 pub const SIM_POOL_MAX_THREADS: u64 = std.rt.SIM_POOL_MAX_THREADS;
 
-/// Spin iterations before a worker or caller parks on its futex word (`1024`).
+/// Warm spin iterations before a worker or caller parks on its futex word (`6144`, ~60–80 µs).
 pub const SIM_POOL_SPIN_ITERS: u32 = std.rt.SIM_POOL_SPIN_ITERS;
 
 /// Pieces per worker for dynamic range claiming (matches `parallel.rs`'s `PIECES = 12`).

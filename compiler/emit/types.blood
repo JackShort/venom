@@ -43,6 +43,7 @@ pub struct EmittedUnit {
     bytes_hex: str
     shared: Vec<compiler.UnitSharedSym>
     rendered_in_process: bool = true
+    opt_override: Option<blood.drive_core.OptLevel> = Option.None
 }
 
 /// Complete per-unit emission result for one `ClosedBundle`.

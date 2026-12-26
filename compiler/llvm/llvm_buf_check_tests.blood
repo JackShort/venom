@@ -2565,15 +2565,30 @@ test "cow hoist: in-loop reassignment, ownership kill, Inout call, and escaping 
     assert cow_t_plan_base(f_e, [], true, false, StepCount.Off, BoundsPolicy.Checked)?.len() == 0u64
 }
 
-test "cow hoist: an indexed struct-field StorePlace hoists and only the first buffer is planned" {
+test "cow hoist: an indexed struct-field StorePlace hoists both proved buffers" {
     let h1 = cow_t_plan_struct(cow_t_struct_fn(false))?
     assert h1.len() == 1u64
     assert h1[0].buf.buf_ty == 4u32 && h1[0].buf.key.root == 0u32
     assert h1[0].buf.key.depth == 1u8 && h1[0].buf.key.f0 == 0u32
+    assert h1[0].extra_bufs.len() == 0u64
 
     let h2 = cow_t_plan_struct(cow_t_struct_fn(true))?
     assert h2.len() == 1u64
     assert h2[0].buf.key.f0 == 0u32
+    assert h2[0].extra_bufs.len() == 1u64
+    assert h2[0].extra_bufs[0].key.f0 == 1u32
+}
+
+test "cow hoist: emitted multi-buffer struct loop hoists both buffers out of body" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let w = cow_t_struct_wire(0x7542u64, cow_t_struct_fn(true))
+        let ir = cow_t_emit(w, ["std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"])?
+        assert ir.contains("cow_pre_1:\n") && !ir.contains("bf_cow_")
+        assert std.text.count(ir, "call ptr @__blood_buf_cow_") == 2u64
+        ir_judge(cc, "cow_hoist_struct_multi", ir)?
+    }
 }
 
 test "cow hoist: emits preheader and suppresses the body guard for a proved loop BufSet" {
@@ -3016,7 +3031,7 @@ test "cow intra-block: repeated struct-field StorePlace and Replace emit one sta
     }
 }
 
-test "cow intra-block: intervening BufNew store or block edge resets active key" {
+test "cow cfg-flow: BufNew kill and partial-diamond join reset active key, dominating edge preserves it" {
     let pb = BirPlace { root: 0u32, projections: [] }
     let b_kill = BirBlock {
         id: 0u32, label: "entry",
@@ -3051,14 +3066,150 @@ test "cow intra-block: intervening BufNew store or block edge resets active key"
     let b1 = BirBlock {
         id: 1u32, label: "b1",
         insts: [
-            ir_probe_inst(BirOp.BufSet { place: pb, index: 3u32, elem: 4u32, bounds: Bounds.Checked, taken: false }),
+            ir_probe_inst(BirOp.BufSet { place: pb.clone(), index: 3u32, elem: 4u32, bounds: Bounds.Checked, taken: false }),
             cow_t_const(5u32, BirScalar.U64, 0u64),
         ],
         term: BirTerminator.Return { value: 5u32, origin: Option.None },
         loop_origin: Option.None,
     }
     let ir_edge = cow_t_emit(cow_t_bufset_wire(0x7554u64, [b0, b1]), ["std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"])?
-    assert std.text.count(ir_edge, "call ptr @__blood_buf_cow_") == 2u64
+    assert std.text.count(ir_edge, "call ptr @__blood_buf_cow_") == 1u64
+
+    // Partial diamond: only one arm detaches `pb`, so the merge block must re-check.
+    let d0 = BirBlock {
+        id: 0u32, label: "entry",
+        insts: [
+            ir_probe_inst(BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 1u32, projections: [] } }),
+            cow_t_const(1u32, BirScalar.U64, 0u64),
+            ir_probe_inst(BirOp.Binary { dst: 2u32, operand_ty: 1u32, op: BirBinOp.Ne, lhs: 0u32, rhs: 1u32 }),
+            cow_t_const(3u32, BirScalar.U64, 0u64),
+            cow_t_const(4u32, BirScalar.U64, 2u64),
+        ],
+        term: BirTerminator.Branch { cond: 2u32, then_bb: 1u32, else_bb: 2u32, weights: Option.None },
+        loop_origin: Option.None,
+    }
+    let d1 = BirBlock {
+        id: 1u32, label: "arm_detach",
+        insts: [ir_probe_inst(BirOp.BufSet { place: pb.clone(), index: 3u32, elem: 4u32, bounds: Bounds.Checked, taken: false })],
+        term: BirTerminator.Jump { target: 2u32 },
+        loop_origin: Option.None,
+    }
+    let d2 = BirBlock {
+        id: 2u32, label: "join",
+        insts: [
+            ir_probe_inst(BirOp.BufSet { place: pb, index: 3u32, elem: 4u32, bounds: Bounds.Checked, taken: false }),
+            cow_t_const(5u32, BirScalar.U64, 0u64),
+        ],
+        term: BirTerminator.Return { value: 5u32, origin: Option.None },
+        loop_origin: Option.None,
+    }
+    let ir_diam = cow_t_emit(cow_t_bufset_wire(0x7555u64, [d0, d1, d2]), ["std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"])?
+    assert std.text.count(ir_diam, "call ptr @__blood_buf_cow_") == 2u64
+}
+
+test "cow hoist & cfg-flow: float+diamond prefix hoists, dominating detach removes loop CoW, in-loop reassign kills it" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let pb = BirPlace { root: 0u32, projections: [] }
+
+        // 1) Positive: trap-free float math + diamond before proved BufSet hoists into preheader.
+        let f_types: Vec<BirTypeNode> = [
+            BirTypeNode.Unit,
+            BirTypeNode.Scalar { scalar: BirScalar.U64 },
+            BirTypeNode.Bool,
+            BirTypeNode.Buf { elem: 1u32 },
+            BirTypeNode.Scalar { scalar: BirScalar.F64 },
+        ]
+        let f_rtypes: Vec<u32> = [1u32, 1u32, 2u32, 1u32, 4u32, 4u32, 1u32, 1u32, 2u32]
+        let f_slots: Vec<BirSlot> = [
+            BirSlot { id: 0u32, name: "b", ty: 3u32, kind: BirSlotKind.ParamInout },
+            BirSlot { id: 1u32, name: "i", ty: 1u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 2u32, name: "j", ty: 1u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 3u32, name: "tmp", ty: 4u32, kind: BirSlotKind.Local },
+        ]
+        let ptmp = BirPlace { root: 3u32, projections: [] }
+        let fb0 = BirBlock { id: 0u32, label: "entry", insts: [], term: BirTerminator.Jump { target: 1u32 }, loop_origin: Option.None }
+        let fb1 = BirBlock {
+            id: 1u32, label: "hdr",
+            insts: [
+                ir_probe_inst(BirOp.BufLen { dst: 0u32, source: BirBufRead.Place { place: pb.clone() } }),
+                cow_t_const(1u32, BirScalar.U64, 0u64),
+                ir_probe_inst(BirOp.Binary { dst: 2u32, operand_ty: 1u32, op: BirBinOp.Ne, lhs: 0u32, rhs: 1u32 }),
+            ],
+            term: BirTerminator.Branch { cond: 2u32, then_bb: 2u32, else_bb: 5u32, weights: Option.None },
+            loop_origin: Option.None,
+        }
+        let fb2 = BirBlock {
+            id: 2u32, label: "body_split",
+            insts: [
+                cow_t_const(3u32, BirScalar.U64, 0u64),
+                ir_probe_inst(BirOp.Cast { dst: 4u32, src_ty: 1u32, dst_ty: 4u32, kind: BirCastKind.IntToFloatUnsigned, src: 3u32 }),
+                ir_probe_inst(BirOp.Binary { dst: 5u32, operand_ty: 4u32, op: BirBinOp.FloatAdd, lhs: 4u32, rhs: 4u32 }),
+                ir_probe_inst(BirOp.StorePlace { place: ptmp.clone(), src: 5u32 }),
+                ir_probe_inst(BirOp.Binary { dst: 8u32, operand_ty: 1u32, op: BirBinOp.Eq, lhs: 3u32, rhs: 3u32 }),
+            ],
+            term: BirTerminator.Branch { cond: 8u32, then_bb: 3u32, else_bb: 4u32, weights: Option.None },
+            loop_origin: Option.None,
+        }
+        let fb3 = BirBlock {
+            id: 3u32, label: "arm_pure",
+            insts: [ir_probe_inst(BirOp.StorePlace { place: ptmp, src: 4u32 })],
+            term: BirTerminator.Jump { target: 4u32 },
+            loop_origin: Option.None,
+        }
+        let fb4 = BirBlock {
+            id: 4u32, label: "body_write",
+            insts: [
+                cow_t_const(6u32, BirScalar.U64, 9u64),
+                ir_probe_inst(BirOp.BufSet { place: pb.clone(), index: 3u32, elem: 6u32, bounds: Bounds.Proved, taken: false }),
+            ],
+            term: BirTerminator.Jump { target: 1u32 },
+            loop_origin: Option.None,
+        }
+        let fb5 = BirBlock {
+            id: 5u32, label: "exit",
+            insts: [cow_t_const(7u32, BirScalar.U64, 0u64)],
+            term: BirTerminator.Return { value: 7u32, origin: Option.None },
+            loop_origin: Option.None,
+        }
+        let w_fp = buf_unit_wire(0x7556u64, 1u32, f_types, f_rtypes, [fb0, fb1, fb2, fb3, fb4, fb5])
+        w_fp.module.functions[0].function.slots = f_slots
+        cow_t_attach_own(mut w_fp.module.functions[0].function)
+        w_fp.module.refs.push(tcallee(0x7656u64))
+        w_fp.module.refs.push(tcallee(0x7756u64))
+        ir_probe_rt_args(mut w_fp.module, 1u32, "std.rt.buf_free_sized", 3u64)
+        ir_probe_rt_args(mut w_fp.module, 2u32, "std.rt.buf_copy_val_aligned", 6u64)
+        let ir_fp = cow_t_emit(w_fp, ["std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"])?
+        assert ir_fp.contains("cow_pre_1:\n") && !ir_fp.contains("bs_cow_")
+        ir_judge(cc, "cow_hoist_float_diamond", ir_fp)?
+
+        // 2) Positive CFG dataflow: pre-loop detach eliminates checked-bounds CoW inside loop.
+        let b_dom = cow_t_loop_blocks(Bounds.Checked, false)
+        b_dom[0].insts.push(cow_t_const(6u32, BirScalar.U64, 0u64))
+        b_dom[0].insts.push(cow_t_const(7u32, BirScalar.U64, 1u64))
+        b_dom[0].insts.push(ir_probe_inst(BirOp.BufSet { place: pb.clone(), index: 6u32, elem: 7u32, bounds: Bounds.Checked, taken: false }))
+        let f_dom = cow_t_base_fn(b_dom, [1u32, 1u32, 2u32, 1u32, 1u32, 1u32, 1u32, 1u32])
+        let w_dom = cow_t_bufset_wire(0x7557u64, [])
+        w_dom.module.functions[0].function = f_dom
+        let ir_dom = cow_t_emit(w_dom, ["std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"])?
+        assert std.text.count(ir_dom, "call ptr @__blood_buf_cow_") == 1u64
+        ir_judge(cc, "cow_cfg_dom_loop", ir_dom)?
+
+        // 3) Negative CFG dataflow: pre-loop detach + in-loop reassignment MUST re-check in loop.
+        let b_neg = cow_t_loop_blocks(Bounds.Checked, false)
+        b_neg[0].insts.push(cow_t_const(6u32, BirScalar.U64, 0u64))
+        b_neg[0].insts.push(cow_t_const(7u32, BirScalar.U64, 1u64))
+        b_neg[0].insts.push(ir_probe_inst(BirOp.BufSet { place: pb.clone(), index: 6u32, elem: 7u32, bounds: Bounds.Checked, taken: false }))
+        b_neg[2].insts.push(ir_probe_inst(BirOp.BufNew { dst: 8u32, elem_ty: 1u32 }))
+        b_neg[2].insts.push(ir_probe_inst(BirOp.StorePlace { place: pb, src: 8u32 }))
+        let f_neg = cow_t_base_fn(b_neg, [1u32, 1u32, 2u32, 1u32, 1u32, 1u32, 1u32, 1u32, 3u32])
+        let w_neg = cow_t_bufset_wire(0x7558u64, [])
+        w_neg.module.functions[0].function = f_neg
+        let ir_neg = cow_t_emit(w_neg, ["std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"])?
+        assert !ir_neg.contains("cow_pre_1:") && std.text.count(ir_neg, "call ptr @__blood_buf_cow_") == 2u64
+        ir_judge(cc, "cow_cfg_neg_reassign", ir_neg)?
+    }
 }
 /// Shared `#986` type/struct table:
 /// - types: `0=u32`, `1=u64`, `2=Node`, `3=Range`, `4=buf<Node>`, `5=Vec<Node>`, `6=buf<u32>`,

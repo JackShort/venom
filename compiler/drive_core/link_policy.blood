@@ -379,18 +379,93 @@ priv fn opt_level_from_clang_flag(flag: str) -> Option<OptLevel> {
 /// backend cannot answer.
 pub fn opt_level_is_optimized(level: OptLevel) -> bool { !(level is OptLevel.O0) }
 
-/// Explicit CLI overrides for `blood build`. Each `None` field preserves the existing environment
-/// variable (`BLOOD_LTO`/`BLOOD_NO_LTO`, `BLOOD_PGO_*`) or purpose default.
+/// Per-package optimization level override (`--pkg-opt <pkg>=<0|1|2|3|s|z>`).
+/// `pkg` is normalized to lowercase ASCII with `-` replaced by `_` so `--pkg-opt pe-math=3`
+/// matches K2's sanitized `pe_math_*` labels identically regardless of spelling.
+@derive(Eq, bind.Pack)
+pub struct PkgOptOverride {
+    pub pkg: str
+    pub opt: OptLevel
+}
+
+/// Normalize a package name for `--pkg-opt`: trim, lowercase ASCII, and replace `-` with `_`.
+pub fn pkg_opt_norm_name(raw: str) -> str {
+    std.text.lower(std.text.trim(raw)).replace("-", "_")
+}
+
+/// Extract the leading package/namespace segment of a Blood function label (stripping any
+/// `@blood$` prefix and `priv.<stem>.` wrapper), e.g. `priv.solver.world_world.step` -> `world_world`.
+pub fn pkg_opt_label_pkg_seg(label: str) -> str {
+    let start: u64 = 0u64
+    let n = label.len()
+    if label.starts_with("@blood$") { start = 7u64 }
+    if start + 5u64 <= n && std.text.matches_at(label, start, "priv.") {
+        let dot = std.text.find_byte_in(label, start + 5u64, n, '.')
+        if dot + 1u64 < n { start = dot + 1u64 }
+    }
+    let end = std.text.find_byte_in(label, start, n, '.')
+    label[start..end].clone()
+}
+
+/// Match `label` against sorted/normalized `pkg_opt` overrides, returning the longest matching
+/// package's `OptLevel` (`seg == pkg` or `seg.starts_with("${pkg}_")`).
+pub fn pkg_opt_match_label(pkg_opt: [PkgOptOverride], label: str) -> Option<OptLevel> {
+    if pkg_opt.len() == 0u64 { return Option.None }
+    let seg = std.text.lower(pkg_opt_label_pkg_seg(label))
+    if seg.len() == 0u64 { return Option.None }
+    let best: Option<OptLevel> = Option.None
+    let best_len: u64 = 0u64
+    for entry in pkg_opt {
+        let p = entry.pkg
+        let plen = p.len()
+        if plen == 0u64 || plen < best_len { continue }
+        if seg == p || (seg.len() > plen && seg.starts_with(p) && seg.byte(plen) == '_') {
+            best = Option.Some(entry.opt)
+            best_len = plen
+        }
+    }
+    best
+}
+
+priv fn opt_level_lld_rank(level: OptLevel) -> u8 {
+    match level {
+        .O0 => 0u8
+        .O1 => 1u8
+        .O2 | .Os | .Oz => 2u8
+        .O3 => 3u8
+    }
+}
+
+/// Highest numeric LLD/LTO optimization level required across `knobs.opt` (falling back to
+/// `default_opt`) and every `--pkg-opt` override. Keeps LTO backends (`wasm-ld --lto-O3`,
+/// `ld.lld -O3`) at full `-O3` when any package requests `=3` while `-Os`/`-Oz` shards retain
+/// their LLVM `optsize`/`minsize` function attributes.
+pub fn build_knobs_max_link_opt(knobs: BuildKnobs, default_opt: OptLevel) -> OptLevel {
+    let best = knobs.opt ?? default_opt
+    let best_r = opt_level_lld_rank(best)
+    for entry in knobs.pkg_opt {
+        let r = opt_level_lld_rank(entry.opt)
+        if r > best_r {
+            best = entry.opt
+            best_r = r
+        }
+    }
+    best
+}
+
+/// Explicit CLI overrides for `blood build`. Each `None` / empty field preserves the existing
+/// environment variable (`BLOOD_LTO`/`BLOOD_NO_LTO`, `BLOOD_PGO_*`) or purpose default.
 @derive(Eq, bind.Pack)
 pub struct BuildKnobs {
     lto: Option<LtoMode> = Option.None
     pgo: Option<PgoMode> = Option.None
     opt: Option<OptLevel> = Option.None
+    pkg_opt: Vec<PkgOptOverride> = []
 }
 
-/// Whether `knobs` sets any explicit `--lto`, `--pgo`, or `--opt` override.
+/// Whether `knobs` sets any explicit `--lto`, `--pgo`, `--opt`, or `--pkg-opt` override.
 pub fn build_knobs_any(knobs: BuildKnobs) -> bool {
-    knobs.lto is Option.Some || knobs.pgo is Option.Some || knobs.opt is Option.Some
+    knobs.lto is Option.Some || knobs.pgo is Option.Some || knobs.opt is Option.Some || knobs.pkg_opt.len() > 0u64
 }
 
 /// Whether `target` (trimmed, without defaulting blank to the host) names a WebAssembly triple or

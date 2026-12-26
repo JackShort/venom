@@ -24,15 +24,23 @@ priv fn by_place_escapes(args: Vec<BirCallArg>, mut esc: buf<bool>) {
 /// `stash(mut out, x); let next = make_nine(); let b = out.v[0]; x = move next` would have `out.v`
 /// read `make_nine`'s bytes instead of `x`'s (`9` rather than `3`). A returned `view` is one more
 /// way to answer a pointer, and `param_escapes` sees it as part of the same body walk.
-priv fn call_place_escapes(m: BirModule, mut memo: AbiMemo, callee: u32, args: Vec<BirCallArg>, b: u64, j: u64, mut esc: buf<bool>, mut lends: Vec<LendSite>) {
-    let row = match fn_row(memo.functions, callee) {
-        Option.Some(value) => value
-        Option.None => {
-            for a in args { if a is BirCallArg.ByPlace { place, .. } { note_lend(mut esc, mut lends, place.root, b, j, std.u32.MAX) } }
-            return
+/// Looks up a callee's `FnAbi` from `memo.fn_abis` first (honoring cross-shard `body_nocapture`
+/// seeded by `seed_callee_nocapture`), falling back to `m.functions` when defined in this module.
+priv fn callee_abi_known(m: BirModule, mut memo: AbiMemo, callee: u32) -> Option<FnAbi> {
+    match memo.fn_abis.lookup(callee) {
+        Option.Some(value) => Option.Some(value)
+        Option.None => match fn_row(memo.functions, callee) {
+            Option.Some(row) => Option.Some(callee_abi(m, mut memo, callee, m.functions[row].function))
+            Option.None => Option.None
         }
     }
-    let abi: FnAbi = callee_abi(m, mut memo, callee, m.functions[row].function)
+}
+
+priv fn call_place_escapes(m: BirModule, mut memo: AbiMemo, callee: u32, args: Vec<BirCallArg>, b: u64, j: u64, mut esc: buf<bool>, mut lends: Vec<LendSite>) {
+    let Option.Some(abi) = callee_abi_known(m, mut memo, callee) else {
+        for a in args { if a is BirCallArg.ByPlace { place, .. } { note_lend(mut esc, mut lends, place.root, b, j, std.u32.MAX) } }
+        return
+    }
     for i in 0..args.len() {
         let BirCallArg.ByPlace { place, .. } = args[i] else { continue }
         if !(escape_at(abi, i) is PtrEscape.Cannot) { note_lend(mut esc, mut lends, place.root, b, j, std.u32.MAX) }
@@ -105,9 +113,12 @@ priv fn note_lend(mut esc: buf<bool>, mut lends: Vec<LendSite>, s: u32, b: u64, 
 /// function-wide escape set while H2/H6 can still home into a slot strictly before any lend or
 /// potentially escaping `ByPlace` call can execute (e.g. `let k = Ctor(); k.zeroize()` without an
 /// intermediate `%areg` copy that `-O1` leaves unwiped).
-priv fn note_addr_captured(m: BirModule, mut memo: AbiMemo, c: FnCtx, op: BirOp, own: Option<OwnershipOp>, b: u64, j: u64, mut esc: buf<bool>, mut hard: buf<bool>, mut lends: Vec<LendSite>) {
+priv fn note_addr_captured(m: BirModule, mut memo: AbiMemo, c: FnCtx, op: BirOp, own: Option<OwnershipOp>, b: u64, j: u64, mut esc: buf<bool>, mut hard: buf<bool>, mut lend_esc: buf<bool>, mut lends: Vec<LendSite>) {
     match op {
-        BirOp.LendPlace { dst, place } => note_lend(mut esc, mut lends, place.root, b, j, if own is Option.None { dst } else { std.u32.MAX })
+        BirOp.LendPlace { dst, place } => {
+            mark_slot(mut lend_esc, place.root)
+            note_lend(mut esc, mut lends, place.root, b, j, if own is Option.None { dst } else { std.u32.MAX })
+        }
         BirOp.AtomicAddr { place, .. } => mark_slot(mut hard, place.root)
         BirOp.Call { callee, args, .. } => call_place_escapes(m, mut memo, callee, args, b, j, mut esc, mut lends)
         BirOp.CallFn { args, .. } => by_place_escapes(args, mut hard)
@@ -116,7 +127,11 @@ priv fn note_addr_captured(m: BirModule, mut memo: AbiMemo, c: FnCtx, op: BirOp,
         BirOp.BufSlice { place, writable: true, .. } => if place_has_union_field(place) { mark_slot(mut hard, place.root) }
         _ => ()
     }
-    if own is Option.Some { value: OwnershipOp.Lend { access, .. } } { note_lend(mut esc, mut lends, access_place(access).root, b, j, std.u32.MAX) }
+    if own is Option.Some { value: OwnershipOp.Lend { access, .. } } {
+        let r = access_place(access).root
+        mark_slot(mut lend_esc, r)
+        note_lend(mut esc, mut lends, r, b, j, std.u32.MAX)
+    }
 }
 
 priv fn empty_lend_reach() -> LendReach {
@@ -237,8 +252,7 @@ priv fn build_lend_reach(mut lr: LendReach, f: BirFunction, ns: u64, lends: Vec<
 /// `ParamConvention.Read` argument proven `PtrEscape.Cannot` (`nocapture`), and at least one
 /// such argument appears.
 priv fn call_slot_read_nocapture(m: BirModule, mut memo: AbiMemo, callee: u32, args: Vec<BirCallArg>, slot: u32) -> bool {
-    let row = fn_row(memo.functions, callee) ?? return false
-    let abi: FnAbi = callee_abi(m, mut memo, callee, m.functions[row].function)
+    let Option.Some(abi) = callee_abi_known(m, mut memo, callee) else { return false }
     let matched = false
     for i in 0..args.len() {
         let BirCallArg.ByPlace { place, convention } = args[i] else { continue }

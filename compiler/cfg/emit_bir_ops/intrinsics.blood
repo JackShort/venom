@@ -22,10 +22,12 @@ priv fn intr_family(row: blood.intrinsics.IntrinsicId) -> IntrFamily {
         | .InterruptTake | .OffsetOf => .Meta
         blood.intrinsics.IntrinsicId.F32Abs | blood.intrinsics.IntrinsicId.F32Sqrt
         | blood.intrinsics.IntrinsicId.F32Floor | blood.intrinsics.IntrinsicId.F32Ceil
-        | blood.intrinsics.IntrinsicId.F32Trunc
+        | blood.intrinsics.IntrinsicId.F32Trunc | blood.intrinsics.IntrinsicId.F32Round
+        | blood.intrinsics.IntrinsicId.F32RoundEven
         | blood.intrinsics.IntrinsicId.F64Abs | blood.intrinsics.IntrinsicId.F64Sqrt
         | blood.intrinsics.IntrinsicId.F64Floor | blood.intrinsics.IntrinsicId.F64Ceil
-        | blood.intrinsics.IntrinsicId.F64Trunc
+        | blood.intrinsics.IntrinsicId.F64Trunc | blood.intrinsics.IntrinsicId.F64Round
+        | blood.intrinsics.IntrinsicId.F64RoundEven
         | blood.intrinsics.IntrinsicId.HeapAllocs | blood.intrinsics.IntrinsicId.LeadingZeros
         | blood.intrinsics.IntrinsicId.LoadU32Le | blood.intrinsics.IntrinsicId.LoadU64Le
         | blood.intrinsics.IntrinsicId.MonotonicNs | blood.intrinsics.IntrinsicId.MulHi
@@ -251,6 +253,10 @@ priv fn write_scalar_intrinsic(env: WriteEnv, g: Cfg, dst: u32, row: blood.intri
         blood.intrinsics.IntrinsicId.F64Floor => { compiler.BirOp.MathUnary { dst, scalar: compiler.BirScalar.F64, op: compiler.BirMathOp.Floor, src: write_arg(args[0])? } }
         blood.intrinsics.IntrinsicId.F64Ceil => { compiler.BirOp.MathUnary { dst, scalar: compiler.BirScalar.F64, op: compiler.BirMathOp.Ceil, src: write_arg(args[0])? } }
         blood.intrinsics.IntrinsicId.F64Trunc => { compiler.BirOp.MathUnary { dst, scalar: compiler.BirScalar.F64, op: compiler.BirMathOp.Trunc, src: write_arg(args[0])? } }
+        blood.intrinsics.IntrinsicId.F32Round => { compiler.BirOp.MathUnary { dst, scalar: compiler.BirScalar.F32, op: compiler.BirMathOp.Round, src: write_arg(args[0])? } }
+        blood.intrinsics.IntrinsicId.F64Round => { compiler.BirOp.MathUnary { dst, scalar: compiler.BirScalar.F64, op: compiler.BirMathOp.Round, src: write_arg(args[0])? } }
+        blood.intrinsics.IntrinsicId.F32RoundEven => { compiler.BirOp.MathUnary { dst, scalar: compiler.BirScalar.F32, op: compiler.BirMathOp.RoundEven, src: write_arg(args[0])? } }
+        blood.intrinsics.IntrinsicId.F64RoundEven => { compiler.BirOp.MathUnary { dst, scalar: compiler.BirScalar.F64, op: compiler.BirMathOp.RoundEven, src: write_arg(args[0])? } }
         blood.intrinsics.IntrinsicId.LoadU32Le => { compiler.BirOp.LoadLe { dst, is_u64: false, src: write_arg(args[0])?, index: write_arg(args[1])?, bounds: compiler.Bounds.Checked } }
         blood.intrinsics.IntrinsicId.LoadU64Le => { compiler.BirOp.LoadLe { dst, is_u64: true, src: write_arg(args[0])?, index: write_arg(args[1])?, bounds: compiler.Bounds.Checked } }
         blood.intrinsics.IntrinsicId.StoreU16Le | blood.intrinsics.IntrinsicId.StoreU32Le | blood.intrinsics.IntrinsicId.StoreU64Le => {

@@ -652,6 +652,7 @@ priv fn emit_receipt_render_missed(
             kind, folded.shards[i].spec_digest, folded.target, inp,
             built_at, mut built, glue_specs, mut pool, mut state,
         )? else { return Option.None }
+        unit.opt_override = folded.shards[i].opt_override
         missed.units.push(move unit)
         missed.idx.push(i)
         missed.kinds.push(kind)

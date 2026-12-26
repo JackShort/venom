@@ -503,7 +503,86 @@ priv fn emit_direct_bucket_leaf_ids(
         }
         emit_direct_admit_pool(move t2_pri, sel.meta, all, mut t2_budget, mut out)
     }
+    emit_direct_close_inline_callees(
+        sel, own_set, admitted_always, reached, all, unit_by_id, lab, mut out,
+    )
     emit_direct_keep_reachable(sel, own_set, reached, move out)
+}
+
+/// Transitively mirror soft-`@inline` callees of already-admitted marked (`@inline` or
+/// `@inline(always)`) leaves up to `min(DIRECT_SHARD_INLINE_CLOSURE_MAX_DEPTH, DIRECT_LEAF_MAX_DEPTH)`
+/// under a dedicated `DIRECT_SHARD_INLINE_CLOSURE_MAX_WOPS` budget so mirroring an `@inline`
+/// wrapper (e.g. `DMat3.mul_vec3` -> `pe_math.mat3_mul_vec3`) never leaves its `@inline` callee
+/// evicted behind an out-of-line call. Unmarked leaves never seed this closure, preserving Tier-2
+/// depth gating for unmarked wrappers.
+priv fn emit_direct_close_inline_callees(
+    sel: LeafSelect,
+    own_set: Set<blood.link.UnitId>,
+    admitted_always: Set<blood.link.UnitId>,
+    reached: Map<blood.link.UnitId, (u64, u64)>,
+    all: [DirectFnUnit],
+    unit_by_id: Map<blood.link.UnitId, u64>,
+    lab: LeafLabels,
+    mut out: Vec<blood.link.UnitId>,
+) {
+    if out.len() == 0u64 { return }
+    let max_dep: u64 = if DIRECT_SHARD_INLINE_CLOSURE_MAX_DEPTH < blood.link.DIRECT_LEAF_MAX_DEPTH {
+        DIRECT_SHARD_INLINE_CLOSURE_MAX_DEPTH
+    } else {
+        blood.link.DIRECT_LEAF_MAX_DEPTH
+    }
+    let admitted = Set.with_capacity<blood.link.UnitId>(out.len() + 16u64)
+    let frontier: Vec<(blood.link.UnitId, u64)> = []
+    for id in out {
+        let _ = admitted.insert(id)
+        if sel.meta.get_cloned(id) is .Some(m) && (m.flags & (LEAF_HINT | LEAF_ALWAYS)) != 0u8 {
+            let d: u64 = match reached.get_cloned(id) {
+                .Some((rd, _)) => rd
+                .None => 1u64
+            }
+            if d < max_dep { frontier.push((id, d)) }
+        }
+    }
+    if frontier.len() == 0u64 { return }
+    let budget = LeafPoolBudget { max_wops: .Some(DIRECT_SHARD_INLINE_CLOSURE_MAX_WOPS) }
+    while frontier.len() > 0u64 {
+        let level_cands: Vec<(u64, u64)> = []
+        let level_dep = Map.new<blood.link.UnitId, u64>()
+        for (cid, cdep) in frontier {
+            let ndep = cdep + 1u64
+            if ndep > max_dep { continue }
+            let .Some(cs) = sel.calls.get_view(cid) else { continue }
+            for sub in cs.view_of() {
+                if admitted.contains(sub) || own_set.contains(sub) || !sel.acyclic.contains(sub) { continue }
+                let .Some(si) = unit_by_id.get_cloned(sub) else { continue }
+                if lab.cold[si] { continue }
+                let .Some(sm) = sel.meta.get_cloned(sub) else { continue }
+                if (sm.flags & LEAF_HINT) == 0u8 || (sm.flags & LEAF_ALWAYS) != 0u8 { continue }
+                if sm.ops > DIRECT_SHARD_INLINE_CLOSURE_ITEM_MAX_WOPS { continue }
+                if emit_direct_is_split_wrapper(sel, own_set, admitted_always, sub) { continue }
+                match level_dep.get_cloned(sub) {
+                    .Some(prev) => if ndep < prev { level_dep.insert(sub, ndep) }
+                    .None => {
+                        level_dep.insert(sub, ndep)
+                        level_cands.push((sm.ops % DIRECT_LEAF_OPS_KEY_SPAN, si))
+                    }
+                }
+            }
+        }
+        if level_cands.len() == 0u64 { break }
+        emit_direct_pri_sort(mut level_cands, all)
+        let next_f: Vec<(blood.link.UnitId, u64)> = []
+        for (_key, si) in level_cands {
+            let sid = all[si].id
+            if admitted.contains(sid) { continue }
+            if emit_direct_admit_one(sid, sel.meta, mut budget, mut out) {
+                let _ = admitted.insert(sid)
+                let nd = level_dep.get_cloned(sid) ?? max_dep
+                if nd < max_dep { next_f.push((sid, nd)) }
+            }
+        }
+        frontier = next_f
+    }
 }
 
 /// Whether `id` is a non-`@inline(always)` leaf (excluding implicit runtime fast paths) whose

@@ -2023,3 +2023,37 @@ test "link_lto_args_for forwards optimization level on ELF, Mach-O, and COFF and
         assert link_lto_args_for(non_rel, lld, .Thin).is_empty()
     }
 }
+
+test "B7 pkg_opt label matching, longest-prefix win, and max link opt for wasm32/ThinLTO" {
+    assert pkg_opt_norm_name("pe-math") == "pe_math"
+    assert pkg_opt_norm_name("  WORLD ") == "world"
+    assert pkg_opt_label_pkg_seg("world_world.ContactConstraint.solve_pair") == "world_world"
+    assert pkg_opt_label_pkg_seg("priv.packages_world_src_contact.world_world.helper") == "world_world"
+    assert pkg_opt_label_pkg_seg("@blood$$render_pe_render.fill_cell_lights") == "render_pe_render"
+    assert pkg_opt_label_pkg_seg("std.Vec.push") == "std"
+
+    let rules: Vec<PkgOptOverride> = [
+        PkgOptOverride { pkg: "art", opt: .O3 },
+        PkgOptOverride { pkg: "pe", opt: .O1 },
+        PkgOptOverride { pkg: "pe_math", opt: .O3 },
+        PkgOptOverride { pkg: "render", opt: .O2 },
+        PkgOptOverride { pkg: "world", opt: .O3 },
+    ]
+    assert pkg_opt_match_label(rules.view_of(), "world_world.ContactConstraint.solve_pair") == Option.Some(OptLevel.O3)
+    assert pkg_opt_match_label(rules.view_of(), "priv.solver.world_world.step") == Option.Some(OptLevel.O3)
+    assert pkg_opt_match_label(rules.view_of(), "art_art.bc7_encode_block") == Option.Some(OptLevel.O3)
+    assert pkg_opt_match_label(rules.view_of(), "render_pe_render.fill_cell_lights") == Option.Some(OptLevel.O2)
+    assert pkg_opt_match_label(rules.view_of(), "pe_math_pe_math.dot3") == Option.Some(OptLevel.O3)
+    assert pkg_opt_match_label(rules.view_of(), "pe_fluids_pe_fluids.step") == Option.Some(OptLevel.O1)
+    assert pkg_opt_match_label(rules.view_of(), "worldwide_app.main") is Option.None
+    assert pkg_opt_match_label(rules.view_of(), "std.Vec.push") is Option.None
+
+    let oz_with_o3 = BuildKnobs { opt: .Some(.Oz), pkg_opt: [PkgOptOverride { pkg: "world", opt: .O3 }] }
+    assert build_knobs_any(oz_with_o3)
+    assert build_knobs_max_link_opt(oz_with_o3, .O3) == OptLevel.O3
+    let wasm_args = link_wasm_args(WASM32_UNKNOWN, .CDylib, .Release, false, .Some(build_knobs_max_link_opt(oz_with_o3, .O3)))
+    assert wasm_args.contains("--lto-O3") && wasm_args.contains("-O3")
+
+    let oz_with_o1 = BuildKnobs { opt: .Some(.Oz), pkg_opt: [PkgOptOverride { pkg: "debug_ui", opt: .O1 }] }
+    assert build_knobs_max_link_opt(oz_with_o1, .O3) == OptLevel.Oz
+}

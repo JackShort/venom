@@ -534,6 +534,8 @@ fn NativeCode.math(mut c: NativeCode, b: NativeBody, dst: u32, s: BirScalar, op:
                 .Floor => c.call_c(b, if single { "floorf" } else { "floor" })
                 .Ceil => c.call_c(b, if single { "ceilf" } else { "ceil" })
                 .Trunc => c.call_c(b, if single { "truncf" } else { "trunc" })
+                .Round => c.call_c(b, if single { "roundf" } else { "round" })
+                .RoundEven => c.call_c(b, if single { "rintf" } else { "rint" })
                 .Abs => ()
             }
         } else {
@@ -542,6 +544,8 @@ fn NativeCode.math(mut c: NativeCode, b: NativeBody, dst: u32, s: BirScalar, op:
                 .Floor => if single { a64_frintm_s(mut c.a, .D0, .D0) } else { a64_frintm(mut c.a, .D0, .D0) }
                 .Ceil => if single { a64_frintp_s(mut c.a, .D0, .D0) } else { a64_frintp(mut c.a, .D0, .D0) }
                 .Trunc => if single { a64_frintz_s(mut c.a, .D0, .D0) } else { a64_frintz(mut c.a, .D0, .D0) }
+                .Round => if single { a64_frinta_s(mut c.a, .D0, .D0) } else { a64_frinta(mut c.a, .D0, .D0) }
+                .RoundEven => if single { a64_frintn_s(mut c.a, .D0, .D0) } else { a64_frintn(mut c.a, .D0, .D0) }
                 .Abs => ()
             }
         }

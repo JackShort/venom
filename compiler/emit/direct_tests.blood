@@ -2737,9 +2737,9 @@ test "emit_direct_bucket_leaf_ids honors inclusive soft @inline and hinted-array
     assert !picked.contains(arr_big_id)
 }
 
-/// The Tier 0+1 fast pool stops at `DIRECT_SHARD_FAST_MAX_LEAVES` (40).
+/// The Tier 0+1 fast pool stops at `DIRECT_SHARD_FAST_MAX_LEAVES` (256).
 test "emit_direct_bucket_leaf_ids caps the fast pool at DIRECT_SHARD_FAST_MAX_LEAVES" {
-    assert DIRECT_SHARD_FAST_MAX_LEAVES == 40u64
+    assert DIRECT_SHARD_FAST_MAX_LEAVES == 256u64
     let total = DIRECT_SHARD_FAST_MAX_LEAVES + 5u64
     let c_id = ed_sel_id("bench.demo.fc_caller")
     let leaf_ids: Vec<blood.link.UnitId> = [ed_sel_id("std.vec.fc_leaf_$i") for i in 0u64..total]

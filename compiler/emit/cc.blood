@@ -15,6 +15,8 @@ priv struct CcJob {
     /// The optimization level this shard compiles at ([[emit_unit_opt_level]]): the plan's own, or
     /// the `-O0`, `-O1` or [[LIBLLVM_LEVEL_COLD]] tier the shard earns under libLLVM.
     priv level: i32 = 0
+    /// Per-package `--pkg-opt` override carried onto Clang/obj-keying for this unit.
+    priv opt_override: Option<blood.drive_core.OptLevel> = Option<blood.drive_core.OptLevel>.None
     /// The `.opt.yaml` a profile build publishes beside `obj`: written in the stage dir and
     /// renamed in before the object, so an object on disk always has its whole record.
     priv remarks: Option<str> = Option<str>.None
@@ -575,6 +577,7 @@ priv fn link_package_with_host(
 pub fn link_plan_for(plan: blood.drive_core.LinkPlan, cc: CcIdentity, objs_dir: str, emit_relocs: bool) -> blood.drive_core.LinkPlan {
     let tcc = cc_identity_for_target(cc, plan.target)
     let knobs = blood.drive_core.link_knobs_of_flags(tcc.flags, emit_relocs)
+    if plan.knobs.opt is Option.Some(ov) { knobs.opt = Option.Some(ov) }
     let (thinlto_cache_dir, wasm_lto_features, lto_cpu, lto_features) = if plan.purpose is blood.drive_core.EmitPurpose.Release {
         // The ThinLTO backend's cache is keyed by the compiler identity that made the bitcode, so a
         // later build with another CPU flag set (`BLOOD_CPU`, `-march=x86-64-v3` vs `native`) can

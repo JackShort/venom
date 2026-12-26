@@ -2049,6 +2049,66 @@ test "Wasm32 lowers MathUnary floor, ceil, and trunc for f32 and f64 to MVP inst
     }
 }
 
+test "MathUnary round and round_even lower to frinta/frintn on arm64 and zero-import inline/nearest on wasm32" {
+    let m = empty_module()
+    m.types = [ty_scalar(BirScalar.F32), ty_scalar(BirScalar.F64)]
+    let specs: [(str, u32, BirScalar, BirMathOp); 4] = [
+        ("r_f32_round", 0u32, .F32, .Round),
+        ("r_f64_round", 1u32, .F64, .Round),
+        ("r_f32_round_even", 0u32, .F32, .RoundEven),
+        ("r_f64_round_even", 1u32, .F64, .RoundEven),
+    ]
+    for i in 0..specs.len {
+        let (exp, ty, scalar, op) = specs[i]
+        m.refs.push(tcallee(0x4451 + i))
+        let f = ir_probe_fn(i.to_u32(),
+            [BirParam { name: "x", slot: 0, ty, convention: ParamConvention.Read }],
+            [BirSlot { id: 0, name: "x", ty, kind: BirSlotKind.ParamValue }],
+            ty, [ty, ty], [
+                ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+                ir_probe_inst(BirOp.MathUnary { dst: 1, scalar, op, src: 0 }),
+            ], 1)
+        f.export_name = Option<str>.Some(exp.clone())
+        m.functions.push(BirFunctionEntry { def: i.to_u32(), function: f })
+    }
+    let w_arm = BirWire { target: "aarch64-apple-darwin", entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m.clone(), library: Option<AbiPlan>.None }
+    let arm_units: Vec<UnitInput> = [UnitInput { fp_strict: FpStrictMode.Strict, ..fixture_unit_input(w_arm, i.to_u32(), StepCount.Off, false)? } for i in 0..specs.len]
+    let ir_arm = emit_fn_shard(arm_units, ShardConfig { target: "aarch64-apple-darwin" })?
+    assert ir_arm.contains("@llvm.round.f32") && ir_arm.contains("@llvm.round.f64")
+    assert ir_arm.contains("@llvm.roundeven.f32") && ir_arm.contains("@llvm.roundeven.f64")
+
+    let w_w32 = BirWire { target: "wasm32-unknown-unknown", entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    let w32_units: Vec<UnitInput> = [UnitInput { fp_strict: FpStrictMode.Strict, ..fixture_unit_input(w_w32, i.to_u32(), StepCount.Off, false)? } for i in 0..specs.len]
+    let ir_w32 = emit_fn_shard(w32_units, ShardConfig { target: "wasm32-unknown-unknown" })?
+    assert !ir_w32.contains("@llvm.round.f32") && !ir_w32.contains("@llvm.round.f64")
+    assert ir_w32.contains("@llvm.trunc.f32") && ir_w32.contains("@llvm.trunc.f64")
+    assert ir_w32.contains("@llvm.roundeven.f32") && ir_w32.contains("@llvm.roundeven.f64")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-round-all")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/arm.ll", ir_arm)?
+        let arm_s = w32_run_out(cc, ["-x", "ir", "-Werror", "-Wno-override-module", "--target=aarch64-apple-darwin", "-O3", "-S", "$dir/arm.ll", "-o", "-"])?
+        assert arm_s.contains("frinta") && arm_s.contains("frintn")
+        shard_test_write("$dir/w32.ll", ir_w32)?
+        let _ = w32_run_out(cc, ["-x", "ir", "-Werror", "-Wno-override-module", "--target=wasm32-unknown-unknown", "-O3", "-mno-simd128", "-c", "$dir/w32.ll", "-o", "$dir/w32.o"])?
+        let wasm_ld = wasm_find_ld()
+        if wasm_ld != "" {
+            let _ = w32_run_out(wasm_ld, ["--no-entry", "--gc-sections", "$dir/w32.o", "-o", "$dir/w32.wasm"])?
+            let wasm_bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("$dir/w32.wasm")? }
+            let sum = wasm_parse_binary(wasm_bytes)?
+            assert sum.import_sections == 0
+            let js_bin = wasm_find_js_runner()
+            if js_bin != "" {
+                let js = "const fs = require('fs');\nconst e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {}).exports;\nconst roundAway = (x) => { const w = Math.trunc(x); const f = x - w; return f >= 0.5 ? w + 1 : (f <= -0.5 ? w - 1 : w); };\nconst roundEven = (x) => { if (!Number.isFinite(x)) return x; const w = Math.trunc(x); const f = x - w; if (f > 0.5) return w + 1; if (f < -0.5) return w - 1; if (f === 0.5) return (w % 2 !== 0) ? w + 1 : w; if (f === -0.5) return (w % 2 !== 0) ? w - 1 : w; return w; };\nfor (const x of [-2.5, -1.5, -0.5, -0.49999997, -0.0, 0.0, 0.49999997, 0.5, 1.5, 2.5, 8388607.5, -8388607.5, Infinity, -Infinity, NaN]) {\n  for (const [k, ref] of [['r_f64_round', roundAway], ['r_f64_round_even', roundEven]]) {\n    const g = e[k](x), w = ref(x);\n    if (!(Number.isNaN(w) ? Number.isNaN(g) : Object.is(g, w))) throw new Error(k + '(' + x + ')=' + g + ' want ' + w);\n  }\n  const fx = Math.fround(x);\n  for (const [k, ref] of [['r_f32_round', roundAway], ['r_f32_round_even', roundEven]]) {\n    const g = e[k](fx), w = Math.fround(ref(fx));\n    if (!(Number.isNaN(w) ? Number.isNaN(g) : Object.is(g, w))) throw new Error(k + '(' + fx + ')=' + g + ' want ' + w);\n  }\n}\nconsole.log('WASM_ROUND_EXT_OK');\n"
+                shard_test_write("$dir/check.js", js)?
+                assert w32_run_out(js_bin, ["$dir/check.js", "$dir/w32.wasm"])?.contains("WASM_ROUND_EXT_OK")
+            }
+        }
+    }
+}
+
 test "LLVM emits distinct FieldOffset constants for wasm32 vs x86_64 and fails closed on OOB, tuple, or wasm32 overflow" {
     let w32 = w32_full_spine_wire("wasm32-unknown-unknown")
     let f = ir_probe_fn(10, [], [], 1, [1], [

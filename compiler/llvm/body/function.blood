@@ -487,6 +487,9 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         && cow_ops_match_blocks(run.ctx.f, run.ops.len())
     let cow_exposed: buf<bool> = std.buf.new()
     let cow_exposed_ready = false
+    let cow_block_in: Vec<Vec<CowBufKey>> = if cow_local_ok && !cont_on && !tre.active {
+        plan_cow_block_in(run.ctx, m, e.memo.abi, run.state.frame, run.ops, run.flow.cow_hoists, run.flow.vec_lits, run.flow.buf_pushes, mut cow_exposed, mut cow_exposed_ready)
+    } else { [] }
     let cow_defs: Vec<u32> = Vec.new()
     let cow_reads: Vec<u32> = Vec.new()
     let cow_slots: Vec<u32> = Vec.new()
@@ -512,6 +515,11 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                 if dbg_on { let (ln, col) = profile_block_end_loc(run.source, run.ctx.f.blocks[b]); if ln != last_line || col != last_col { last_line = ln; last_col = col; last_loc = debug_location_col(mut e.md, run.flow.sp, ln, col) }; run.state.debug = DebugInfo.Dwarfd { location: last_loc } }
                 push_cow_hoist_precheck(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.flow.cow_hoists, ci, run.flow.loop_idioms, run.ops, next, mut e.md, run.flow.sp, run.source)?
             }
+        }
+        if b < cow_block_in.len() {
+            run.state.cow_active.clear()
+            for ck in cow_block_in[b] { cow_push_active(mut run.state.cow_active, ck) }
+        } else if run.flow.cow_hoists.len() > 0u64 {
             refresh_cow_active(mut run.state.cow_active, run.flow.cow_hoists, id)
         } else if run.state.cow_active.len() > 0u64 {
             run.state.cow_active.clear()

@@ -740,24 +740,45 @@ priv fn vb_op_seq_len_if_prestep(
         }
         compiler.BirOp.CheckBounds { place, index } => {
             let pr = place.root.to_u64()
-            let upto = place.projections.len()
-            if pr >= f.slots.len() || pr >= written.len() || written[pr] || (field_hazard && pool.field_alias_hazard) || (upto > 0 && field_hazard && !vb_slot_is_field_local(pool, place.root)) { return Option.None }
-            for p in place.projections { if !(p is compiler.BirProj.Field) { return Option.None } }
+            if pr >= f.slots.len() { return Option.None }
             let ct = vb_unwrap_borrow(types, compiler.place_ty(f, place)).to_u64()
-            if ct >= types.len() { return Option.None }
-            let ok = match types[ct] {
-                compiler.BirTypeNode.Buf | compiler.BirTypeNode.Slice | compiler.BirTypeNode.Str => true
-                compiler.BirTypeNode.Array { len, .. } => len.to_u64() <= compiler.CAP_LIMIT
-                _ => false
+            if ct < types.len() && types[ct] is compiler.BirTypeNode.Array { len, .. }
+                && len.to_u64() <= compiler.CAP_LIMIT
+                && vb_reg_is_prestep_load(f, cfg, between, head, su, index, bi, ii)
+            {
+                return Option.Some { value: Aff { root: vb_const_u64(mut pool, mut j_env, len.to_u64()), offset: 0 } }
             }
-            if !ok || !vb_reg_is_prestep_load(f, cfg, between, head, su, index, bi, ii) { return Option.None }
-            vb_place_len_upto(types, f, mut pool, mut j_env, place.root, place.projections, upto)
+            let upto = place.projections.len()
+            let dyn_ok = pr < written.len() && !written[pr]
+                && !(field_hazard && pool.field_alias_hazard)
+                && !(upto > 0 && field_hazard && !vb_slot_is_field_local(pool, place.root))
+                && ct < types.len()
+                && (types[ct] is compiler.BirTypeNode.Buf || types[ct] is compiler.BirTypeNode.Slice || types[ct] is compiler.BirTypeNode.Str)
+            if dyn_ok && vb_reg_is_prestep_load(f, cfg, between, head, su, index, bi, ii) {
+                let all_f = for p in place.projections { if !(p is compiler.BirProj.Field) { break false } } else { true }
+                if all_f {
+                    if vb_place_len_upto(types, f, mut pool, mut j_env, place.root, place.projections, upto) is Option.Some { value: la } {
+                        return Option.Some { value: la }
+                    }
+                }
+            }
+            vb_place_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, bi, ii, place, mut pool, mut j_env)
         }
-        compiler.BirOp.LoadPlace { place, .. } | compiler.BirOp.StorePlace { place, .. } =>
+        compiler.BirOp.LoadPlace { place, .. } | compiler.BirOp.StorePlace { place, .. } | compiler.BirOp.LendPlace { place, .. } =>
             vb_place_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, bi, ii, place, mut pool, mut j_env)
         compiler.BirOp.SwapPlaces { a, b } => match vb_place_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, bi, ii, a, mut pool, mut j_env) {
             Option.Some { value: la } => Option.Some { value: la }
             Option.None => vb_place_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, bi, ii, b, mut pool, mut j_env)
+        }
+        compiler.BirOp.Call { args, .. } | compiler.BirOp.CallFn { args, .. } => {
+            for a in args {
+                if a is compiler.BirCallArg.ByPlace { place, .. } {
+                    if vb_place_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, bi, ii, place, mut pool, mut j_env) is Option.Some { value: la } {
+                        return Option.Some { value: la }
+                    }
+                }
+            }
+            Option.None
         }
         _ => Option.None
     }
@@ -779,21 +800,37 @@ priv fn vb_place_seq_len_if_prestep(
     mut j_env: BirEnv,
 ) -> Option<Aff> {
     let pr = place.root.to_u64()
-    if place.projections.len() == 0 || pr >= f.slots.len() || pr >= written.len() || written[pr] { return Option.None }
+    if place.projections.len() == 0 || pr >= f.slots.len() { return Option.None }
+    let root_unwritten = pr < written.len() && !written[pr]
     let cur_ty = vb_unwrap_borrow(types, f.slots[pr].ty)
+    let all_fields = true
     for pi: u64 in 0..place.projections.len() {
         match place.projections[pi] {
-            compiler.BirProj.Index { index, bounds, .. } => {
-                if bounds is compiler.Bounds.IndexMax || (pi > 0 && field_hazard && !vb_slot_is_field_local(pool, place.root)) || cur_ty.to_u64() >= types.len() { return Option.None }
-                let ok = match types[cur_ty.to_u64()] {
-                    compiler.BirTypeNode.Buf | compiler.BirTypeNode.Slice | compiler.BirTypeNode.Str => !(field_hazard && pool.field_alias_hazard)
-                    compiler.BirTypeNode.Array { len, .. } => len.to_u64() <= compiler.CAP_LIMIT
-                    _ => false
+            compiler.BirProj.Index { index, elem_ty, bounds } => {
+                let ctu = cur_ty.to_u64()
+                if !(bounds is compiler.Bounds.IndexMax) && ctu < types.len()
+                    && vb_reg_is_prestep_load(f, cfg, between, head, su, index, bi, ii)
+                {
+                    match types[ctu] {
+                        // A fixed-size array's length is a compile-time type constant that no write,
+                        // alias, or outer projection can ever change.
+                        compiler.BirTypeNode.Array { len, .. } if len.to_u64() <= compiler.CAP_LIMIT =>
+                            return Option.Some { value: Aff { root: vb_const_u64(mut pool, mut j_env, len.to_u64()), offset: 0 } }
+                        compiler.BirTypeNode.Buf | compiler.BirTypeNode.Slice | compiler.BirTypeNode.Str
+                            if all_fields && root_unwritten && !(field_hazard && pool.field_alias_hazard)
+                                && !(pi > 0 && field_hazard && !vb_slot_is_field_local(pool, place.root)) =>
+                            return vb_place_len_upto(types, f, mut pool, mut j_env, place.root, place.projections, pi)
+                        _ => ()
+                    }
                 }
-                if !ok || !vb_reg_is_prestep_load(f, cfg, between, head, su, index, bi, ii) { return Option.None }
-                return vb_place_len_upto(types, f, mut pool, mut j_env, place.root, place.projections, pi)
+                all_fields = false
+                cur_ty = vb_unwrap_borrow(types, elem_ty)
             }
             compiler.BirProj.Field { field_ty, .. } => cur_ty = vb_unwrap_borrow(types, field_ty)
+            compiler.BirProj.Deref { elem_ty, .. } => {
+                all_fields = false
+                cur_ty = vb_unwrap_borrow(types, elem_ty)
+            }
             _ => return Option.None
         }
     }
@@ -809,7 +846,8 @@ priv fn vb_reg_is_prestep_load(f: compiler.BirFunction, cfg: BirCfg, between: Ve
         let di = cfg.def_inst.get(r.to_u64()).to_u64()
         if db >= f.blocks.len() || di >= f.blocks[db].insts.len() { return false }
         match f.blocks[db].insts[di].op {
-            compiler.BirOp.Copy { src, .. } => r = src
+            compiler.BirOp.Copy { src, .. }
+            | compiler.BirOp.Cast { kind: compiler.BirCastKind.IntExtendUnsigned, src, .. } => r = src
             compiler.BirOp.LoadPlace { place, .. } =>
                 return place.root == slot && place.projections.len() == 0
                     && db < between.len() && between[db]
@@ -880,11 +918,25 @@ priv fn vb_idx_len_shared_preds(
     shared
 }
 
-/// Inductive loop-header invariant `i <= seq.len()` for a `u64` counter stepping by `+1` at most
+/// Coerce a `u64` sequence-length bound `la` to counter width `bits`: identity for `u64`, and
+/// exact constant narrowing for `bits < 64` when `la` is a point constant fitting `unsigned_max(bits)`.
+priv fn vb_idx_len_for_bits(mut pool: BirPool, mut j_env: BirEnv, bits: u8, la: Aff) -> Option<Aff> {
+    if bits == 64u8 { return Option.Some { value: la } }
+    match FlowFacts.aff_span(j_env.facts, la) {
+        Option.Some { value: Span.Unsigned { bits: 64, lo, hi } } if lo == hi && hi <= unsigned_max(bits) => {
+            let cv = vb_mint(mut pool, mut j_env, Option.Some { value: Span.Unsigned { bits, lo: hi, hi } })
+            Option.Some { value: Aff { root: cv, offset: 0 } }
+        }
+        _ => Option.None
+    }
+}
+
+/// Inductive loop-header invariant `i <= seq.len()` for an unsigned counter stepping by `+1` at most
 /// once per iteration: if `i_0 <= seq.len()` (including `i_0 == 0`) and every `i += 1` store is
 /// strictly preceded by a dominating index `seq[i]` of a length-invariant sequence (`len <=
-/// CAP_LIMIT`), then each completed step starts from `i < seq.len()` and lands at `i + 1 <=
-/// seq.len()`. On loop exit (`!(i < n)`), `n <= i <= seq.len()` follows automatically.
+/// CAP_LIMIT`, or constant `<= unsigned_max(bits)` for narrower unsigned counters), then each
+/// completed step starts from `i < seq.len()` and lands at `i + 1 <= seq.len()`. On loop exit
+/// (`!(i < n)`), `n <= i <= seq.len()` follows automatically.
 priv fn vb_loop_refine_idx_len(
     types: Vec<compiler.BirTypeNode>,
     f: compiler.BirFunction,
@@ -906,7 +958,7 @@ priv fn vb_loop_refine_idx_len(
         if !written[si] || si >= init_spans.len() || si >= init_vals.len() || si >= j_env.slot_val.len() || si >= steps.len() { continue }
         if !(steps[si] is LoopStep.StepUp { step: 1, .. }) { continue }
         if lw.store_cnt[si] == 0 || lw.bad_write[si] || lw.multi_in_blk[si] { continue }
-        let Option.Some { value: Span.Unsigned { bits: 64, lo: ilo, hi: ihi } } = init_spans[si] else { continue }
+        let Option.Some { value: Span.Unsigned { bits, lo: ilo, hi: ihi } } = init_spans[si] else { continue }
         let Option.Some { value: cur } = j_env.slot_val[si] else { continue }
         if cur.scale != 1 || cur.offset != 0 { continue }
         let su = si.to_u32()
@@ -930,8 +982,9 @@ priv fn vb_loop_refine_idx_len(
                 let lim = f.blocks[bi].insts.len()
                 for (rs, sbi, sii, _) in lw.stores { if rs == su && sbi == bi && sii < lim { lim = sii } }
                 for ii: u64 in 0..lim {
-                    let Option.Some { value: la } = vb_op_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, bi, ii, f.blocks[bi].insts[ii].op, mut pool, mut j_env) else { continue }
-                    if la.scale != 1 { continue }
+                    let Option.Some { value: raw_la } = vb_op_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, bi, ii, f.blocks[bi].insts[ii].op, mut pool, mut j_env) else { continue }
+                    if raw_la.scale != 1 { continue }
+                    let Option.Some { value: la } = vb_idx_len_for_bits(mut pool, mut j_env, bits, raw_la) else { continue }
                     if !once_checked {
                         once_checked = true
                         once_ok = vb_slot_writes_once_per_iter(cfg, between, head, nb, lw, su)
@@ -948,7 +1001,7 @@ priv fn vb_loop_refine_idx_len(
                 if bi != head && cfg.pred_off.get(bi + 1).to_u64() - cfg.pred_off.get(bi).to_u64() >= 2 {
                     let shared = vb_idx_len_shared_preds(types, f, cfg, between, head, written, field_hazard, su, bi, mut pool, mut j_env)
                     for sai: u64 in 0..shared.len() {
-                        let la = shared[sai]
+                        let Option.Some { value: la } = vb_idx_len_for_bits(mut pool, mut j_env, bits, shared[sai]) else { continue }
                         if !once_checked {
                             once_checked = true
                             once_ok = vb_slot_writes_once_per_iter(cfg, between, head, nb, lw, su)

@@ -235,9 +235,9 @@ priv fn row_eq(a: Row, b: Row) -> bool {
 
 /// Exhaustive 172-row parity check pinning every field of `row_at`, `row_of`, `shape_of`,
 /// `accepts`, `binder_at`, `binder_of`, `caps_of`, `host_caps_of`, `index_of` and `id_of` against `ROWS`.
-test "exhaustive 174-row parity between ROWS and fast metadata / row_at lookups" {
+test "exhaustive 178-row parity between ROWS and fast metadata / row_at lookups" {
     let all: Vec<IntrinsicId> = std.Variants.values()
-    assert ROWS.len() == 174 && all.len() == ROWS.len()
+    assert ROWS.len() == 178 && all.len() == ROWS.len()
     let bb = row_at(IntrinsicId.RtBindBorrow)
     assert bb.views_first && bb.deterministic && bb.total && bb.caps == blood.Cap.Unsafe.bit() && id_of("rt_bind_borrow") is Option.Some(IntrinsicId.RtBindBorrow)
     assert id_of("cpu_has") is Option.Some(IntrinsicId.CpuHas)
@@ -258,6 +258,17 @@ test "exhaustive 174-row parity between ROWS and fast metadata / row_at lookups"
     let ab = row_at(.SimdAbs)
     assert ab.id == .SimdAbs && ab.id.index() == 173 && ab.total && ab.deterministic && ab.caps == 0 && ab.args.len() == 1 && ab.ret is .Simd
     assert id_of("simd_abs") is .Some(.SimdAbs)
+    for (id, nm, idx, bits) in [
+        (IntrinsicId.F32Round, "f32_round", 174u64, 32u64),
+        (IntrinsicId.F64Round, "f64_round", 175u64, 64u64),
+        (IntrinsicId.F32RoundEven, "f32_round_even", 176u64, 32u64),
+        (IntrinsicId.F64RoundEven, "f64_round_even", 177u64, 64u64),
+    ] {
+        let r = row_at(id)
+        assert r.id == id && r.id.index() == idx && r.total && r.deterministic && r.caps == 0u32 && r.args.len() == 1
+        assert r.ret is Want.Float { bits: rb } && rb == bits
+        assert id_of(nm) == Option.Some(id)
+    }
     let rows = ROWS
     let unsafe_bit = blood.Cap.Unsafe.bit()
     for i in 0..rows.len {

@@ -19,7 +19,15 @@ namespace blood.emit;
 /// aggregate hinted work per shard (each shard still has its own independent floor/cap, rather
 /// than copying every hint uncapped).
 /// Max Tier 0+1 fast-pool leaves mirrored into one Release shard (depth `<= DIRECT_SHARD_TIER1_MAX_DEPTH`).
-pub const DIRECT_SHARD_FAST_MAX_LEAVES: u64 = 40
+pub const DIRECT_SHARD_FAST_MAX_LEAVES: u64 = 256
+/// Max depth for transitive soft-`@inline` callee closure from already-admitted marked
+/// (`@inline` / `@inline(always)`) leaves (clamped to `blood.link.DIRECT_LEAF_MAX_DEPTH`).
+pub const DIRECT_SHARD_INLINE_CLOSURE_MAX_DEPTH: u64 = 4
+/// Max weighted ops for a soft-`@inline` callee pulled in by transitive wrapper closure.
+pub const DIRECT_SHARD_INLINE_CLOSURE_ITEM_MAX_WOPS: u64 = 128
+/// Dedicated w-op budget per Release shard for transitive `@inline` wrapper closure so admitted
+/// wrappers (e.g. `DMat3.mul_vec3`, `DVec3.cross`) never leave evicted `@inline` callees behind.
+pub const DIRECT_SHARD_INLINE_CLOSURE_MAX_WOPS: u64 = 2048
 /// Minimum Tier-2 mirrored w-op budget per Release shard (`1/12` of hot shard w-ops, clamped).
 pub const DIRECT_SHARD_TIER2_FLOOR_WOPS: u64 = 128
 /// Maximum Tier-2 mirrored w-op budget per Release shard (`1/12` of hot shard w-ops, clamped).

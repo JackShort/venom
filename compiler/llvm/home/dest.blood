@@ -33,6 +33,7 @@ priv struct DestFieldHead {
 priv enum DestFieldSrc {
     Struct { row: u64 }
     Tuple
+    Array { elem: u32 }
     Enum { row: u64, vi: u64 }
 }
 
@@ -58,6 +59,7 @@ priv fn dest_field_ty(m: BirModule, src: DestFieldSrc, dty: u32, fi: u64) -> u32
     match src {
         DestFieldSrc.Struct { row } => m.structs[row].fields[fi].ty
         DestFieldSrc.Tuple => match m.types[dty.to_u64()] { BirTypeNode.Tuple { items } => items[fi], _ => 0u32 }
+        DestFieldSrc.Array { elem } => elem
         DestFieldSrc.Enum { row, vi } => m.enums[row].variants[vi].fields[fi].ty
     }
 }
@@ -88,13 +90,28 @@ priv fn fill_dest_field_offsets(m: BirModule, mut memo: AbiMemo, op: BirOp, dty:
             if !copy_offsets_if_len(mut offsets, vs[idx].plan.offsets, fields.len()) { return Option.None }
             Option.Some(DestFieldSrc.Struct { row })
         }
-        BirOp.MakeTuple { elems, .. } => {
-            let BirTypeNode.Tuple { items } = m.types[dty.to_u64()] else { return Option.None }
-            if items.len() != elems.len() { return Option.None }
-            let idx = ensure_tuple_plan(m, mut memo, dty) ?? return Option.None
-            let vs = memo.tuple_plans.values_view()
-            if !copy_offsets_if_len(mut offsets, vs[idx].plan.offsets, elems.len()) { return Option.None }
-            Option.Some(DestFieldSrc.Tuple)
+        BirOp.MakeTuple { elems, .. } => match m.types[dty.to_u64()] {
+            BirTypeNode.Tuple { items } => {
+                if items.len() != elems.len() { return Option.None }
+                let idx = ensure_tuple_plan(m, mut memo, dty) ?? return Option.None
+                let vs = memo.tuple_plans.values_view()
+                if !copy_offsets_if_len(mut offsets, vs[idx].plan.offsets, elems.len()) { return Option.None }
+                Option.Some(DestFieldSrc.Tuple)
+            }
+            BirTypeNode.Array { elem, len } => {
+                let n = elems.len()
+                if n == 0u64 || len.to_u64() != n { return Option.None }
+                let el = type_layout(m, mut memo, elem) ?? return Option.None
+                if el.size == 0u64 || el.align == 0u64 || el.size % el.align != 0u64 { return Option.None }
+                offsets.clear()
+                let off: u64 = 0u64
+                for _i in 0u64..n {
+                    offsets.push(off)
+                    off = checked_add(off, el.size) ?? return Option.None
+                }
+                Option.Some(DestFieldSrc.Array { elem })
+            }
+            _ => Option.None
         }
         BirOp.MakeEnum { enum_hash, variant_idx, fields, .. } => {
             let BirTypeNode.Enum { def } = m.types[dty.to_u64()] else { return Option.None }

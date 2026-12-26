@@ -95,8 +95,7 @@ priv fn reg_alloca_bytes(m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
 /// Whether direct `Call` passes `reg` solely by value to parameter(s) proven
 /// `PtrEscape.Cannot` (`nocapture`).
 priv fn call_reg_nocapture(m: BirModule, mut memo: AbiMemo, callee: u32, args: Vec<BirCallArg>, reg: u32) -> bool {
-    let row = fn_row(memo.functions, callee) ?? return false
-    let abi: FnAbi = callee_abi(m, mut memo, callee, m.functions[row].function)
+    let Option.Some(abi) = callee_abi_known(m, mut memo, callee) else { return false }
     let matched = false
     for i in 0..args.len() {
         let BirCallArg.ByValue { reg: arg, .. } = args[i] else { continue }

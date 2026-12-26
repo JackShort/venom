@@ -9,8 +9,10 @@
 ///   a closed or finished dispatch whose caller stack frame has exited.
 /// - Binary-tree wake (`2 * id + 1`, `2 * id + 2`) with a read-only `parked == 0` fast path so
 ///   warm intra-tick dispatches pay zero atomic RMWs and zero syscalls when workers are spinning.
-/// - `SIM_POOL_SPIN_ITERS = 1024` spin-loop-hinted iterations before futex parking, keeping idle
-///   workers at 0% CPU between 60 Hz ticks while delivering sub-microsecond intra-tick barriers.
+/// - Adaptive spin budget (`SIM_POOL_SPIN_ITERS = 6144` warm iterations, ~60–80 µs on Apple Silicon,
+///   shrinking to `SIM_POOL_COLD_SPIN_ITERS = 256` after a wake without work) with `Acquire` poll
+///   loads and `spin_loop_hint()`, keeping idle workers at 0% CPU between 60 Hz ticks while staying
+///   warm across tightly spaced intra-tick phases without `__ulock_wait2` kernel parking.
 /// - Workers are spawned lazily via [[thread_spawn_raw]] (inheriting full Blood `RtTls`, arena,
 ///   `sigaltstack`, and trap firewall) and promoted to `QOS_CLASS_USER_INITIATED` on macOS so
 ///   Apple Silicon schedules simulation workers onto Performance cores.
@@ -19,7 +21,8 @@
 namespace std.rt;
 
 pub const SIM_POOL_MAX_THREADS: u64 = 16u64;
-pub const SIM_POOL_SPIN_ITERS: u32 = 1024u32;
+pub const SIM_POOL_SPIN_ITERS: u32 = 6144u32;
+priv const SIM_POOL_COLD_SPIN_ITERS: u32 = 256u32;
 
 /// Single-word state bitfield constants (`generation << 10 | running << 5 | open`).
 priv const SIM_FIELD: u64 = 31u64;
@@ -196,19 +199,25 @@ priv fn sim_pool_wake_below(page: u64, id: u64, open: u64) {
 }
 
 /// Attempts to join the active job on `page` for worker `id` (`1..15`) if open and unseen (`gen != seen`).
+/// Uses `Acquire` on the hot spin poll (pairing with caller's `Release`/`SeqCst` publish) and
+/// `SeqCst` only for the Dekker re-check immediately before futex parking (`dekker == true`).
 /// Returns `(joined, code, env, open)`.
 @inline
 @overflow(wrap)
-priv fn sim_pool_join(page: u64, id: u64, mut seen: u64) -> (bool, u64, u64, u64) {
+priv fn sim_pool_join(page: u64, id: u64, mut seen: u64, dekker: bool) -> (bool, u64, u64, u64) {
     let state_addr = page + SIM_STATE_OFF
-    let word = std.rt.atomic_load_at<u64>(state_addr, .SeqCst)
+    let word = if dekker {
+        std.rt.atomic_load_at<u64>(state_addr, .SeqCst)
+    } else {
+        std.rt.atomic_load_at<u64>(state_addr, .Acquire)
+    }
     loop {
         let open = word & SIM_FIELD
         let gen = word >> SIM_GEN_SHIFT
         if id > open || gen == seen {
             return (false, 0u64, 0u64, 0u64)
         }
-        let (now, won) = std.rt.atomic_cas_at<u64>(state_addr, word, word + SIM_RUNNING, .SeqCst, .SeqCst)
+        let (now, won) = std.rt.atomic_cas_at<u64>(state_addr, word, word + SIM_RUNNING, .AcqRel, .Acquire)
         if won {
             seen = gen
             let code = std.rt.atomic_load_at<u64>(page + SIM_JOB_CODE_OFF, .Relaxed)
@@ -236,16 +245,17 @@ priv fn sim_pool_worker_loop(page: u64, id: u64) {
     let caller_parked_addr = page + SIM_CALLER_PARKED_OFF
     let done_futex_addr = page + SIM_DONE_FUTEX_OFF
     let seen: u64 = 0u64
+    let spin_budget: u32 = SIM_POOL_SPIN_ITERS
     while page != 0u64 {
         let code: u64 = 0u64
         let env: u64 = 0u64
         let open: u64 = 0u64
-        // Wait phase: spin SIM_POOL_SPIN_ITERS then park on per-worker futex word.
+        // Wait phase: adaptive spin with Acquire polls + spin_loop_hint, then Dekker park.
         loop {
             let found = false
             let spin: u32 = 0u32
-            while spin < SIM_POOL_SPIN_ITERS {
-                let (ok, c, e, o) = sim_pool_join(page, id, mut seen)
+            while spin < spin_budget {
+                let (ok, c, e, o) = sim_pool_join(page, id, mut seen, false)
                 if ok {
                     code = c
                     env = e
@@ -256,22 +266,29 @@ priv fn sim_pool_worker_loop(page: u64, id: u64) {
                 spin_loop_hint()
                 spin += 1u32
             }
-            if found { break }
+            if found {
+                spin_budget = SIM_POOL_SPIN_ITERS
+                break
+            }
             let seq = std.rt.atomic_load_at<u32>(wake_addr, .Acquire)
             std.rt.atomic_store_at<u32>(parked_addr, 1u32, .SeqCst)
-            // Re-check after setting parked so a job published concurrently cannot miss us.
-            let (ok2, c2, e2, o2) = sim_pool_join(page, id, mut seen)
+            // SeqCst Dekker re-check after setting parked so a concurrent publish cannot miss us.
+            let (ok2, c2, e2, o2) = sim_pool_join(page, id, mut seen, true)
             if ok2 {
                 std.rt.atomic_store_at<u32>(parked_addr, 0u32, .Relaxed)
                 code = c2
                 env = e2
                 open = o2
+                spin_budget = SIM_POOL_SPIN_ITERS
                 break
             }
             if std.rt.atomic_load_at<u32>(wake_addr, .SeqCst) == seq {
                 std.rt.park_u32(wake_addr, seq)
             }
             std.rt.atomic_store_at<u32>(parked_addr, 0u32, .Relaxed)
+            // After waking from park without immediately claiming work, use a short cold spin
+            // budget so spurious/late wakes re-park quickly without burning CPU.
+            spin_budget = SIM_POOL_COLD_SPIN_ITERS
         }
 
         // Propagate wakeup down binary tree while executing our own job.
@@ -324,18 +341,26 @@ priv fn sim_pool_close(page: u64) {
     let state_addr = page + SIM_STATE_OFF
     // Atomically clear the `open` bits (low 5 bits) via CAS loop.
     let mask = SIM_FIELD ^ 0xFFFF_FFFF_FFFF_FFFFu64
-    let word = std.rt.atomic_load_at<u64>(state_addr, .SeqCst)
+    let word = std.rt.atomic_load_at<u64>(state_addr, .Acquire)
     loop {
         let cleared = word & mask
         if cleared == word { break }
-        let (now, won) = std.rt.atomic_cas_at<u64>(state_addr, word, cleared, .SeqCst, .SeqCst)
-        if won { break }
+        let (now, won) = std.rt.atomic_cas_at<u64>(state_addr, word, cleared, .AcqRel, .Acquire)
+        if won {
+            word = cleared
+            break
+        }
         word = now
     }
-    // Spin before parking on the completion futex.
+    if ((word >> 5u64) & SIM_FIELD) == 0u64 {
+        std.rt.atomic_store_at<u64>(page + SIM_JOB_CODE_OFF, 0u64, .Relaxed)
+        std.rt.atomic_store_at<u64>(page + SIM_JOB_ENV_OFF, 0u64, .Relaxed)
+        return
+    }
+    // Spin with Acquire loads before Dekker parking on the completion futex.
     let spin: u32 = 0u32
     while spin < SIM_POOL_SPIN_ITERS {
-        if ((std.rt.atomic_load_at<u64>(state_addr, .SeqCst) >> 5u64) & SIM_FIELD) == 0u64 {
+        if ((std.rt.atomic_load_at<u64>(state_addr, .Acquire) >> 5u64) & SIM_FIELD) == 0u64 {
             std.rt.atomic_store_at<u64>(page + SIM_JOB_CODE_OFF, 0u64, .Relaxed)
             std.rt.atomic_store_at<u64>(page + SIM_JOB_ENV_OFF, 0u64, .Relaxed)
             return

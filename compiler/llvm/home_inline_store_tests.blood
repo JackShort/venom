@@ -517,3 +517,87 @@ test "H5: disjoint copy-store refuses aliasing, non-inline projections, mutable/
         assert !(inline_store_home(m, f_z, own_z).regs[0] is .InlinePlace { .. })
     }
 }
+
+test "B2: cross-shard seeded nocapture, call-escaped H5 copy-store, and H6 DestField on fixed-array MakeTuple eliminate bounce allocas" {
+    provide { Arena, std.os.Libc } {
+        let m = inline_store_module()
+        // Add an external callee ref `def: 9` NOT in `m.functions` (simulating a cross-shard callee).
+        m.refs.push(tcallee(0xE509u64))
+
+        // 1. Cross-shard `Call` (`def: 9`) seeded in `memo.abi.fn_abis` as `PtrEscape.Cannot`:
+        //    local `cp` passed `ByPlace` to `def: 9` stays unescaped, so `let cp = src[i]` gets H2 `DestPlace`
+        //    and `dst[i] = cp` gets H1/H5 with zero bounce alloca.
+        let p_src0 = BirPlace { root: 0u32, projections: [.Index { index: 0u32, elem_ty: 1u32, bounds: .Proved }] }
+        let p_dst0 = BirPlace { root: 1u32, projections: [.Index { index: 0u32, elem_ty: 1u32, bounds: .Proved }] }
+        let own_cs = FnOwnership { slots: [plain(), plain(), plain()], regs: [plain(), plain(), plain(), plain()], blocks: [own_block([.Init, .Init, .Uninit], 6u64)] }
+        let f_cs = inline_store_fn(
+            [
+                BirParam { name: "src", slot: 0u32, ty: 4u32, convention: .Inout },
+                BirParam { name: "dst", slot: 1u32, ty: 4u32, convention: .Inout },
+            ],
+            [
+                BirSlot { id: 0u32, name: "src", ty: 4u32, kind: .ParamInout },
+                BirSlot { id: 1u32, name: "dst", ty: 4u32, kind: .ParamInout },
+                BirSlot { id: 2u32, name: "cp", ty: 1u32, kind: .Local },
+            ],
+            [0u32, 1u32, 0u32, 1u32],
+            [hblock(0u32, [
+                hinst(.Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+                hown(.LoadPlace { dst: 1u32, place: p_src0.clone() }, .Copy { dst: 1u32, access: .Root { at: p_src0 } }),
+                hinst(.StorePlace { place: hwhole(2u32), src: 1u32 }, .None),
+                hinst(.Call { dst: 2u32, callee: 9u32, args: [.ByPlace { place: hwhole(2u32), convention: .Inout }] }, .None),
+                hown(.LoadPlace { dst: 3u32, place: hwhole(2u32) }, .Copy { dst: 3u32, access: .Root { at: hwhole(2u32) } }),
+                hinst(.StorePlace { place: p_dst0.clone(), src: 3u32 }, .None),
+            ], .Return { value: 2u32, origin: .None })],
+            0u32,
+            own_cs.clone(),
+        )
+        // With seeded `PtrEscape.Cannot` in `memo.abi.fn_abis[9]`, both `regs[1]` (`DestPlace`) and `regs[3]` (`BorrowedPtr`/`InlinePlace`) eliminate bounce allocas.
+        let memo_nc = emit_memo(m.clone())
+        let stub9 = BirFunction {
+            def: 9u32, always_inline: false, budget: .None, overflow: .None,
+            params: [BirParam { name: "p", slot: 0u32, ty: 1u32, convention: .Inout }],
+            return_type: 0u32,
+            slots: [BirSlot { id: 0u32, name: "p", ty: 1u32, kind: .ParamInout }],
+            reg_types: [], blocks: [], uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+        }
+        let abi9 = for_function(m.clone(), mut memo_nc.abi, stub9)
+        memo_nc.abi.fn_abis.insert(9u32, FnAbi { escape: [PtrEscape.Cannot], ..abi9 })
+        let f_abi_nc = for_function(m.clone(), mut memo_nc.abi, f_cs.clone())
+        let ctx_nc = FnCtx { f: f_cs.clone(), target: .X86_64Linux, abi: f_abi_nc, ownership: own_cs.clone(), strings: static_strings() }
+        let h_nc = home_function(m.clone(), mut memo_nc, ctx_nc, body_ops(f_cs.clone()))
+        assert h_nc.regs[1] is .DestPlace { slot: 2u32, .. }
+        assert h_nc.regs[3] is .BorrowedPtr { slot: 2u32 } || h_nc.regs[3] is .InlinePlace { alias: .NoAlias }
+
+        // 2. Even WITHOUT seeded `nocapture` (opaque `def: 9` call escaping `cp`), `dst[0] = cp`
+        //    still gets H5 `InlinePlace { alias: .NoAlias }` because `cp` has no `LendPlace`/`hard_escaped`
+        //    and `dst[0]` is a disjoint inline `ParamInout` array element.
+        let h_op = inline_store_home(m.clone(), f_cs, own_cs)
+        assert h_op.regs[3] is .InlinePlace { alias: .NoAlias }
+
+        // 3. `MakeTuple` constructing `[Pair; 2]` (`BirTypeNode.Array`, type 4) homes element loads
+        //    into `DestField` directly inside the destination array without bounce allocas.
+        let own_arr = FnOwnership { slots: [plain(), plain()], regs: [plain(), plain(), plain(), plain(), plain()], blocks: [own_block([.Init, .Uninit], 5u64)] }
+        let f_arr = inline_store_fn(
+            [BirParam { name: "p", slot: 0u32, ty: 1u32, convention: .Read }],
+            [
+                BirSlot { id: 0u32, name: "p", ty: 1u32, kind: .ParamValue },
+                BirSlot { id: 1u32, name: "out", ty: 4u32, kind: .Local },
+            ],
+            [1u32, 1u32, 4u32, 0u32, 0u32],
+            [hblock(0u32, [
+                hown(.LoadPlace { dst: 0u32, place: hwhole(0u32) }, .Copy { dst: 0u32, access: .Root { at: hwhole(0u32) } }),
+                hown(.LoadPlace { dst: 1u32, place: hwhole(0u32) }, .Copy { dst: 1u32, access: .Root { at: hwhole(0u32) } }),
+                hinst(.MakeTuple { dst: 2u32, ty: 4u32, elems: [0u32, 1u32] }, .None),
+                hinst(.StorePlace { place: hwhole(1u32), src: 2u32 }, .None),
+                hinst(.Const { dst: 3u32, value: .Scalar { scalar: .U64, bits: 0u64 } }, .None),
+            ], .Return { value: 3u32, origin: .None })],
+            0u32,
+            own_arr.clone(),
+        )
+        let h_arr = inline_store_home(m, f_arr, own_arr)
+        assert h_arr.regs[2] is .DestPlace { slot: 1u32, .. }
+        assert h_arr.regs[0] is .DestField { parent: 2u32, field: 0u32, .. }
+        assert h_arr.regs[1] is .DestField { parent: 2u32, field: 1u32, .. } || h_arr.regs[1] is .BorrowedPtr { slot: 0u32 }
+    }
+}

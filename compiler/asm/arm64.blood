@@ -535,6 +535,8 @@ priv fn a64_fsqrt(mut a: Arm64Asm, dd: DReg, dm: DReg) {
 priv fn a64_frintm(mut a: Arm64Asm, dd: DReg, dm: DReg) { a64_rr(mut a, 0x1E65_4000, dd.code(), dm.code()) }
 priv fn a64_frintp(mut a: Arm64Asm, dd: DReg, dm: DReg) { a64_rr(mut a, 0x1E64_C000, dd.code(), dm.code()) }
 priv fn a64_frintz(mut a: Arm64Asm, dd: DReg, dm: DReg) { a64_rr(mut a, 0x1E65_C000, dd.code(), dm.code()) }
+priv fn a64_frinta(mut a: Arm64Asm, dd: DReg, dm: DReg) { a64_rr(mut a, 0x1E66_4000, dd.code(), dm.code()) }
+priv fn a64_frintn(mut a: Arm64Asm, dd: DReg, dm: DReg) { a64_rr(mut a, 0x1E64_4000, dd.code(), dm.code()) }
 priv fn a64_fneg(mut a: Arm64Asm, dd: DReg, dm: DReg) {
     a64_rr(mut a, 0x1E61_4000, dd.code(), dm.code())
 }
@@ -572,6 +574,8 @@ priv fn a64_fsqrt_s(mut a: Arm64Asm, dd: DReg, dm: DReg) {
 priv fn a64_frintm_s(mut a: Arm64Asm, dd: DReg, dm: DReg) { a64_rr(mut a, 0x1E25_4000, dd.code(), dm.code()) }
 priv fn a64_frintp_s(mut a: Arm64Asm, dd: DReg, dm: DReg) { a64_rr(mut a, 0x1E24_C000, dd.code(), dm.code()) }
 priv fn a64_frintz_s(mut a: Arm64Asm, dd: DReg, dm: DReg) { a64_rr(mut a, 0x1E25_C000, dd.code(), dm.code()) }
+priv fn a64_frinta_s(mut a: Arm64Asm, dd: DReg, dm: DReg) { a64_rr(mut a, 0x1E26_4000, dd.code(), dm.code()) }
+priv fn a64_frintn_s(mut a: Arm64Asm, dd: DReg, dm: DReg) { a64_rr(mut a, 0x1E24_4000, dd.code(), dm.code()) }
 
 /// cnt v30.8b, v30.8b; addv b30, v30.8b; umov wd, v30.b[0].
 priv fn a64_popcount(mut a: Arm64Asm, rd: XReg, rn: XReg) {

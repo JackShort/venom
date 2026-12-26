@@ -4058,3 +4058,162 @@ test "loop header CSR helpers fail closed on boundary offsets and non-dominated 
     assert !vb_postdom_head(cfg_no_edges, dom_only, 1, 2, 1, mut Vec.filled(nb, false))
     assert vb_slot_written_from(types, f, cfg_no_edges, dom_only, 1, 1, 1, mut Vec.filled(nb, false))
 }
+
+priv fn vdw_b4_fixed_arr_loops_fn(b_arr8: compiler.Bounds, b_arr7: compiler.Bounds, add_op: compiler.BirBinOp) -> compiler.BirFunction {
+    // types: 0=Unit, 1=Bool, 2=u8, 3=u64, 4=[u64; 8], 5=[u64; 7]
+    // slots: 0=arr8([u64; 8]), 1=n(u64), 2=i(u64), 3=arr7([u64; 7])
+    let slots: Vec<compiler.BirSlot> = [vdw_slot(0, 4), vdw_slot(1, 3), vdw_slot(2, 3), vdw_slot(3, 5)]
+    let regs: Vec<u32> = [3, 3, 3, 1, 3, 3, 3, 3, 3, 3, 3, 3, 1, 3, 3, 3, 3, 3, 3, 0]
+    let p_a8 = |idx: u32, b: compiler.Bounds| -> compiler.BirPlace {
+        compiler.BirPlace { root: 0, projections: [compiler.BirProj.Index { index: idx, elem_ty: 3, bounds: b }] }
+    }
+    let p_a7 = |idx: u32, b: compiler.Bounds| -> compiler.BirPlace {
+        compiler.BirPlace { root: 3, projections: [compiler.BirProj.Index { index: idx, elem_ty: 3, bounds: b }] }
+    }
+    vdw_fn(slots, regs, [
+        vdw_blk(0, [
+            vdw_u64(0, 0),
+            vdw_inst(.StorePlace { place: vdw_place(2), src: 0 }),
+        ], vdw_jmp(1)),
+        vdw_blk(1, [
+            vdw_inst(.LoadPlace { dst: 1, place: vdw_place(2) }),
+            vdw_inst(.LoadPlace { dst: 2, place: vdw_place(1) }),
+            vdw_inst(.Binary { operand_ty: 3, dst: 3, op: .Lt, lhs: 1, rhs: 2 }),
+        ], vdw_br(3, 2, 3)),
+        vdw_blk(2, [
+            vdw_inst(.LoadPlace { dst: 4, place: vdw_place(2) }),
+            vdw_u64(5, 0),
+            vdw_inst(.StorePlace { place: p_a8(4, .Checked), src: 5 }),
+            vdw_inst(.LoadPlace { dst: 6, place: vdw_place(2) }),
+            vdw_u64(7, 1),
+            vdw_inst(.Binary { operand_ty: 3, dst: 8, op: .IntAddChecked, lhs: 6, rhs: 7 }),
+            vdw_inst(.StorePlace { place: vdw_place(2), src: 8 }),
+        ], vdw_jmp(1)),
+        vdw_blk(3, [
+            vdw_u64(9, 0),
+            vdw_inst(.StorePlace { place: vdw_place(2), src: 9 }),
+        ], vdw_jmp(4)),
+        vdw_blk(4, [
+            vdw_inst(.LoadPlace { dst: 10, place: vdw_place(2) }),
+            vdw_inst(.LoadPlace { dst: 11, place: vdw_place(1) }),
+            vdw_inst(.Binary { operand_ty: 3, dst: 12, op: .Lt, lhs: 10, rhs: 11 }),
+        ], vdw_br(12, 5, 6)),
+        vdw_blk(5, [
+            vdw_inst(.LoadPlace { dst: 13, place: vdw_place(2) }),
+            vdw_inst(.LoadPlace { dst: 14, place: p_a8(13, b_arr8) }),
+            vdw_inst(.LoadPlace { dst: 15, place: p_a7(13, b_arr7) }),
+            vdw_inst(.LoadPlace { dst: 16, place: vdw_place(2) }),
+            vdw_u64(17, 1),
+            vdw_inst(.Binary { operand_ty: 3, dst: 18, op: add_op, lhs: 16, rhs: 17 }),
+            vdw_inst(.StorePlace { place: vdw_place(2), src: 18 }),
+        ], vdw_jmp(4)),
+        vdw_blk(6, [vdw_unit(19)], .Return { value: 19, origin: .None }),
+    ])
+}
+
+priv fn vdw_b4_2d_array_fn(b_inner: compiler.Bounds, b_outer: compiler.Bounds, b_small: compiler.Bounds) -> compiler.BirFunction {
+    // types: 0=Unit, 1=Bool, 2=u8, 3=u64, 4=[u64; 8], 5=[[u64; 8]; 8], 6=[u64; 7]
+    // slots: 0=m([[u64; 8]; 8]), 1=rest([u64; 8]), 2=small([u64; 7]), 3=r(u64), 4=c(u64)
+    let slots: Vec<compiler.BirSlot> = [vdw_slot(0, 5), vdw_slot(1, 4), vdw_slot(2, 6), vdw_slot(3, 3), vdw_slot(4, 3)]
+    let regs: Vec<u32> = [3, 3, 3, 3, 3, 3, 0]
+    let p_2d = compiler.BirPlace {
+        root: 0,
+        projections: [
+            compiler.BirProj.Index { index: 0, elem_ty: 4, bounds: .Checked },
+            compiler.BirProj.Index { index: 1, elem_ty: 3, bounds: .Checked },
+        ],
+    }
+    let p_in = compiler.BirPlace { root: 1, projections: [compiler.BirProj.Index { index: 1, elem_ty: 3, bounds: b_inner }] }
+    let p_out = compiler.BirPlace { root: 1, projections: [compiler.BirProj.Index { index: 0, elem_ty: 3, bounds: b_outer }] }
+    let p_sm = compiler.BirPlace { root: 2, projections: [compiler.BirProj.Index { index: 1, elem_ty: 3, bounds: b_small }] }
+    vdw_fn(slots, regs, [
+        vdw_blk(0, [
+            vdw_inst(.LoadPlace { dst: 0, place: vdw_place(3) }),
+            vdw_inst(.LoadPlace { dst: 1, place: vdw_place(4) }),
+            vdw_inst(.LoadPlace { dst: 2, place: p_2d }),
+            vdw_inst(.LoadPlace { dst: 3, place: p_in }),
+            vdw_inst(.LoadPlace { dst: 4, place: p_out }),
+            vdw_inst(.LoadPlace { dst: 5, place: p_sm }),
+            vdw_unit(6),
+        ], .Return { value: 6, origin: .None }),
+    ])
+}
+
+priv fn vdw_b4_struct_field_loop_fn(mutate_s: bool, add_op: compiler.BirBinOp) -> compiler.BirFunction {
+    // types: 0=Unit, 1=Bool, 2=u8, 3=u64, 4=Struct{def:0}
+    // slots: 0=i(u64), 1=acc(u64), 2=s(Struct)
+    let slots: Vec<compiler.BirSlot> = [vdw_slot(0, 3), vdw_slot(1, 3), vdw_slot(2, 4)]
+    let regs: Vec<u32> = [3, 3, 3, 3, 1, 3, 3, 3, 3, 3, 3, 0]
+    let p_cnt = compiler.BirPlace { root: 2, projections: [compiler.BirProj.Field { field_idx: 0, field_ty: 3 }] }
+    let body: Vec<compiler.BirInst> = [
+        vdw_inst(.LoadPlace { dst: 5, place: vdw_place(1) }),
+        vdw_u64(6, 1),
+        vdw_inst(.Binary { operand_ty: 3, dst: 7, op: add_op, lhs: 5, rhs: 6 }),
+        vdw_inst(.StorePlace { place: vdw_place(1), src: 7 }),
+        vdw_inst(.LoadPlace { dst: 8, place: vdw_place(0) }),
+        vdw_u64(9, 1),
+        vdw_inst(.Binary { operand_ty: 3, dst: 10, op: .IntAddChecked, lhs: 8, rhs: 9 }),
+        vdw_inst(.StorePlace { place: vdw_place(0), src: 10 }),
+    ]
+    if mutate_s {
+        body.push(vdw_inst(.StorePlace { place: p_cnt.clone(), src: 10 }))
+    }
+    vdw_fn(slots, regs, [
+        vdw_blk(0, [
+            vdw_u64(0, 0),
+            vdw_inst(.StorePlace { place: vdw_place(0), src: 0 }),
+            vdw_inst(.StorePlace { place: vdw_place(1), src: 0 }),
+            vdw_u64(1, 100),
+            vdw_inst(.StorePlace { place: p_cnt.clone(), src: 1 }),
+        ], vdw_jmp(1)),
+        vdw_blk(1, [
+            vdw_inst(.LoadPlace { dst: 2, place: vdw_place(0) }),
+            vdw_inst(.LoadPlace { dst: 3, place: p_cnt }),
+            vdw_inst(.Binary { operand_ty: 3, dst: 4, op: .Lt, lhs: 2, rhs: 3 }),
+        ], vdw_br(4, 2, 3)),
+        vdw_blk(2, body, vdw_jmp(1)),
+        vdw_blk(3, [vdw_unit(11)], .Return { value: 11, origin: .None }),
+    ])
+}
+
+test "B4 fixed-array loop refinement, 2D checked-place seeding, and struct-field loop bounds with forged-claim rejection" {
+    // 1) Mutated fixed `[u64; 8]` refines loop bound to `<= 8` for downstream loop; `[u64; 7]` stays checked.
+    let arr_types: Vec<compiler.BirTypeNode> = [
+        .Unit, .Bool, .Scalar { scalar: .U8 }, .Scalar { scalar: .U64 },
+        .Array { elem: 3, len: 8 },
+        .Array { elem: 3, len: 7 },
+    ]
+    let inf_arr = infer_bir(arr_types.clone(), vdw_b4_fixed_arr_loops_fn(.Checked, .Checked, .IntAddChecked))
+    assert vdw_proved_idx(inf_arr.blocks[5].insts[1])
+    assert !vdw_proved_idx(inf_arr.blocks[5].insts[2])
+    assert inf_arr.blocks[5].insts[5].op is compiler.BirOp.Binary { op: .IntAddNoWrap, .. }
+    assert vdw_err(arr_types.clone(), inf_arr) is Option.None
+    assert vdw_site(vdw_err(arr_types, vdw_b4_fixed_arr_loops_fn(.Proved, .Proved, .IntAddNoWrap))) is Option.Some(ProofSite.IndexBounds)
+
+    // 2) Checked 2D fixed array `m[r][c]` seeds both `r < 8` and `c < 8`; `[u64; 7]` fails Check if forged.
+    let arr2d_types: Vec<compiler.BirTypeNode> = [
+        .Unit, .Bool, .Scalar { scalar: .U8 }, .Scalar { scalar: .U64 },
+        .Array { elem: 3, len: 8 },
+        .Array { elem: 4, len: 8 },
+        .Array { elem: 3, len: 7 },
+    ]
+    let inf_2d = infer_bir(arr2d_types.clone(), vdw_b4_2d_array_fn(.Checked, .Checked, .Checked))
+    assert vdw_proved_idx(inf_2d.blocks[0].insts[3])
+    assert vdw_proved_idx(inf_2d.blocks[0].insts[4])
+    assert !vdw_proved_idx(inf_2d.blocks[0].insts[5])
+    assert vdw_err(arr2d_types.clone(), inf_2d) is Option.None
+    assert vdw_site(vdw_err(arr2d_types, vdw_b4_2d_array_fn(.Proved, .Proved, .Proved))) is Option.Some(ProofSite.IndexBounds)
+
+    // 3) Loop-invariant struct field bound `while i < s.count` proves `acc += 1`; mutating `s.count` rejects it.
+    let st_types: Vec<compiler.BirTypeNode> = [
+        .Unit, .Bool, .Scalar { scalar: .U8 }, .Scalar { scalar: .U64 },
+        .Struct { def: 0 },
+    ]
+    let inf_st = infer_bir(st_types.clone(), vdw_b4_struct_field_loop_fn(false, .IntAddChecked))
+    assert inf_st.blocks[2].insts[2].op is compiler.BirOp.Binary { op: .IntAddNoWrap, .. }
+    assert inf_st.blocks[2].insts[6].op is compiler.BirOp.Binary { op: .IntAddNoWrap, .. }
+    assert vdw_err(st_types.clone(), inf_st) is Option.None
+    let inf_st_mut = infer_bir(st_types.clone(), vdw_b4_struct_field_loop_fn(true, .IntAddChecked))
+    assert inf_st_mut.blocks[2].insts[2].op is compiler.BirOp.Binary { op: .IntAddChecked, .. }
+    assert vdw_site(vdw_err(st_types, vdw_b4_struct_field_loop_fn(true, .IntAddNoWrap))) is Option.Some(ProofSite.AddNoWrap)
+}

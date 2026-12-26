@@ -374,6 +374,63 @@ priv fn emit_fn_anchors_release_ranked(units: [DirectFnUnit], own_rank: Vec<u32>
     (anchors, parent)
 }
 
+/// Intra-key, intra-class dominant-caller parent table for ThinLTO `Body` splitting: when a single
+/// `Body` namespace/file splits into multiple shards (`pieces_by_key > 1`), keep sole/dominant
+/// (`>= 75%` of total incoming call weight) helpers colocated in the same `Body` shard as their
+/// same-key `Body` caller (`bc7_encode_block` with `bc7_encode_rgba`, physics solver helpers with
+/// their caller) so LLVM retains `internal` single-caller inlining without ever pulling units
+/// across namespaces or across `Body`/`Hub`/`StdMono`/`StdArchive` classes.
+priv fn emit_fn_same_key_body_parents(
+    units: [DirectFnUnit],
+    own_id: [u32],
+    u_class: [ShardClass],
+    eligible: std.BitSet,
+    calls: Map<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>,
+) -> Vec<u64> {
+    let n = units.len
+    let none: u64 = std.u64.MAX
+    let out: Vec<u64> = Vec.filled(n, none)
+    let at = Map.with_capacity<blood.link.UnitId, u64>(n)
+    for i in 0..n { at.insert(units[i].id, i); () }
+    let in_edges: Vec<Vec<(u64, u64)>> = [[] for _ in 0..n]
+    let mark: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let tag = i + 1u64
+        if calls.get_view(units[i].id) is Option.Some(cw) {
+            for ci in 0..cw.len() {
+                let (cid, w) = cw[ci]
+                if w > 0u64 && at.get_cloned(cid) is Option.Some(c) && c != i && mark[c] != tag {
+                    mark[c] = tag; in_edges[c].push((i, w))
+                }
+            }
+        }
+        for r in units[i].refs {
+            if r is Option.Some(blood.link.DefRef.Unit { id }) && at.get_cloned(id) is Option.Some(c) && c != i && mark[c] != tag {
+                mark[c] = tag; in_edges[c].push((i, 1u64))
+            }
+        }
+    }
+    for c in 0..n {
+        if !(u_class[c] == ShardClass.Body) || !eligible.get(c) { continue }
+        let edges = in_edges[c]
+        if edges.len() == 0u64 { continue }
+        let total_w: u64 = 0u64
+        let best_i: u64 = none
+        let best_w: u64 = 0u64
+        for (ci, w) in edges {
+            total_w += w
+            if u_class[ci] == ShardClass.Body && own_id[ci] == own_id[c] {
+                let take = best_i == none || w > best_w || (w == best_w && units[ci].fname.cmp(units[best_i].fname) is Ordering.Less)
+                if take { best_i = ci; best_w = w }
+            }
+        }
+        if best_i != none && best_w * EMIT_FN_DOM_CALLER_DEN >= total_w * EMIT_FN_DOM_CALLER_NUM {
+            out[c] = best_i
+        }
+    }
+    out
+}
+
 /// Power-of-two sub-piece count (in `1..=cap` when `cap >= 1`, else `1`) for one bucket key so
 /// edits rarely cross a split boundary.
 priv fn emit_fn_cut_pieces(n: u64, per: u64, b: u64, per_b: u64, w: u64, per_w: u64, cap: u32) -> u32 {

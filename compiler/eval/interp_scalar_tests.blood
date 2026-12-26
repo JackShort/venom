@@ -430,11 +430,20 @@ test "interpreter scalar floor, ceil, and trunc preserve signed zero and special
         assert eval_bits(scalar_test_op(.F64, compiler.BirOp.MathUnary { dst: 0, scalar: .F64, op: .Ceil, src: 0 }, xb, 0)?)? == wc
         assert eval_bits(scalar_test_op(.F64, compiler.BirOp.MathUnary { dst: 0, scalar: .F64, op: .Trunc, src: 0 }, xb, 0)?)? == wt_v
     }
-    for op in [compiler.BirMathOp.Floor, .Ceil, .Trunc] {
+    for op in [compiler.BirMathOp.Floor, .Ceil, .Trunc, .Round, .RoundEven] {
         assert eval_bits(scalar_test_op(.F64, compiler.BirOp.MathUnary { dst: 0, scalar: .F64, op, src: 0 }, 0xfff8_0000_0000_0042, 0)?)? == 0x7ff8_0000_0000_0000
         assert eval_bits(scalar_test_op(.F32, compiler.BirOp.MathUnary { dst: 0, scalar: .F32, op, src: 0 }, 0xffc0_0042, 0)?)? == 0x7fc0_0000
         assert eval_bits(scalar_test_op(.F16, compiler.BirOp.MathUnary { dst: 0, scalar: .F16, op, src: 0 }, 0xfe01, 0)?)? == 0x7e00
     }
+    // Round (tie away from zero) and RoundEven (tie to even) for f64 and f32
+    assert eval_bits(scalar_test_op(.F64, compiler.BirOp.MathUnary { dst: 0, scalar: .F64, op: .Round, src: 0 }, (2.5f64).to_bits(), 0)?)? == (3.0f64).to_bits()
+    assert eval_bits(scalar_test_op(.F64, compiler.BirOp.MathUnary { dst: 0, scalar: .F64, op: .Round, src: 0 }, (-2.5f64).to_bits(), 0)?)? == (-3.0f64).to_bits()
+    assert eval_bits(scalar_test_op(.F64, compiler.BirOp.MathUnary { dst: 0, scalar: .F64, op: .RoundEven, src: 0 }, (2.5f64).to_bits(), 0)?)? == (2.0f64).to_bits()
+    assert eval_bits(scalar_test_op(.F64, compiler.BirOp.MathUnary { dst: 0, scalar: .F64, op: .RoundEven, src: 0 }, (-0.5f64).to_bits(), 0)?)? == 0x8000_0000_0000_0000u64
+    assert eval_bits(scalar_test_op(.F32, compiler.BirOp.MathUnary { dst: 0, scalar: .F32, op: .Round, src: 0 }, (0.49999997f32).to_bits().to_u64(), 0)?)? == 0u64
+    assert eval_bits(scalar_test_op(.F32, compiler.BirOp.MathUnary { dst: 0, scalar: .F32, op: .Round, src: 0 }, (-0.49999997f32).to_bits().to_u64(), 0)?)? == 0x8000_0000u64
+    assert eval_bits(scalar_test_op(.F32, compiler.BirOp.MathUnary { dst: 0, scalar: .F32, op: .RoundEven, src: 0 }, (1.5f32).to_bits().to_u64(), 0)?)? == (2.0f32).to_bits().to_u64()
+    assert eval_bits(scalar_test_op(.F32, compiler.BirOp.MathUnary { dst: 0, scalar: .F32, op: .RoundEven, src: 0 }, (2.5f32).to_bits().to_u64(), 0)?)? == (2.0f32).to_bits().to_u64()
     // f32 and f16 signed-zero and rounding edges (-0.5, 1.5)
     assert eval_bits(scalar_test_op(.F32, compiler.BirOp.MathUnary { dst: 0, scalar: .F32, op: .Floor, src: 0 }, (-0.5f32).to_bits().to_u64(), 0)?)? == (-1.0f32).to_bits().to_u64()
     assert eval_bits(scalar_test_op(.F32, compiler.BirOp.MathUnary { dst: 0, scalar: .F32, op: .Ceil, src: 0 }, (-0.5f32).to_bits().to_u64(), 0)?)? == 0x8000_0000

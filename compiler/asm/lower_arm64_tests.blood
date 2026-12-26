@@ -3044,18 +3044,25 @@ test "arm64 rounding encoders and NativeCode.math emit ARMv8.0 frint instruction
     a64_frintm(mut a, DReg.D0, DReg.D0)
     a64_frintp(mut a, DReg.D0, DReg.D0)
     a64_frintz(mut a, DReg.D0, DReg.D0)
+    a64_frinta(mut a, DReg.D0, DReg.D0)
+    a64_frintn(mut a, DReg.D0, DReg.D0)
     a64_frintm_s(mut a, DReg.D0, DReg.D0)
     a64_frintp_s(mut a, DReg.D0, DReg.D0)
     a64_frintz_s(mut a, DReg.D0, DReg.D0)
-    let want: [u32; 6] = [0x1E65_4000, 0x1E64_C000, 0x1E65_C000, 0x1E25_4000, 0x1E24_C000, 0x1E25_C000]
-    for i in 0..6 { assert a64_word_at(a, i) == want[i] }
+    a64_frinta_s(mut a, DReg.D0, DReg.D0)
+    a64_frintn_s(mut a, DReg.D0, DReg.D0)
+    let want: [u32; 10] = [
+        0x1E65_4000, 0x1E64_C000, 0x1E65_C000, 0x1E66_4000, 0x1E64_4000,
+        0x1E25_4000, 0x1E24_C000, 0x1E25_C000, 0x1E26_4000, 0x1E24_4000,
+    ]
+    for i in 0..10 { assert a64_word_at(a, i) == want[i] }
     let m = empty_module()
     m.types = [BirTypeNode.Scalar { scalar: .F32 }, BirTypeNode.Scalar { scalar: .F64 }]
-    let ops: [BirMathOp; 3] = [.Floor, .Ceil, .Trunc]
+    let ops: [BirMathOp; 5] = [.Floor, .Ceil, .Trunc, .Round, .RoundEven]
     for si in 0..2 {
         let sc: BirScalar = if si == 0 { .F32 } else { .F64 }
-        for oi in 0..3 {
-            let def = (si * 3 + oi).to_u32()
+        for oi in 0..5 {
+            let def = (si * 5 + oi).to_u32()
             let b0 = jb(0, [
                 ji(BirOp.LoadPlace { dst: 0, place: jp(0) }),
                 ji(BirOp.MathUnary { dst: 1, scalar: sc, op: ops[oi], src: 0 }),

@@ -355,7 +355,11 @@ pub fn emit_direct_cold_plan(plan: ShardPlan, mut inp: DirectEmitInput, skip_emp
     for plan_idx: u64 in 0..plan.shards.len() {
         let spec = plan.shards[plan_idx]
         match spec.kind {
-            .FnShard { bucket } => units.push(fns.remove(bucket) ?? fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "missing built shard" })
+            .FnShard { bucket } => {
+                let eu = fns.remove(bucket) ?? fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "missing built shard" }
+                eu.opt_override = spec.opt_override
+                units.push(move eu)
+            }
             .ConstShard { bucket } => {
                 // A library's exports ship in the pre-rendered meta bucket; every other const
                 // shard renders from its rows, exactly as the bank path renders a miss.

@@ -212,13 +212,35 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
         }
         BirOp.MathUnary { dst, scalar, op: inst, src } => {
             let ty = llvm_scalar(scalar)
-            let name: str = math_unary_name(inst)
-            if pe_ext_should_canon_nan_op(fe.monotonic_contracts, fe.fp_strict, FpCanonOp.Origin) && !(inst is BirMathOp.Abs) {
-                let raw = "%fnan_r_${fresh_tmp(mut fe)}"
-                emit_ir4(mut e.out, fe, "  ~0 = call ~1 @llvm.~2(~1 ~3)\n", 0, raw, ty, "${name}.${float_suffix(scalar)}", reg_ssa(fe, src))
-                emit_canon_nan(mut e.out, mut fe, scalar, reg_ssa(fe, dst), raw)?
+            let canon = pe_ext_should_canon_nan_op(fe.monotonic_contracts, fe.fp_strict, FpCanonOp.Origin) && !(inst is BirMathOp.Abs)
+            if inst is BirMathOp.Round && target_is_wasm(c.target) {
+                // WebAssembly has no native tie-away-from-zero instruction (`@llvm.round.*` would
+                // emit external `roundf`/`round` imports). Lower inline via `f32/f64.trunc` +
+                // exact half-fraction select so wasm32 stays zero-import and bit-identical.
+                let raw = if canon { "%fnan_r_${fresh_tmp(mut fe)}" } else { reg_ssa(fe, dst) }
+                let n = fresh_tmp(mut fe)
+                let x = reg_ssa(fe, src)
+                let suf = float_suffix(scalar)
+                emit_ir3(mut e.out, fe, "  %rw_~n = call ~0 @llvm.trunc.~1(~0 ~2)\n", n, ty, suf, x)
+                emit_ir2(mut e.out, fe, "  %rf_~n = fsub ~0 ~1, %rw_~n\n", n, ty, x)
+                emit_ir1(mut e.out, fe, "  %rp_~n = fcmp oge ~0 %rf_~n, 5.0e-01\n", n, ty)
+                emit_ir1(mut e.out, fe, "  %r1_~n = fadd ~0 %rw_~n, 1.0e+00\n", n, ty)
+                emit_ir1(mut e.out, fe, "  %rn_~n = fcmp ole ~0 %rf_~n, -5.0e-01\n", n, ty)
+                emit_ir1(mut e.out, fe, "  %r2_~n = fsub ~0 %rw_~n, 1.0e+00\n", n, ty)
+                emit_ir1(mut e.out, fe, "  %rs_~n = select i1 %rn_~n, ~0 %r2_~n, ~0 %rw_~n\n", n, ty)
+                emit_ir2(mut e.out, fe, "  ~0 = select i1 %rp_~n, ~1 %r1_~n, ~1 %rs_~n\n", n, raw, ty)
+                if canon {
+                    emit_canon_nan(mut e.out, mut fe, scalar, reg_ssa(fe, dst), raw)?
+                }
             } else {
-                emit_ir4(mut e.out, fe, "  ~0 = call ~1 @llvm.~2(~1 ~3)\n", 0, reg_ssa(fe, dst), ty, "${name}.${float_suffix(scalar)}", reg_ssa(fe, src))
+                let name: str = math_unary_name(inst)
+                if canon {
+                    let raw = "%fnan_r_${fresh_tmp(mut fe)}"
+                    emit_ir4(mut e.out, fe, "  ~0 = call ~1 @llvm.~2(~1 ~3)\n", 0, raw, ty, "${name}.${float_suffix(scalar)}", reg_ssa(fe, src))
+                    emit_canon_nan(mut e.out, mut fe, scalar, reg_ssa(fe, dst), raw)?
+                } else {
+                    emit_ir4(mut e.out, fe, "  ~0 = call ~1 @llvm.~2(~1 ~3)\n", 0, reg_ssa(fe, dst), ty, "${name}.${float_suffix(scalar)}", reg_ssa(fe, src))
+                }
             }
         }
         BirOp.Cast { dst, src_ty, dst_ty, kind, src } => {

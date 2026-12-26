@@ -61,7 +61,7 @@ pub fn collect_op_decls_isa(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotp
         }
         .MathUnary { scalar, op: math, .. } => {
             let fty = llvm_scalar(scalar)
-            let base = math_unary_name(math)
+            let base = if math is BirMathOp.Round && target_is_wasm(target) { "trunc" } else { math_unary_name(math) }
             let suf = scalar_spelling(scalar)
             set.push(decl_row("@llvm.$base.$suf", "declare $fty @llvm.$base.$suf($fty) nounwind readnone"))
         }
@@ -131,6 +131,8 @@ pub fn math_unary_name(op: BirMathOp) -> str {
         BirMathOp.Floor => "floor"
         BirMathOp.Ceil => "ceil"
         BirMathOp.Trunc => "trunc"
+        BirMathOp.Round => "round"
+        BirMathOp.RoundEven => "roundeven"
     }
 }
 pub fn scalar_of(m: BirModule, ty: u32) -> BirScalar { match m.types[ty.to_u64()] { BirTypeNode.Scalar { scalar } => scalar, _ => BirScalar.F64 } }

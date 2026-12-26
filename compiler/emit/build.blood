@@ -559,7 +559,7 @@ pub fn emit_with_sources_for_build_archived(
     let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
     defer std.os.DirFd.close_quiet(move objs_fd)
     let t_scan = std.rt.monotonic_ns()
-    let (plan, inp, scan) = emit_build_direct_input_scanned_labeled_for(move prog, purpose, cc_path, cc.clone(), objs_dir, eff_emitter, emit_width(), host_cache, !emit_receipt_oracle(cold_oracle), nominal_labels, !(host_cache_access is HostCacheAccess.ReadOnly), locate is compiler.LocateMode.Strip)?
+    let (plan, inp, scan) = emit_build_direct_input_scanned_labeled_for(move prog, purpose, cc_path, cc.clone(), objs_dir, eff_emitter, emit_width(), host_cache, !emit_receipt_oracle(cold_oracle), nominal_labels, !(host_cache_access is HostCacheAccess.ReadOnly), locate is compiler.LocateMode.Strip, knobs.pkg_opt.clone())?
     let t_plan_end = std.rt.monotonic_ns()
     inp.host_cache_access = host_cache_access
     if !debug_labels.is_empty() {
@@ -580,9 +580,14 @@ pub fn emit_with_sources_for_build_archived(
     inp.fp_strict = fp_strict
     inp.fuel = fuel
     inp.hot_swap = hot_swap
-    let std_archive_path: Option<str> = match std_archive {
-        Option.Some(aref) => std_archive_try_apply_with_sources(mut plan, mut inp, aref, purpose, kind, const_trap_none, cc, sources)
-        Option.None => Option<str>.None
+    let std_pkg_overridden = blood.drive_core.pkg_opt_match_label(knobs.pkg_opt.view_of(), "std.x") is Option.Some
+    let std_archive_path: Option<str> = if std_pkg_overridden {
+        Option<str>.None
+    } else {
+        match std_archive {
+            Option.Some(aref) => std_archive_try_apply_with_sources(mut plan, mut inp, aref, purpose, kind, const_trap_none, cc, sources)
+            Option.None => Option<str>.None
+        }
     }
     if purpose is blood.drive_core.EmitPurpose.Release {
         inp.leaf_plan = Option.Some { value: emit_direct_plan_release_leaves_cached(plan, mut inp)? }

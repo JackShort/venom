@@ -321,9 +321,11 @@ priv fn vb_seed_lt(mut pool: BirPool, mut env: BirEnv, index: u32, len_opt: Opti
     }
 }
 
-/// Seed `index < len` for the first `Bounds.Checked` index projection along a plain field prefix of
-/// `place`. Runs on the post-upgrade instruction so already-`Proved` sites skip all work and
-/// `Mode.Infer` / `Mode.Check` execute identical `apply_guard_with` calls. Ignores `Bounds.IndexMax`.
+/// Seed `index < len` for every `Bounds.Checked` index projection along `place`: dynamic
+/// sequences (`Slice`/`Str`/`Buf`) along the leading plain field prefix, plus any fixed-size
+/// `Array` anywhere along `Field`/`Index`/`Deref` chains (e.g. `m[r][c]` seeds both `r` and `c`).
+/// Runs on the post-upgrade instruction so already-`Proved` sites skip all work and `Mode.Infer` /
+/// `Mode.Check` execute identical `apply_guard_with` calls. Ignores `Bounds.IndexMax`.
 priv fn vb_seed_checked_place(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, mut pool: BirPool, mut env: BirEnv, place: compiler.BirPlace) {
     if place.projections.len() == 0 || place.root.to_u64() >= f.slots.len() { return () }
     let has_ck = false
@@ -340,7 +342,7 @@ priv fn vb_seed_checked_place(types: Vec<compiler.BirTypeNode>, f: compiler.BirF
     let stepped = false
     for proj in place.projections {
         match proj {
-            compiler.BirProj.Index { index, bounds, .. } => {
+            compiler.BirProj.Index { index, elem_ty, bounds } => {
                 if bounds is compiler.Bounds.Checked {
                     let c = vb_unwrap_borrow(types, cur_ty).to_u64()
                     if c < types.len() {
@@ -358,13 +360,18 @@ priv fn vb_seed_checked_place(types: Vec<compiler.BirTypeNode>, f: compiler.BirF
                         }
                     }
                 }
-                return ()
+                cur_len = Option.None
+                cur_ty = elem_ty
             }
             compiler.BirProj.Field { field_idx, field_ty } => {
                 cur_len = vb_field_step(types, mut pool, mut env, if stepped { cur_len } else { plain_len }, field_idx, field_ty)
                 cur_ty = field_ty
             }
-            compiler.BirProj.Variant { .. } | compiler.BirProj.UnionField { .. } | compiler.BirProj.Deref { .. } => return ()
+            compiler.BirProj.Deref { elem_ty, .. } => {
+                cur_len = Option.None
+                cur_ty = elem_ty
+            }
+            compiler.BirProj.Variant { .. } | compiler.BirProj.UnionField { .. } => return ()
         }
         stepped = true
     }
