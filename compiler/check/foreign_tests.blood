@@ -4359,3 +4359,31 @@ test "foreign refuses mut transitively-linear and refined transparent handle wra
     assert exp_ret
     assert fo_derive_in(env, fo_op("pub_nz", [fo_view(7)], 0, false))?.params[0] is .Record
 }
+
+test "foreign_signature marks @c_symbol addr_is_data false for CFn and true for Ptr/MutPtr" {
+    let u64t = blood.TyNode.Int { signed: false, bits: 64 }
+    let i32t = blood.TyNode.Int { signed: true, bits: 32 }
+    let priv_f = blood.SigField { name: "addr", ty: fo_ty(0), private: true, has_default: false }
+    let svc_tys: Vec<blood.TyNode> = [
+        blood.TyNode.Unit,                                      // 0: ()
+        i32t,                                                   // 1: i32
+        blood.TyNode.Fn { params: [], ret: fo_ty(1) },          // 2: fn() -> i32
+        fo_named(0, [fo_ty(2)]),                                // 3: CFn<fn() -> i32>
+        fo_named(1, [fo_ty(1)]),                                // 4: Ptr<i32>
+        fo_named(2, [fo_ty(1)]),                                // 5: MutPtr<i32>
+    ]
+    let sigs: Vec<blood.Sig> = [
+        fo_sig(move svc_tys, .Service { origin: fo_origin(10400), ops: [], foreign: true }, 0),
+        fo_sig([u64t.clone()], .Struct { origin: STD_FFI_CFN_ORIGIN, fields: [priv_f.clone()], ownership: .Copy, repr: .Transparent }, 1),
+        fo_sig([u64t.clone()], .Struct { origin: STD_FFI_PTR_ORIGIN, fields: [priv_f.clone()], ownership: .Copy, repr: .Transparent }, 1),
+        fo_sig([u64t], .Struct { origin: STD_FFI_MUT_PTR_ORIGIN, fields: [priv_f], ownership: .Copy, repr: .Transparent }, 1),
+    ]
+    let defs: Vec<blood.Hash> = [blood.Hash { a: 10450 + i, b: 0, c: 0, d: 0 } for i in 0..sigs.len()]
+    let env = blood.Sigs { slot: [1, 2, 3], defs, sigs, edges: [[.Some(1), .Some(2), .Some(3)], [], [], []] }
+    let fn_sig = fo_derive_in(env, blood.SigOp { name: "fn_cb", params: [], ret: fo_ty(3), fails: [], symbol: .Some("c_symbol:pe_cb") })?
+    let ptr_sig = fo_derive_in(env, blood.SigOp { name: "ro_g", params: [], ret: fo_ty(4), fails: [], symbol: .Some("c_symbol:pe_ro") })?
+    let mut_sig = fo_derive_in(env, blood.SigOp { name: "rw_g", params: [], ret: fo_ty(5), fails: [], symbol: .Some("c_symbol:pe_rw") })?
+    assert fn_sig.kind is compiler.FfiKind.Address && !fn_sig.addr_is_data
+    assert ptr_sig.kind is compiler.FfiKind.Address && ptr_sig.addr_is_data
+    assert mut_sig.kind is compiler.FfiKind.Address && mut_sig.addr_is_data
+}

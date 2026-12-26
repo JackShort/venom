@@ -348,7 +348,7 @@ pub fn push_c_symbol_addr_decls(mut decls: Vec<EmitRow>, target: LlvmTarget, ops
                 Option.None => "@${sig.symbol}",
             }
             if !declared.contains_str(key) {
-                decls.push(symbol_addr_row(key, "${key} = external global i8"))
+                decls.push(symbol_addr_row_for(target, key, sig.addr_is_data))
                 let _ = declared.insert(move key)
             }
         }

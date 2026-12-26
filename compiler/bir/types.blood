@@ -1162,7 +1162,11 @@ pub struct CCallback { params: Vec<CParam>, ret: CRet, @compiler.BirIds(role: "c
 @derive(bind.Pack, compiler.BirIds)
 /// `target_mask`: the OSes the symbol exists on, one bit per `std.os.Os` tag (`@target(os = ..)`);
 /// `Emit` refuses a call that survives `prune_target_blocks` on any other.
-pub struct CSignature { symbol: str, kind: FfiKind, params: Vec<CParam>, ret: CRet, errno: bool, @compiler.BirIds(role: "plain") variadic_from: Option<u8>, callbacks: Vec<CCallback>, @compiler.BirIds(role: "plain") target_mask: u8 = 255, @compiler.BirIds(role: "plain") ctx_params: Vec<u8> = [] }
+/// `addr_is_data`: for `FfiKind.Address` (`@c_symbol`), `true` when the Blood return type is a C
+/// data pointer (`Ptr<T>`/`MutPtr<T>`) and `false` for a C function pointer (`CFn<F>`), so
+/// `wasm32` emits `WASM_SYMBOL_TYPE_FUNCTION` (`declare void @sym()`) for functions and
+/// `WASM_SYMBOL_TYPE_DATA` (`@sym = external global i8`) for data globals.
+pub struct CSignature { symbol: str, kind: FfiKind, params: Vec<CParam>, ret: CRet, errno: bool, @compiler.BirIds(role: "plain") variadic_from: Option<u8>, callbacks: Vec<CCallback>, @compiler.BirIds(role: "plain") target_mask: u8 = 255, @compiler.BirIds(role: "plain") ctx_params: Vec<u8> = [], addr_is_data: bool = false }
 
 /// Whether a C call returning `ret` may report failure through a negative result and `errno`.
 @inline

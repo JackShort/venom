@@ -76,7 +76,7 @@ pub struct ForeignCallback { params: Vec<ForeignParam>, ret: ForeignRet, ctx_par
 pub struct ForeignSig {
     symbol: str, kind: compiler.FfiKind, params: Vec<ForeignParam>, ret: ForeignRet,
     errno: bool, variadic_from: Option<u8>, callbacks: Vec<ForeignCallback> = [], ctx_param: Option<u8> = .None,
-    target_mask: u8 = 255,
+    target_mask: u8 = 255, addr_is_data: bool = false,
 }
 
 @derive(Eq, Copy)
@@ -160,7 +160,8 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
     }
     let binding = blood.ffi_binding(symbol)
     let address = binding is blood.FfiBinding.Address
-    if address && !foreign_address_holder(env, row, sig.types, op.ret) {
+    let addr_kind = if address { foreign_address_kind(env, row, sig.types, op.ret) } else { ForeignAddressKind.None }
+    if address && addr_kind is ForeignAddressKind.None {
         fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Address }
     }
     let ret = c_abi_ret_seen(env, row, sig.types, op.ret, CrossingDir.Extern, 0, mut seen)?
@@ -208,7 +209,7 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
         }
     }
     let bare: str = blood.ffi_csig_symbol(symbol)
-    ForeignSig { symbol: bare, kind, params, ret, errno, variadic_from: op.variadic_from, callbacks, ctx_param, target_mask: op.target_mask }
+    ForeignSig { symbol: bare, kind, params, ret, errno, variadic_from: op.variadic_from, callbacks, ctx_param, target_mask: op.target_mask, addr_is_data: addr_kind is ForeignAddressKind.Data }
 }
 
 /// `@c_symbol("name")` is C symbol `name`'s address, which only a typed C pointer holds: a

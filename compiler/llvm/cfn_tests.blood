@@ -98,3 +98,49 @@ test "an @c_symbol whose name prefixes a sibling declaration still gets its own 
 
 priv fn cfn_addr_op(name: str) -> BirOp { BirOp.CCall { dst: 0, errno: Option.None, sig: cfn_word(name), args: [] } }
 
+priv fn data_addr_op(name: str) -> BirOp {
+    let sig = CSignature { addr_is_data: true, ..cfn_word(name) }
+    BirOp.CCall { dst: 0, errno: Option.None, sig, args: [] }
+}
+
+/// On WebAssembly (`WASM_OBJECT`), function and data symbols live in separate symbol spaces:
+/// `@c_symbol` returning `CFn<F>` (`addr_is_data: false`) must emit `declare void @sym()`
+/// (`WASM_SYMBOL_TYPE_FUNCTION`) so cross-shard `@c_fn` definitions link without symbol type
+/// mismatches in `wasm-ld` / `rust-lld`, while true data globals (`Ptr<T>`/`MutPtr<T>`,
+/// `addr_is_data: true`) keep `@sym = external global i8` (`WASM_SYMBOL_TYPE_DATA`).
+test "wasm32 @c_symbol emits declare void for CFn and external global i8 for data globals, merging cleanly with @c_fn" {
+    let decls: Vec<EmitRow> = []
+    push_c_symbol_addr_decls(mut decls, LlvmTarget.Wasm32Unknown, [cfn_addr_op("pe_ps_web_enter"), data_addr_op("pe_global_table")])
+    assert decls.len() == 2
+    assert decls[0].key == "@pe_ps_web_enter" && decls[0].text == "declare void @pe_ps_web_enter()\n"
+    assert decls[0].kind is RowKind.Declare { kind: DeclKind.SymbolAddr }
+    assert decls[1].key == "@pe_global_table" && decls[1].text == "@pe_global_table = external global i8\n"
+    assert decls[1].kind is RowKind.Declare { kind: DeclKind.SymbolAddr }
+
+    // Same-shard merge: a typed `UserFn` declaration or `@c_fn` definition outranks `SymbolAddr`
+    // in either arrival order on wasm32.
+    let typed = user_decl_row("@pe_ps_web_enter", "declare i32 @pe_ps_web_enter(i64, i64)")
+    let def_row = text_def_row("@pe_ps_web_enter", "define i32 @pe_ps_web_enter(i64 %a, i64 %b) {\n  ret i32 0\n}\n", false)
+    let sh_a = ShardAssembly {}
+    shard_add_row(mut sh_a, decls[0].clone())?
+    shard_add_row(mut sh_a, typed.clone())?
+    let ir_a = shard_finish(sh_a, ShardConfig { target: "wasm32-unknown-unknown" })?
+    assert ir_a.contains("declare i32 @pe_ps_web_enter(i64, i64)") && !ir_a.contains("declare void @pe_ps_web_enter()") && !ir_a.contains("external global i8")
+
+    let sh_b = ShardAssembly {}
+    shard_add_row(mut sh_b, decls[0].clone())?
+    shard_add_row(mut sh_b, def_row)?
+    let ir_b = shard_finish(sh_b, ShardConfig { target: "wasm32-unknown-unknown" })?
+    assert ir_b.contains("define i32 @pe_ps_web_enter(i64 %a, i64 %b)") && !ir_b.contains("declare void @pe_ps_web_enter()") && !ir_b.contains("external global i8")
+
+    // Separate-shard emit: shard A only takes `@pe_ps_web_enter`'s address via `@c_symbol` -> `CFn`,
+    // emitting a function declaration (`WASM_SYMBOL_TYPE_FUNCTION`), zero `external global i8`.
+    let w = cfn_wire()
+    w.target = "wasm32-unknown-unknown"
+    let input = fixture_unit_input(w, 0, StepCount.Off, false)?
+    let wir = emit_fn_unit(input)?
+    assert wir.contains(" = ptrtoint ptr @labs to i64")
+    assert wir.contains("declare void @labs()") && wir.contains("declare void @llabs()") && wir.contains("declare void @imaxabs()")
+    assert !wir.contains("@labs = external global i8") && !wir.contains("@imaxabs = external global i8")
+}
+

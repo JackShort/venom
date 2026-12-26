@@ -133,20 +133,33 @@ priv fn foreign_data_ptr_has_bare_fn(env: blood.Sigs, row: u32, types: blood.Typ
     }
 }
 
-/// Whether `ty` is a standard-library typed C pointer (`std.ffi.CFn<F>`, `std.ffi.Ptr<T>`,
-/// `std.ffi.MutPtr<T>`), matched by declared origin (mirroring `abi.C`'s exact paths) and shape,
-/// the only results an `@c_symbol` address may become. `Ptr<T>` and `MutPtr<T>` bind C data globals,
-/// so bare function and closure pointees are refused at any depth (matching `abi.C`; use `CFn<F>`
-/// for a function symbol or `Ptr<CFn<F>>` for a function-pointer global).
+/// Whether an `@c_symbol("name")` result holds a C function pointer (`CFn<F>`), a C data global
+/// pointer (`Ptr<T>` / `MutPtr<T>`), or neither.
+@derive(Eq, Copy)
+priv enum ForeignAddressKind { None, Fn, Data }
+
+/// Classify `ty` as an `@c_symbol` address holder: `std.ffi.CFn<F>` (`Fn`), `std.ffi.Ptr<T>` /
+/// `std.ffi.MutPtr<T>` (`Data`), or invalid (`None`), matched by declared origin (mirroring
+/// `abi.C`'s exact paths) and shape. `Ptr<T>` and `MutPtr<T>` bind C data globals, so bare
+/// function and closure pointees are refused at any depth (matching `abi.C`; use `CFn<F>` for a
+/// function symbol or `Ptr<CFn<F>>` for a function-pointer global).
+priv fn foreign_address_kind(env: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId) -> ForeignAddressKind {
+    if blood.Ordinal.index(ty) >= types.nodes.len() { return ForeignAddressKind.None }
+    let blood.TyNode.Named { slot, args } = types.nodes[blood.Ordinal.index(ty)] else { return ForeignAddressKind.None }
+    if args.len() != 1 { return ForeignAddressKind.None }
+    let .Some(target) = c_abi_row(env, row, slot) else { return ForeignAddressKind.None }
+    if !foreign_typed_ptr(env, target) { return ForeignAddressKind.None }
+    if foreign_cfn_ptr(env, target) { return ForeignAddressKind.Fn }
+    if foreign_data_ptr(env, target) {
+        if foreign_data_ptr_has_bare_fn(env, row, types, args[0]) { return ForeignAddressKind.None }
+        return ForeignAddressKind.Data
+    }
+    ForeignAddressKind.None
+}
+
+/// Whether `ty` is a valid `@c_symbol` address holder (`CFn<F>`, `Ptr<T>`, or `MutPtr<T>`).
 priv fn foreign_address_holder(env: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId) -> bool {
-    if blood.Ordinal.index(ty) >= types.nodes.len() { return false }
-    let blood.TyNode.Named { slot, args } = types.nodes[blood.Ordinal.index(ty)] else { return false }
-    if args.len() != 1 { return false }
-    let .Some(target) = c_abi_row(env, row, slot) else { return false }
-    let is_data = foreign_data_ptr(env, target)
-    if !(is_data || foreign_cfn_ptr(env, target)) || !foreign_typed_ptr(env, target) { return false }
-    if is_data && foreign_data_ptr_has_bare_fn(env, row, types, args[0]) { return false }
-    true
+    !(foreign_address_kind(env, row, types, ty) is ForeignAddressKind.None)
 }
 
 /// Symmetric C-ABI validation for `@export` functions, sharing `foreign_signature`'s crossing table.

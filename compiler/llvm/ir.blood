@@ -320,6 +320,26 @@ pub fn symbol_addr_row(sym: str, move text: str) -> EmitRow {
     decl_row_kind(sym, move text, DeclKind.SymbolAddr)
 }
 
+/// Target-aware LLVM IR declaration text for an `@c_symbol` address load.
+/// On WebAssembly (`ObjFormat.Wasm`), function and data symbols live in separate symbol spaces:
+/// emitting `@sym = external global i8` (`WASM_SYMBOL_TYPE_DATA`) for a function symbol (`CFn<F>`)
+/// conflicts across shards with `@c_fn` / external `WASM_SYMBOL_TYPE_FUNCTION` definitions in
+/// `wasm-ld` and `rust-lld`. Function symbols (`!addr_is_data`) therefore declare
+/// `declare void @sym()`, while true data globals (`Ptr<T>`/`MutPtr<T>`, `addr_is_data`) keep
+/// `@sym = external global i8`.
+pub fn symbol_addr_decl_text(target: LlvmTarget, key: str, addr_is_data: bool) -> str {
+    if target_is_wasm(target) && !addr_is_data {
+        "declare void ${key}()"
+    } else {
+        "${key} = external global i8"
+    }
+}
+
+/// Target-aware `@c_symbol` placeholder row ([[DeclKind.SymbolAddr]]) for `sym`.
+pub fn symbol_addr_row_for(target: LlvmTarget, sym: str, addr_is_data: bool) -> EmitRow {
+    symbol_addr_row(sym, symbol_addr_decl_text(target, sym, addr_is_data))
+}
+
 /// Whether declaration `candidate` outranks `held` for one key. The three function/symbol kinds
 /// form one strict order — [[DeclKind.RuntimeFn]] over [[DeclKind.UserFn]] over
 /// [[DeclKind.SymbolAddr]] — and rows of equal rank are ordered by their text, so arrival order

@@ -429,6 +429,66 @@ test "FfiSpec decodes windows link inputs and pkg_native_link selects them only 
     }
 }
 
+test "FfiSpec decodes wasm link inputs and pkg_native_link selects them only on WebAssembly targets" {
+    let manifest_src = """
+Package {
+  name: "wasmapp"
+  ffi: Ffi {
+    symbols: ["pe_ps_*"]
+    common: Link { libs: ["commonlib"] }
+    macos: Link { frameworks: ["AppKit"], libs: ["maconly"] }
+    linux: Link { libs: ["linuxonly"] }
+    windows: Link { libs: ["winonly"] }
+    wasm: Link {
+      c_sources: ["wasm/shim.c"]
+      include_dirs: ["wasm/inc"]
+      c_flags: ["-DWASM_BUILD"]
+      lib_dirs: ["lib/wasm32"]
+      libs: ["pe_psychoscript_c"]
+      ld_flags: ["--export-memory"]
+    }
+  }
+}
+"""
+    let p = pkg_decode(manifest_src)?
+    let Option.Some(f) = p.ffi else { assert false; return }
+    assert f.wasm.c_sources == ["wasm/shim.c"]
+    assert f.wasm.include_dirs == ["wasm/inc"]
+    assert f.wasm.c_flags == ["-DWASM_BUILD"]
+    assert f.wasm.lib_dirs == ["lib/wasm32"]
+    assert f.wasm.libs == ["pe_psychoscript_c"]
+    assert f.wasm.ld_flags == ["--export-memory"]
+    let (sc, lc) = pkg_ffi_counts(f)
+    assert sc == 1u64 && lc == 5u64
+
+    provide { std.os.Libc } {
+        let d = mem_files()
+        disk_replace(mut d, "repo/package.blood", std.bytes.of_str(manifest_src))?
+        disk_replace(mut d, "repo/main.blood", std.bytes.of_str("namespace wasmapp;\n@c_fn(\"pe_ps_cb\") pub fn cb() -> i32 { 0i32 }\n"))?
+        for wt in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+            let w = pkg_native_link(mut d, "repo", "main.blood", wt)?
+            assert w.libs == ["commonlib", "pe_psychoscript_c"]
+            assert w.lib_dirs == ["repo/lib/wasm32"]
+            assert w.c_sources == ["repo/wasm/shim.c"]
+            assert w.include_dirs == ["repo/wasm/inc"]
+            assert w.c_flags == ["-DWASM_BUILD"]
+            assert w.ld_flags == ["--export-memory"]
+            assert w.frameworks.len() == 0
+            assert w.native_callbacks == ["pe_ps_cb"]
+            let plan = LinkPlan { objects: ["a.o"], out_path: "out.wasm", purpose: .Release, target: Target.parse(wt)?, kind: .CDylib }
+            let inputs = LinkInputs { libs: w.libs.clone(), lib_dirs: w.lib_dirs.clone(), ld_flags: w.ld_flags.clone() }
+            let argv = link_wasm_argv(plan, inputs, "o.rsp", "out.wasm.tmp")
+            assert argv.contains("-Lrepo/lib/wasm32") && argv.contains("-lpe_psychoscript_c") && argv.contains("--export-memory")
+        }
+        let mac = pkg_native_link(mut d, "repo", "main.blood", "macos-arm64")?
+        assert mac.libs == ["commonlib", "maconly"] && mac.lib_dirs.len() == 0 && mac.c_sources.len() == 0
+        let lin = pkg_native_link(mut d, "repo", "main.blood", "linux-x64")?
+        assert lin.libs == ["commonlib", "linuxonly"] && lin.lib_dirs.len() == 0 && lin.c_sources.len() == 0
+        let win = pkg_native_link(mut d, "repo", "main.blood", "windows-x64")?
+        assert win.libs == ["commonlib", "winonly"] && win.lib_dirs.len() == 0 && win.c_sources.len() == 0
+    }
+}
+
 fn mt_find_compiler_plan(plans: Vec<ManifestPlan>) -> Option<ManifestPlan> {
     let found = for i in 0..plans.len() {
         let name = plans[i].name
@@ -466,7 +526,7 @@ test "compiler/package.blood stages zero test or spec files in an ordinary load 
         for b in marked.batches {
             if manifest_batch_is_test(b) { test_batches.insert(b.name.clone()); () }
         }
-        assert test_batches.len() == 9u64
+        assert test_batches.len() == 10u64
 
         let plans: Vec<ManifestPlan> = [marked]
         let ordinary = manifest_files(plans, walked, LoadPurpose.Ordinary)?
