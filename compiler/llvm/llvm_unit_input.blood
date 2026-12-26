@@ -200,6 +200,11 @@ pub struct UnitInput {
     /// Venom deterministic step metering (`--fuel`): instruments user function entries and loop
     /// backedges; `Off` leaves IR byte-identical.
     pub fuel: FuelMode = FuelMode.Off,
+    /// Venom Phase 5.3 live hot-swap (`--hot-swap`): emits default-visibility host definitions and
+    /// atomic indirect trampolines + `@llvm.global_ctors` slot registration for `@hot_swappable` fns.
+    pub hot_swap: bool = false,
+    /// Blood FQN recorded in the hot-swap descriptor table when `hot_swap` is enabled.
+    pub hot_swap_name: str = "",
     /// Whether the backend compiles this unit with optimization enabled; reflected in
     /// DWARF (`DICompileUnit.isOptimized` and `DISPFlagOptimized`).
     optimized: bool = true,

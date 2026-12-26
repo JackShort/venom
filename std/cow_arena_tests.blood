@@ -1,0 +1,132 @@
+/// Unit & leak-freedom stress tests for `std.cow.CowVec<T>` and `std.cow.CowArena<T>`.
+namespace std.cow_arena_tests;
+
+@repr(C)
+@pod
+@derive(Copy, std.Eq, std.Show)
+priv struct TestBody {
+    id: u32
+    pos: Vec3
+    vel: Vec3
+    mass: f32
+}
+
+priv fn make_body(i: u64) -> TestBody {
+    let f = i.to_f32()
+    TestBody {
+        id: i.to_u32(),
+        pos: Vec3.new(f, f * 0.5f32, -f * 0.25f32),
+        vel: Vec3.new(1.0f32, -2.0f32, 0.5f32),
+        mass: 1.0f32 + (i % 10u64).to_f32(),
+    }
+}
+
+@deterministic
+priv fn det_cow_step(n: u64) -> u64 {
+    let src: Vec<TestBody> = Vec.with_capacity(n)
+    for i in 0..n { src.push(make_body(i)) }
+    let base = std.cow.CowVec.from_slice<TestBody>(src.view_of())
+    defer base.release()
+
+    let branch = base.fork()
+    defer branch.release()
+
+    // Mutate only 3 distinct pages; all other pages stay shared!
+    branch.set(0u64, TestBody { id: 999u32, ..branch.get(0u64) })
+    branch.set(64u64, TestBody { id: 888u32, ..branch.get(64u64) })
+    branch.set(128u64, TestBody { id: 777u32, ..branch.get(128u64) })
+
+    // Second write to an already-unique page mutates in place (still 3 diff pages).
+    branch.update(1u64, |b| TestBody { mass: b.mass + 10.0f32, ..b })
+    assert std.cow.CowVec.diff_pages(base, branch) == 3u64
+    let diffs = std.cow.CowVec.diff_indices(base, branch)
+    assert diffs.len() == 4u64 && diffs[0] == 0u64 && diffs[1] == 1u64 && diffs[2] == 64u64 && diffs[3] == 128u64
+
+    // Base state is completely untouched!
+    assert base.get(0u64).id == 0u32 && base.get(64u64).id == 64u32 && base.get(128u64).id == 128u32
+    assert branch.get(0u64).id == 999u32 && branch.get(64u64).id == 888u32 && branch.get(128u64).id == 777u32
+    branch.get(1u64).mass.to_bits().to_u64()
+}
+
+test "CowVec fork shares pages, CoW-splits only touched 64-element pages, and works in @deterministic" {
+    let bits = det_cow_step(512u64)
+    assert std.f32.from_bits(bits.to_u32()) == 12.0f32
+}
+
+test "CowVec filled, push, pop, and 200 fork/mutate/release cycles leak zero bytes" {
+    let base = std.cow.CowVec.filled<u64>(256u64, 42u64)
+    defer base.release()
+    assert base.len() == 256u64 && base.page_count() == 4u64
+    // All 4 pages share the single prototype page initially (rc == 4 > 1).
+    assert base.shared_page_count() == 4u64
+
+    base.set(10u64, 100u64)
+    assert base.unique_page_count() == 1u64 && base.shared_page_count() == 3u64
+    assert base.get(10u64) == 100u64 && base.get(64u64) == 42u64
+
+    base.push(777u64)
+    assert base.len() == 257u64 && base.page_count() == 5u64 && base.get(256u64) == 777u64
+    assert base.pop() == Option<u64>.Some(777u64)
+    assert base.len() == 256u64 && base.page_count() == 4u64
+
+    assert base.page_rc(0u64) == 1u64
+    assert base.page_rc(1u64) == 3u64
+    assert base.page_rc(2u64) == 3u64
+    assert base.page_rc(3u64) == 3u64
+    for iter in 0..200u64 {
+        let f = base.fork()
+        f.set((iter * 7u64) % 256u64, iter + 1000u64)
+        f.set((iter * 13u64 + 64u64) % 256u64, iter + 2000u64)
+        assert base.get(10u64) == 100u64
+        f.release()
+    }
+    // Every forked refcount returned identically to baseline (zero leaked page refs).
+    assert base.page_rc(0u64) == 1u64
+    assert base.page_rc(1u64) == 3u64
+    assert base.page_rc(2u64) == 3u64
+    assert base.page_rc(3u64) == 3u64
+}
+
+test "CowArena auto-drops, recycles pages on release_snapshot, and supports rollback" {
+    let src: Vec<TestBody> = Vec.with_capacity(320u64)
+    for i in 0..320u64 { src.push(make_body(i)) }
+    let arena = std.cow.CowArena.new<TestBody>()
+    let root = arena.create_from_slice(src.view_of())
+    assert arena.len(root) == 320u64 && arena.live_pages() == 5u64 && arena.pooled_free_pages() == 0u64
+
+    let b1 = arena.fork(root)
+    assert arena.live_pages() == 5u64
+    arena.set(b1, 10u64, TestBody { id: 5000u32, ..arena.get(b1, 10u64) })
+    assert arena.live_pages() == 6u64 && arena.diff_pages(root, b1) == 1u64
+    assert arena.get(root, 10u64).id == 10u32 && arena.get(b1, 10u64).id == 5000u32
+
+    // Rollback b1 -> root frees the mutated page into the pool and restores root state cleanly.
+    let b2 = arena.rollback(b1, root)
+    assert arena.live_pages() == 5u64 && arena.pooled_free_pages() == 1u64
+    assert arena.get(b2, 10u64).id == 10u32
+
+    // Next mutation reuses the recycled page from the free-list with zero new page allocations!
+    arena.set(b2, 70u64, TestBody { id: 6000u32, ..arena.get(b2, 70u64) })
+    assert arena.live_pages() == 6u64 && arena.pooled_free_pages() == 0u64
+    arena.release_snapshot(b2)
+    assert arena.live_pages() == 5u64 && arena.pooled_free_pages() == 1u64
+
+    // Warm up a second recycled page, then verify 200 fork+2-page-mutate+release cycles perform
+    // ZERO heap allocations!
+    let w = arena.fork(root)
+    arena.set(w, 5u64, TestBody { id: 7000u32, ..arena.get(w, 5u64) })
+    arena.set(w, 130u64, TestBody { id: 7001u32, ..arena.get(w, 130u64) })
+    arena.release_snapshot(w)
+    let before_bytes = std.perf.heap_bytes()
+    for iter in 0..200u64 {
+        let f = arena.fork(root)
+        let i0 = (iter * 7u64) % 320u64
+        let i1 = (iter * 13u64 + 64u64) % 320u64
+        arena.set(f, i0, TestBody { id: 8000u32 + iter.to_u32(), ..arena.get(f, i0) })
+        arena.set(f, i1, TestBody { id: 9000u32 + iter.to_u32(), ..arena.get(f, i1) })
+        assert arena.get(root, i0).id == i0.to_u32()
+        arena.release_snapshot(f)
+    }
+    assert std.perf.heap_bytes() == before_bytes
+    assert arena.live_pages() == 5u64
+}

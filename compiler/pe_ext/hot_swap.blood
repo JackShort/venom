@@ -1,0 +1,308 @@
+/// Venom Phase 5.3 — Sub-second definition-level live hot-swap (`@hot_swappable`, `--hot-swap`,
+/// `--emit patch-dylib --patch-def <fqn>`).
+///
+/// Architecture:
+/// - In a `--hot-swap` host binary (`RtMode.HostExport` + `-Wl,-export_dynamic` / `--export-dynamic`):
+///   - Host functions are emitted with default visibility (`IrLinkage.External`) so patch `.dylib`s
+///     resolve any host callee via `-Wl,-undefined,dynamic_lookup` / `--allow-shlib-undefined`.
+///   - Each `@hot_swappable` function `f` is emitted as:
+///     1. Baseline body `@<sym>__hs_v0` (`internal fastcc`, `noinline`).
+///     2. Mutable atomic dispatch slot `@__blood_hs_slot_<hex> = global ptr @<sym>__hs_v0, align 8`.
+///     3. Canonical entry `@<sym>` (`noinline`) doing one `load atomic ptr monotonic` + indirect
+///        `call fastcc` (exact ABI forwarding via `render_abi_call_args`, zero allocations).
+///     4. Static `HsNode` descriptor `{ next, name_ptr, name_len, sig_hash, slot_ptr, baseline_ptr }`
+///        registered before `main()` via `@llvm.global_ctors` -> `@__blood_hs_register`.
+/// - In a `--emit patch-dylib --patch-def <fqn>` patch `.dylib`:
+///   - Only the single target function unit is emitted (with `RtMode.Shared` and default-visibility
+///     callee declarations) plus `@pe_hot_patch_entries(ptr %out_count) -> ptr` exporting
+///     `{ name_ptr, name_len, sig_hash, new_fn_ptr }`.
+///   - `std.hot_swap.HotSwapTable.apply_patch` verifies exact `sig_hash` equality BEFORE swapping
+///     any slot, saves previous pointers into `HotPatchTxn`, and supports instantaneous `rollback()`.
+namespace compiler;
+
+/// Isolate `--hot-swap` unit emitter keys from normal builds so hot-swappable trampolines never
+/// leak into non-hot-swap object caches.
+pub fn unit_emitter_id_hot_swap(base: UnitEmitterId, hot_swap: bool) -> UnitEmitterId {
+    if !hot_swap { return base.clone() }
+    let flags: str = if base.tool_flags.len() == 0 { "hot-swap=1" }
+        else if base.tool_flags.contains("hot-swap=1") { base.tool_flags.clone() }
+        else { "${base.tool_flags};hot-swap=1" }
+    UnitEmitterId { binary_hash: base.binary_hash, tool_flags: flags }
+}
+
+priv fn pe_ext_hs_scalar_word(s: BirScalar) -> str {
+    match s {
+        .I8 => "i8"
+        .I16 => "i16"
+        .I32 => "i32"
+        .I64 => "i64"
+        .U8 => "u8"
+        .U16 => "u16"
+        .U32 => "u32"
+        .U64 => "u64"
+        .F16 => "f16"
+        .F32 => "f32"
+        .F64 => "f64"
+    }
+}
+
+/// Canonical, module-order-independent description of a BIR type for hot-swap ABI compatibility
+/// hashing (`sig_hash`). Recursively expands structs, enums, arrays, slices, and tuples so
+/// `f32` vs `i32`, `Vec3` vs `Vec4`, or added/reordered fields always produce distinct hashes.
+priv fn pe_ext_hs_type_sig(m: BirModule, ty: u32, depth: u32, mut out: str) {
+    if depth > 16u32 || ty.to_u64() >= m.types.len() {
+        out.push("?")
+        return
+    }
+    match m.types[ty.to_u64()] {
+        .Unit => out.push("unit")
+        .Bool => out.push("bool")
+        .Str => out.push("str")
+        .Scalar { scalar } => out.push(pe_ext_hs_scalar_word(scalar))
+        .Simd { lane, width } => {
+            out.push("simd<")
+            out.push(pe_ext_hs_scalar_word(lane))
+            out.push(",")
+            out.push_u64(width.to_u64())
+            out.push(">")
+        }
+        .Array { elem, len } => {
+            out.push("[")
+            pe_ext_hs_type_sig(m, elem, depth + 1u32, mut out)
+            out.push(";")
+            out.push_u64(len.to_u64())
+            out.push("]")
+        }
+        .Slice { elem } => {
+            out.push("slice<")
+            pe_ext_hs_type_sig(m, elem, depth + 1u32, mut out)
+            out.push(">")
+        }
+        .Buf { elem } => {
+            out.push("buf<")
+            pe_ext_hs_type_sig(m, elem, depth + 1u32, mut out)
+            out.push(">")
+        }
+        .View { elem } => {
+            out.push("view<")
+            pe_ext_hs_type_sig(m, elem, depth + 1u32, mut out)
+            out.push(">")
+        }
+        .Mut { elem } => {
+            out.push("mut<")
+            pe_ext_hs_type_sig(m, elem, depth + 1u32, mut out)
+            out.push(">")
+        }
+        .Tuple { items } => {
+            out.push("(")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                pe_ext_hs_type_sig(m, items[i], depth + 1u32, mut out)
+            }
+            out.push(")")
+        }
+        .Struct { def } => {
+            out.push("struct{")
+            if struct_at(m, def) is Option.Some(si) {
+                let sd = m.structs[si.to_u64()]
+                for i in 0..sd.fields.len() {
+                    if i > 0 { out.push(",") }
+                    pe_ext_hs_type_sig(m, sd.fields[i].ty, depth + 1u32, mut out)
+                }
+            } else {
+                out.push("#")
+                out.push_u64(def.to_u64())
+            }
+            out.push("}")
+        }
+        .Enum { def } => {
+            out.push("enum{")
+            if enum_at(m, def) is Option.Some(ei) {
+                let ed = m.enums[ei.to_u64()]
+                for vi in 0..ed.variants.len() {
+                    if vi > 0 { out.push("|") }
+                    let v = ed.variants[vi]
+                    for fi in 0..v.fields.len() {
+                        if fi > 0 { out.push(",") }
+                        pe_ext_hs_type_sig(m, v.fields[fi].ty, depth + 1u32, mut out)
+                    }
+                }
+            } else {
+                out.push("#")
+                out.push_u64(def.to_u64())
+            }
+            out.push("}")
+        }
+        .Fn { params, ret } => {
+            out.push("fn(")
+            for i in 0..params.len() {
+                if i > 0 { out.push(",") }
+                out.push(pe_ext_hs_convention_word(params[i].convention))
+                out.push(":")
+                pe_ext_hs_type_sig(m, params[i].ty, depth + 1u32, mut out)
+            }
+            out.push(")->")
+            pe_ext_hs_type_sig(m, ret, depth + 1u32, mut out)
+        }
+        .Closure { params, ret, forwards_fails } => {
+            out.push("cl(")
+            for i in 0..params.len() {
+                if i > 0 { out.push(",") }
+                out.push(pe_ext_hs_convention_word(params[i].convention))
+                out.push(":")
+                pe_ext_hs_type_sig(m, params[i].ty, depth + 1u32, mut out)
+            }
+            out.push(")->")
+            pe_ext_hs_type_sig(m, ret, depth + 1u32, mut out)
+            if forwards_fails { out.push("!") }
+        }
+        .RuntimeCell { elem, .. } => {
+            out.push("rtcell<")
+            pe_ext_hs_type_sig(m, elem, depth + 1u32, mut out)
+            out.push(">")
+        }
+    }
+}
+
+priv fn pe_ext_hs_convention_word(conv: ParamConvention) -> str {
+    match conv {
+        .Read => "read"
+        .Inout => "mut"
+        .Move => "move"
+    }
+}
+
+/// Deterministic 64-bit ABI signature hash for hot-swap compatibility verification.
+/// Completely independent of function body, source spans, and shard indices, while sensitive to
+/// parameter count, parameter types, passing conventions, return type, ABI lowering, `requires`
+/// caller-site presence, and `fails` fallibility.
+pub fn pe_ext_hotswap_sig_hash(m: BirModule, f: BirFunction, abi: FnAbi, sret_ty: str) -> u64 {
+    let desc: str = "hs1|"
+    desc.push_u64(f.params.len())
+    desc.push("|")
+    for i in 0..f.params.len() {
+        if i > 0 { desc.push(";") }
+        desc.push(pe_ext_hs_convention_word(f.params[i].convention))
+        desc.push(":")
+        pe_ext_hs_type_sig(m, f.params[i].ty, 0u32, mut desc)
+    }
+    desc.push("|->")
+    pe_ext_hs_type_sig(m, f.return_type, 0u32, mut desc)
+    desc.push("|ret:")
+    desc.push(render_ret_abi(abi.ret))
+    if abi.ret is .Sret { .. } {
+        desc.push(":")
+        desc.push(sret_ty)
+    }
+    desc.push("|abi:")
+    let pstrs = render_abi_params(abi, AbiNames.Omitted, sret_ty)
+    for i in 0..pstrs.len() {
+        if i > 0 { desc.push(",") }
+        desc.push(pstrs[i])
+    }
+    if abi.caller_site { desc.push("|cs") }
+    if f.fails is Option.Some { desc.push("|fails") }
+    let hasher = std.hash.Blake3.derive_key("venom.hotswap.sig.v1")
+    let desc_bytes = std.bytes.of_str(desc)
+    hasher.update(desc_bytes.view_of())
+    let digest = hasher.finish()
+    let h: u64 = 0u64
+    for i in 0u64..8u64 {
+        h = h | (digest[i].to_u64() << (i * 8u64))
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Deterministic 16-hex suffix derived from the Blood FQN so hot-swap slot/descriptor globals
+/// are collision-free across shards.
+pub fn pe_ext_hotswap_slot_hex(fqn: str) -> str {
+    derive_hex64("venom.hotswap.slot.v1", fqn)
+}
+
+/// Emits the host-side hot-swap scaffolding for one `@hot_swappable` function:
+/// - renames `body_def` into an internal baseline implementation (`@<sym>__hs_v0`, `noinline`),
+/// - emits an atomic global slot initialized to `@<sym>__hs_v0`,
+/// - emits the canonical `@<sym>` (`noinline`) indirect forwarding trampoline,
+/// - emits the static `HsNode` descriptor + `@llvm.global_ctors` registration hook.
+pub fn pe_ext_hotswap_wrap_unit(
+    move body_def: IrFnDef,
+    abi: FnAbi,
+    sret_ty: str,
+    fqn: str,
+    sig_hash: u64,
+    linkage: IrLinkage,
+    mut extra_rows: Vec<EmitRow>,
+) -> IrFnDef {
+    let hex = pe_ext_hotswap_slot_hex(fqn)
+    let canon_sym = body_def.sym.clone()
+    let canon_ret = body_def.ret.clone()
+    let v0_sym = "${canon_sym}__hs_v0"
+    let slot_sym = "@__blood_hs_slot_$hex"
+    let name_sym = "@__blood_hs_name_$hex"
+    let node_sym = "@__blood_hs_node_$hex"
+    let init_sym = "@__blood_hs_init_$hex"
+
+    let v0_def = IrFnDef {
+        sym: v0_sym.clone(),
+        linkage: IrLinkage.Internal,
+        attrs: "noinline ",
+        ..body_def
+    }
+    extra_rows.push(fn_def_row(move v0_def))
+
+    let call_args: str = ""
+    push_join(mut call_args, render_abi_call_args(abi, sret_ty))
+    let ret_ty = render_ret_abi(abi.ret)
+    let tramp_body: str = "  %hs_fp = load atomic ptr, ptr $slot_sym monotonic, align 8\n"
+    if ret_ty == "void" {
+        tramp_body.push("  call fastcc void %hs_fp($call_args)\n  ret void\n}\n")
+    } else {
+        tramp_body.push("  %hs_rv = call fastcc $ret_ty %hs_fp($call_args)\n  ret $ret_ty %hs_rv\n}\n")
+    }
+
+    let tramp_head = ir_fn_head(abi, sret_ty, canon_sym, linkage, "noinline ", "")
+    let tramp_def = IrFnDef {
+        ret: canon_ret,
+        body: tramp_body,
+        ..tramp_head
+    }
+
+    extra_rows.push(decl_row("@__blood_hs_register", "declare void @__blood_hs_register(ptr) nounwind"))
+    extra_rows.push(global_row(slot_sym, "$slot_sym = global ptr $v0_sym, align 8\n", false))
+    extra_rows.push(global_row(name_sym, "$name_sym = private unnamed_addr constant [${fqn.len() + 1} x i8] c\"${llvm_bytes(fqn)}\\00\", align 1\n", true))
+    extra_rows.push(global_row(
+        node_sym,
+        "$node_sym = internal global { ptr, ptr, i64, i64, ptr, ptr } { ptr null, ptr $name_sym, i64 ${fqn.len()}, i64 ${sig_hash}, ptr $slot_sym, ptr $v0_sym }, align 8\n",
+        true,
+    ))
+    extra_rows.push(text_def_row(
+        init_sym,
+        "define internal void $init_sym() nounwind #0 {\nentry:\n  call void @__blood_hs_register(ptr $node_sym)\n  ret void\n}\n",
+        true,
+    ))
+    extra_rows.push(global_ctor_row(init_sym))
+    tramp_def
+}
+
+/// Host-runtime intrusive registry emitted into `rt.ll` when `mode is RtMode.HostExport`
+/// (including `--hot-swap` host executables):
+/// - `@__blood_hs_register(ptr %node)` prepends a unit's `HsNode` at process startup.
+/// - `@__blood_hotswap_head() -> ptr` lets `std.hot_swap.HotSwapTable.host()` discover every
+///   registered `@hot_swappable` slot via `dlsym(RTLD_DEFAULT, "__blood_hotswap_head")`.
+pub fn pe_ext_hotswap_rt_ir() -> str {
+    let out: str = "\n; Venom Phase 5.3 hot-swap slot registry\n"
+    out.push("@__blood_hs_head = global ptr null, align 8\n")
+    out.push("define void @__blood_hs_register(ptr %node) nounwind #0 {\nentry:\n  %prev = load ptr, ptr @__blood_hs_head, align 8\n  store ptr %prev, ptr %node, align 8\n  store ptr %node, ptr @__blood_hs_head, align 8\n  ret void\n}\n\n")
+    out.push("define ptr @__blood_hotswap_head() nounwind #0 {\nentry:\n  %h = load ptr, ptr @__blood_hs_head, align 8\n  ret ptr %h\n}\n\n")
+    out
+}
+
+/// Exported patch-dylib entry descriptor appended to a single-definition `--emit patch-dylib`
+/// LLVM IR file so `std.hot_swap.HotSwapTable.apply_patch` can read `{ name, sig_hash, new_fn_ptr }`.
+pub fn pe_ext_hotswap_patch_footer(fqn: str, sig_hash: u64, fn_sym: str) -> str {
+    let out: str = "\n; Venom Phase 5.3 patch-dylib entry descriptor\n"
+    out.push("@__pe_hp_name_0 = private unnamed_addr constant [${fqn.len() + 1} x i8] c\"${llvm_bytes(fqn)}\\00\", align 1\n")
+    out.push("@__pe_hp_table = internal constant [1 x { ptr, i64, i64, ptr }] [ { ptr, i64, i64, ptr } { ptr @__pe_hp_name_0, i64 ${fqn.len()}, i64 ${sig_hash}, ptr $fn_sym } ], align 8\n")
+    out.push("define ptr @pe_hot_patch_entries(ptr %out_count) nounwind #0 {\nentry:\n  store i64 1, ptr %out_count, align 8\n  ret ptr @__pe_hp_table\n}\n")
+    out
+}

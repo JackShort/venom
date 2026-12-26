@@ -1,0 +1,655 @@
+/// Copy-on-Write (`CoW`) paged simulation state containers (`CowVec<T>` and `CowArena<T>`) for
+/// O(1) world-state branching, counterfactual rollouts, and zero-restart checkpoint/rollback.
+///
+/// Both types partition contiguous entity arrays into fixed `COW_PAGE_SIZE = 64`-element pages:
+/// - `fork()` duplicates only the compact page-directory (`ceil(N / 64)` entries) and increments
+///   page reference counts — zero bulk element copies.
+/// - `set(idx, val)` / `update(idx, f)` mutates in place when the page's refcount is `1`, and
+///   clones only the single touched 64-element page when shared (`refcount > 1`).
+/// - Safe inside `@deterministic` simulation code, zero `unsafe` for callers, zero memory leaks,
+///   and bit-exact across Native ARM64, x86-64, and freestanding `0`-import `wasm32-unknown-unknown`.
+namespace std.cow;
+
+/// Fixed number of elements per Copy-on-Write page (`2^6 = 64`).
+pub const COW_PAGE_SIZE: u64 = 64u64;
+priv const COW_PAGE_SHIFT: u64 = 6u64;
+priv const COW_PAGE_MASK: u64 = 63u64;
+priv const COW_MAX_RC: u64 = 4611686018427387904u64;
+
+priv fn cow_check(ok: bool) requires ok {}
+
+/// Payload byte offset inside a `CowVec` heap page: `max(16, align_of<T>())`, keeping the atomic
+/// `u64` refcount at offset `0` and all 64 `T` elements naturally aligned (including 16 B SIMD).
+@inline
+priv fn cow_page_off(align: u64) -> u64 {
+    if align > 16u64 { align } else { 16u64 }
+}
+
+@inline
+priv fn cow_page_alloc<T: Copy + std.Storable>() -> u64 {
+    let off = cow_page_off(std.mem.align_of<T>())
+    let stride = std.mem.size_of<T>()
+    let bytes = off + COW_PAGE_SIZE * stride
+    let ptr = std.rt.cell_alloc_aligned(bytes, off)
+    cow_check(ptr != 0u64)
+    std.rt.atomic_store_at<u64>(ptr, 1u64, std.sync.Ordering.Relaxed)
+    ptr
+}
+
+@inline
+priv fn cow_page_inc(ptr: u64) -> u64 {
+    let prev = std.rt.atomic_fetch_add_at<u64>(ptr, 1u64, std.sync.Ordering.Relaxed)
+    cow_check(prev > 0u64 && prev < COW_MAX_RC)
+    ptr
+}
+
+@inline
+priv fn cow_page_dec<T: Copy + std.Storable>(ptr: u64) {
+    let prev = std.rt.atomic_fetch_sub_at<u64>(ptr, 1u64, std.sync.Ordering.Release)
+    cow_check(prev > 0u64)
+    if prev == 1u64 {
+        let _ = std.rt.atomic_load_at<u64>(ptr, std.sync.Ordering.Acquire)
+        let off = cow_page_off(std.mem.align_of<T>())
+        std.rt.cell_free_aligned(ptr, off)
+    }
+}
+
+@inline
+priv fn cow_page_rc(ptr: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(ptr, std.sync.Ordering.Acquire)
+}
+
+@inline
+priv fn cow_page_clone_data<T: Copy + std.Storable>(src: u64) -> u64 {
+    let off = cow_page_off(std.mem.align_of<T>())
+    let stride = std.mem.size_of<T>()
+    let data_bytes = COW_PAGE_SIZE * stride
+    let dst = cow_page_alloc<T>()
+    if data_bytes > 0u64 {
+        std.rt.rt_copy_bytes(dst, off, src, off, data_bytes)
+    }
+    dst
+}
+
+@inline
+priv fn cow_page_get<T: Copy + std.Storable>(ptr: u64, slot: u64) -> T {
+    let off = cow_page_off(std.mem.align_of<T>())
+    let stride = std.mem.size_of<T>()
+    std.rt.cell_load_at<T>(ptr + off + slot * stride)
+}
+
+@inline
+priv fn cow_page_set<T: Copy + std.Storable>(ptr: u64, slot: u64, val: T) {
+    let off = cow_page_off(std.mem.align_of<T>())
+    let stride = std.mem.size_of<T>()
+    std.rt.cell_store_at<T>(ptr + off + slot * stride, val.clone())
+}
+
+priv fn cow_unwrap_pages<T: Copy + std.Storable>(move v: CowVec<T>) -> Vec<u64> {
+    let CowVec { pages, .. } = move v
+    pages
+}
+
+// ---------------------------------------------------------------------------
+// CowVec<T>: standalone thread-safe atomic-RC paged CoW vector (`linear`)
+// ---------------------------------------------------------------------------
+
+/// Standalone Copy-on-Write paged vector backed by atomic-refcounted 64-element pages.
+///
+/// Marked `linear` so Blood's ownership checker statically guarantees every forked branch is
+/// explicitly released (e.g. `defer branch.release()`), preventing silent page leaks.
+pub linear struct CowVec<T> {
+    priv pages: Vec<u64>
+    priv count: u64
+}
+
+/// Create an empty `CowVec<T>` with zero heap page allocations.
+pub fn CowVec.new<T: Copy + std.Storable>() -> CowVec<T> {
+    CowVec<T> { pages: Vec.new(), count: 0u64 }
+}
+
+/// Construct a `CowVec<T>` from an existing slice `[T]`, packing contiguous 64-element pages.
+pub fn CowVec.from_slice<T: Copy + std.Storable>(xs: [T]) -> CowVec<T> {
+    let n = xs.len
+    if n == 0u64 {
+        return CowVec<T> { pages: Vec.new(), count: 0u64 }
+    }
+    let npages = (n + COW_PAGE_MASK) >> COW_PAGE_SHIFT
+    let pages: Vec<u64> = Vec.with_capacity(npages)
+    let p: u64 = 0u64
+    while p < npages {
+        let ptr = cow_page_alloc<T>()
+        let base = p << COW_PAGE_SHIFT
+        let rem = n - base
+        let take = if rem < COW_PAGE_SIZE { rem } else { COW_PAGE_SIZE }
+        let k: u64 = 0u64
+        while k < take {
+            cow_page_set<T>(ptr, k, xs[base + k])
+            k += 1u64
+        }
+        pages.push(ptr)
+        p += 1u64
+    }
+    CowVec<T> { pages, count: n }
+}
+
+/// Construct a `CowVec<T>` of `n` copies of `val`. Full 64-element pages share a single initial
+/// page via refcounting and split lazily on first write.
+pub fn CowVec.filled<T: Copy + std.Storable>(n: u64, val: T) -> CowVec<T> {
+    if n == 0u64 {
+        return CowVec<T> { pages: Vec.new(), count: 0u64 }
+    }
+    let npages = (n + COW_PAGE_MASK) >> COW_PAGE_SHIFT
+    let pages: Vec<u64> = Vec.with_capacity(npages)
+    let proto = cow_page_alloc<T>()
+    let k: u64 = 0u64
+    while k < COW_PAGE_SIZE {
+        cow_page_set<T>(proto, k, val)
+        k += 1u64
+    }
+    pages.push(proto)
+    let p: u64 = 1u64
+    while p < npages {
+        pages.push(cow_page_inc(proto))
+        p += 1u64
+    }
+    CowVec<T> { pages, count: n }
+}
+
+/// Number of live elements in `v`.
+@inline
+pub fn CowVec.len<T: Copy + std.Storable>(v: CowVec<T>) -> u64 { v.count }
+
+/// Whether `v` holds zero elements.
+@inline
+pub fn CowVec.is_empty<T: Copy + std.Storable>(v: CowVec<T>) -> bool { v.count == 0u64 }
+
+/// Number of 64-element page directory entries in `v`.
+@inline
+pub fn CowVec.page_count<T: Copy + std.Storable>(v: CowVec<T>) -> u64 { v.pages.len() }
+
+/// Number of directory entries pointing to shared pages (`refcount > 1`).
+pub fn CowVec.shared_page_count<T: Copy + std.Storable>(v: CowVec<T>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..v.pages.len() {
+        if cow_page_rc(v.pages[i]) > 1u64 { n += 1u64 }
+    }
+    n
+}
+
+/// Number of directory entries pointing to uniquely owned pages (`refcount == 1`).
+pub fn CowVec.unique_page_count<T: Copy + std.Storable>(v: CowVec<T>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..v.pages.len() {
+        if cow_page_rc(v.pages[i]) == 1u64 { n += 1u64 }
+    }
+    n
+}
+
+/// Current atomic reference count of page `page_idx` (`>= 1`).
+@inline
+pub fn CowVec.page_rc<T: Copy + std.Storable>(v: CowVec<T>, page_idx: u64) -> u64 {
+    cow_check(page_idx < v.pages.len())
+    cow_page_rc(v.pages[page_idx])
+}
+
+/// Read element at `idx`. Traps `requires_violation` if `idx >= v.len()`.
+@inline
+pub fn CowVec.get<T: Copy + std.Storable>(v: CowVec<T>, idx: u64) -> T {
+    cow_check(idx < v.count)
+    let page_idx = idx >> COW_PAGE_SHIFT
+    let slot = idx & COW_PAGE_MASK
+    cow_page_get<T>(v.pages[page_idx], slot)
+}
+
+/// Ensure page `page_idx` is uniquely owned (`refcount == 1`), cloning ONLY that 64-element page
+/// when shared, and returning its writable address.
+@inline
+priv fn cow_vec_ensure_unique<T: Copy + std.Storable>(mut v: CowVec<T>, page_idx: u64) -> u64 {
+    let old_ptr = v.pages[page_idx]
+    if cow_page_rc(old_ptr) == 1u64 {
+        return old_ptr
+    }
+    let fresh = cow_page_clone_data<T>(old_ptr)
+    v.pages[page_idx] = fresh
+    cow_page_dec<T>(old_ptr)
+    fresh
+}
+
+/// Copy-on-Write write of `val` at `idx`. Mutates in place if the touched page is unshared;
+/// copies only the single 64-element page if shared with another fork.
+@inline
+pub fn CowVec.set<T: Copy + std.Storable>(mut v: CowVec<T>, idx: u64, val: T) {
+    cow_check(idx < v.count)
+    let page_idx = idx >> COW_PAGE_SHIFT
+    let slot = idx & COW_PAGE_MASK
+    let ptr = cow_vec_ensure_unique<T>(mut v, page_idx)
+    cow_page_set<T>(ptr, slot, val)
+}
+
+/// Copy-on-Write read-modify-write at `idx` using `f`.
+@inline
+pub fn CowVec.update<T: Copy + std.Storable>(mut v: CowVec<T>, idx: u64, f: |T| -> T) {
+    cow_check(idx < v.count)
+    let page_idx = idx >> COW_PAGE_SHIFT
+    let slot = idx & COW_PAGE_MASK
+    let ptr = cow_vec_ensure_unique<T>(mut v, page_idx)
+    let cur = cow_page_get<T>(ptr, slot)
+    cow_page_set<T>(ptr, slot, f(cur))
+}
+
+/// Append `val` to the end of `v`, allocating a new page on 64-element boundaries or CoW-splitting
+/// the tail page if it is shared.
+pub fn CowVec.push<T: Copy + std.Storable>(mut v: CowVec<T>, val: T) {
+    let idx = v.count
+    let slot = idx & COW_PAGE_MASK
+    if slot == 0u64 {
+        let fresh = cow_page_alloc<T>()
+        cow_page_set<T>(fresh, 0u64, val)
+        v.pages.push(fresh)
+    } else {
+        let page_idx = idx >> COW_PAGE_SHIFT
+        let ptr = cow_vec_ensure_unique<T>(mut v, page_idx)
+        cow_page_set<T>(ptr, slot, val)
+    }
+    v.count = idx + 1u64
+}
+
+/// Remove and return the last element of `v`, releasing the tail page if it becomes empty.
+pub fn CowVec.pop<T: Copy + std.Storable>(mut v: CowVec<T>) -> Option<T> {
+    if v.count == 0u64 { return Option.None }
+    let idx = v.count - 1u64
+    let page_idx = idx >> COW_PAGE_SHIFT
+    let slot = idx & COW_PAGE_MASK
+    let val = cow_page_get<T>(v.pages[page_idx], slot)
+    v.count = idx
+    if slot == 0u64 {
+        let popped: Option<u64> = try { Option.Some(v.pages.pop()?) } catch { std.NotFound { .. } => Option.None }
+        if popped is Option.Some(old_ptr) {
+            cow_page_dec<T>(old_ptr)
+        }
+    }
+    Option.Some(val)
+}
+
+/// O(1) structural fork: shares every unmodified 64-element page with `v` via atomic refcounts,
+/// copying only the compact page-pointer directory (`ceil(N / 64)` pointers).
+pub fn CowVec.fork<T: Copy + std.Storable>(v: CowVec<T>) -> CowVec<T> {
+    let np = v.pages.len()
+    let dir: Vec<u64> = Vec.with_capacity(np)
+    let i: u64 = 0u64
+    while i < np {
+        dir.push(cow_page_inc(v.pages[i]))
+        i += 1u64
+    }
+    CowVec<T> { pages: dir, count: v.count }
+}
+
+/// Deterministic canonical iteration `0..v.len()`, passing `(index, value)` to `f`.
+pub fn CowVec.for_each<T: Copy + std.Storable>(v: CowVec<T>, f: |u64, T| -> ()) {
+    let n = v.count
+    let np = v.pages.len()
+    let p: u64 = 0u64
+    while p < np {
+        let ptr = v.pages[p]
+        let base = p << COW_PAGE_SHIFT
+        let rem = n - base
+        let take = if rem < COW_PAGE_SIZE { rem } else { COW_PAGE_SIZE }
+        let k: u64 = 0u64
+        while k < take {
+            f(base + k, cow_page_get<T>(ptr, k))
+            k += 1u64
+        }
+        p += 1u64
+    }
+}
+
+/// Count how many page slots differ in pointer identity between two forks `a` and `b`.
+pub fn CowVec.diff_pages<T: Copy + std.Storable>(a: CowVec<T>, b: CowVec<T>) -> u64 {
+    let na = a.pages.len()
+    let nb = b.pages.len()
+    let common = if na < nb { na } else { nb }
+    let diff: u64 = if na > nb { na - nb } else { nb - na }
+    let p: u64 = 0u64
+    while p < common {
+        if a.pages[p] != b.pages[p] { diff += 1u64 }
+        p += 1u64
+    }
+    diff
+}
+
+/// Return sorted element indices where `a` and `b` differ (skipping shared pages in O(1)).
+pub fn CowVec.diff_indices<T: Copy + std.Storable + std.Eq>(a: CowVec<T>, b: CowVec<T>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let common_len = if a.count < b.count { a.count } else { b.count }
+    let common_pages = (common_len + COW_PAGE_MASK) >> COW_PAGE_SHIFT
+    let p: u64 = 0u64
+    while p < common_pages {
+        let pa = a.pages[p]
+        let pb = b.pages[p]
+        if pa != pb {
+            let base = p << COW_PAGE_SHIFT
+            let rem = common_len - base
+            let take = if rem < COW_PAGE_SIZE { rem } else { COW_PAGE_SIZE }
+            let k: u64 = 0u64
+            while k < take {
+                if cow_page_get<T>(pa, k) != cow_page_get<T>(pb, k) {
+                    out.push(base + k)
+                }
+                k += 1u64
+            }
+        }
+        p += 1u64
+    }
+    let max_len = if a.count > b.count { a.count } else { b.count }
+    let tail = common_len
+    while tail < max_len {
+        out.push(tail)
+        tail += 1u64
+    }
+    out
+}
+
+/// Materialize all elements of `v` into a contiguous `Vec<T>` in canonical order.
+pub fn CowVec.to_vec<T: Copy + std.Storable>(v: CowVec<T>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(v.count)
+    let n = v.count
+    let np = v.pages.len()
+    let p: u64 = 0u64
+    while p < np {
+        let ptr = v.pages[p]
+        let base = p << COW_PAGE_SHIFT
+        let rem = n - base
+        let take = if rem < COW_PAGE_SIZE { rem } else { COW_PAGE_SIZE }
+        let k: u64 = 0u64
+        while k < take {
+            out.push(cow_page_get<T>(ptr, k))
+            k += 1u64
+        }
+        p += 1u64
+    }
+    out
+}
+
+/// Release all page references held by `v`, freeing every page whose refcount drops to `0`.
+pub fn CowVec.release<T: Copy + std.Storable>(move v: CowVec<T>) {
+    let pages = cow_unwrap_pages<T>(move v)
+    let i: u64 = 0u64
+    while i < pages.len() {
+        cow_page_dec<T>(pages[i])
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CowArena<T>: auto-dropped epoch/snapshot CoW arena with O(1) page recycling
+// ---------------------------------------------------------------------------
+
+/// Copyable handle to a snapshot branch stored inside a `CowArena<T>`.
+@derive(Copy, std.Eq, std.Show)
+pub struct CowSnapshot {
+    pub id: u32
+    pub epoch: u64
+}
+
+priv struct CowSnapState {
+    pages: Vec<u32>
+    len: u64
+    epoch: u64
+    alive: bool
+}
+
+/// Non-linear, automatically dropped Copy-on-Write epoch & snapshot arena for `world::State`
+/// counterfactual branching, rollbacks, and zero-allocator-churn speculative rollouts.
+///
+/// Packs fixed 64-element pages into a single flat contiguous `slab: Vec<T>` with a free-list,
+/// copying split pages via the hardware `@intrinsic("buf_copy_bytes")` (`Vec.copy_within`) with
+/// zero double-indirection, zero steady-state heap allocations, and automatic drop on scope exit.
+pub struct CowArena<T> {
+    priv slab: Vec<T>
+    priv refcounts: Vec<u32>
+    priv free_pages: Vec<u32>
+    priv snapshots: Vec<CowSnapState>
+    priv free_snapshots: Vec<u32>
+    priv next_epoch: u64
+}
+
+/// Create an empty `CowArena<T>`.
+pub fn CowArena.new<T: Copy>() -> CowArena<T> {
+    CowArena<T> {
+        slab: Vec.new(),
+        refcounts: Vec.new(),
+        free_pages: Vec.new(),
+        snapshots: Vec.new(),
+        free_snapshots: Vec.new(),
+        next_epoch: 1u64,
+    }
+}
+
+priv fn arena_alloc_page_from<T: Copy>(mut a: CowArena<T>, src_pid: u32) -> u32 {
+    let src_off = src_pid.to_u64() << COW_PAGE_SHIFT
+    let popped: Option<u32> = try { Option.Some(a.free_pages.pop()?) } catch { std.NotFound { .. } => Option.None }
+    if popped is Option.Some(recycled) {
+        let r = recycled.to_u64()
+        let dst_off = r << COW_PAGE_SHIFT
+        a.slab.copy_within(dst_off, src_off, COW_PAGE_SIZE)
+        a.refcounts[r] = 1u32
+        return recycled
+    }
+    let pid = a.refcounts.len().to_u32()
+    let dst_off = pid.to_u64() << COW_PAGE_SHIFT
+    let fill = a.slab[src_off].clone()
+    let k: u64 = 0u64
+    while k < COW_PAGE_SIZE {
+        a.slab.push(fill.clone())
+        k += 1u64
+    }
+    a.slab.copy_within(dst_off, src_off, COW_PAGE_SIZE)
+    a.refcounts.push(1u32)
+    pid
+}
+
+priv fn arena_dec_page<T: Copy>(mut a: CowArena<T>, pid: u32) {
+    let idx = pid.to_u64()
+    cow_check(idx < a.refcounts.len() && a.refcounts[idx] > 0u32)
+    let next = a.refcounts[idx] - 1u32
+    a.refcounts[idx] = next
+    if next == 0u32 {
+        a.free_pages.push(pid)
+    }
+}
+
+/// Seed a new root snapshot from slice `xs`.
+pub fn CowArena.create_from_slice<T: Copy>(mut a: CowArena<T>, xs: [T]) -> CowSnapshot {
+    let n = xs.len
+    let npages = if n == 0u64 { 0u64 } else { (n + COW_PAGE_MASK) >> COW_PAGE_SHIFT }
+    let dir: Vec<u32> = Vec.with_capacity(npages)
+    let p: u64 = 0u64
+    while p < npages {
+        let base = p << COW_PAGE_SHIFT
+        let rem = n - base
+        let take = if rem < COW_PAGE_SIZE { rem } else { COW_PAGE_SIZE }
+        let pid = a.refcounts.len().to_u32()
+        let k: u64 = 0u64
+        while k < take {
+            a.slab.push(xs[base + k].clone())
+            k += 1u64
+        }
+        // Pad final partial page to `COW_PAGE_SIZE` so every page has exact stride 64 in `slab`.
+        let pad_val = xs[base].clone()
+        while k < COW_PAGE_SIZE {
+            a.slab.push(pad_val.clone())
+            k += 1u64
+        }
+        a.refcounts.push(1u32)
+        dir.push(pid)
+        p += 1u64
+    }
+    let id = a.snapshots.len().to_u32()
+    let epoch = a.next_epoch
+    a.next_epoch = epoch + 1u64
+    a.snapshots.push(CowSnapState { pages: move dir, len: n, epoch, alive: true })
+    CowSnapshot { id, epoch }
+}
+
+/// O(1) structural fork of `src`, sharing all unmodified 64-element pages.
+/// Reuses released snapshot directories when available for zero-allocation speculative rollouts.
+pub fn CowArena.fork<T: Copy>(mut a: CowArena<T>, src: CowSnapshot) -> CowSnapshot {
+    let si = src.id.to_u64()
+    cow_check(si < a.snapshots.len() && a.snapshots[si].alive && a.snapshots[si].epoch == src.epoch)
+    let np = a.snapshots[si].pages.len()
+    let len = a.snapshots[si].len
+    let epoch = a.next_epoch
+    a.next_epoch = epoch + 1u64
+    let reused: Option<u32> = try { Option.Some(a.free_snapshots.pop()?) } catch { std.NotFound { .. } => Option.None }
+    if reused is Option.Some(slot_id) {
+        let di = slot_id.to_u64()
+        if a.snapshots[di].pages.len() == np {
+            let i: u64 = 0u64
+            while i < np {
+                let pid = a.snapshots[si].pages[i]
+                a.refcounts[pid.to_u64()] = a.refcounts[pid.to_u64()] + 1u32
+                a.snapshots[di].pages[i] = pid
+                i += 1u64
+            }
+        } else {
+            a.snapshots[di].pages.clear()
+            let i: u64 = 0u64
+            while i < np {
+                let pid = a.snapshots[si].pages[i]
+                a.refcounts[pid.to_u64()] = a.refcounts[pid.to_u64()] + 1u32
+                a.snapshots[di].pages.push(pid)
+                i += 1u64
+            }
+        }
+        a.snapshots[di].len = len
+        a.snapshots[di].epoch = epoch
+        a.snapshots[di].alive = true
+        return CowSnapshot { id: slot_id, epoch }
+    }
+    let dir: Vec<u32> = Vec.with_capacity(np)
+    let i: u64 = 0u64
+    while i < np {
+        let pid = a.snapshots[si].pages[i]
+        a.refcounts[pid.to_u64()] = a.refcounts[pid.to_u64()] + 1u32
+        dir.push(pid)
+        i += 1u64
+    }
+    let id = a.snapshots.len().to_u32()
+    a.snapshots.push(CowSnapState { pages: move dir, len, epoch, alive: true })
+    CowSnapshot { id, epoch }
+}
+
+/// Element count of snapshot `s`.
+@inline
+pub fn CowArena.len<T: Copy>(a: CowArena<T>, s: CowSnapshot) -> u64 {
+    let si = s.id.to_u64()
+    cow_check(si < a.snapshots.len() && a.snapshots[si].alive && a.snapshots[si].epoch == s.epoch)
+    a.snapshots[si].len
+}
+
+/// Read element `idx` of snapshot `s`.
+@inline
+pub fn CowArena.get<T: Copy>(a: CowArena<T>, s: CowSnapshot, idx: u64) -> T {
+    let si = s.id.to_u64()
+    cow_check(si < a.snapshots.len() && a.snapshots[si].alive && a.snapshots[si].epoch == s.epoch)
+    cow_check(idx < a.snapshots[si].len)
+    let pid = a.snapshots[si].pages[idx >> COW_PAGE_SHIFT].to_u64()
+    a.slab[(pid << COW_PAGE_SHIFT) + (idx & COW_PAGE_MASK)]
+}
+
+/// Copy-on-Write write at `idx` in snapshot `s` (in-place when `rc == 1`, single 64-element
+/// hardware `copy_within` page split when shared).
+@inline
+pub fn CowArena.set<T: Copy>(mut a: CowArena<T>, s: CowSnapshot, idx: u64, val: T) {
+    let si = s.id.to_u64()
+    cow_check(si < a.snapshots.len() && a.snapshots[si].alive && a.snapshots[si].epoch == s.epoch)
+    cow_check(idx < a.snapshots[si].len)
+    let page_idx = idx >> COW_PAGE_SHIFT
+    let slot = idx & COW_PAGE_MASK
+    let old_pid = a.snapshots[si].pages[page_idx]
+    let target_pid = if a.refcounts[old_pid.to_u64()] == 1u32 {
+        old_pid
+    } else {
+        let fresh = arena_alloc_page_from<T>(mut a, old_pid)
+        a.snapshots[si].pages[page_idx] = fresh
+        arena_dec_page<T>(mut a, old_pid)
+        fresh
+    }
+    a.slab[(target_pid.to_u64() << COW_PAGE_SHIFT) + slot] = val
+}
+
+/// Copy-on-Write read-modify-write at `idx` in snapshot `s`.
+@inline
+pub fn CowArena.update<T: Copy>(mut a: CowArena<T>, s: CowSnapshot, idx: u64, f: |T| -> T) {
+    let si = s.id.to_u64()
+    cow_check(si < a.snapshots.len() && a.snapshots[si].alive && a.snapshots[si].epoch == s.epoch)
+    cow_check(idx < a.snapshots[si].len)
+    let page_idx = idx >> COW_PAGE_SHIFT
+    let slot = idx & COW_PAGE_MASK
+    let old_pid = a.snapshots[si].pages[page_idx]
+    let target_pid = if a.refcounts[old_pid.to_u64()] == 1u32 {
+        old_pid
+    } else {
+        let fresh = arena_alloc_page_from<T>(mut a, old_pid)
+        a.snapshots[si].pages[page_idx] = fresh
+        arena_dec_page<T>(mut a, old_pid)
+        fresh
+    }
+    let off = (target_pid.to_u64() << COW_PAGE_SHIFT) + slot
+    let next = f(a.slab[off])
+    a.slab[off] = next
+}
+
+/// Release snapshot `s`, returning any uniquely owned pages to the arena free-list for O(1) reuse.
+pub fn CowArena.release_snapshot<T: Copy>(mut a: CowArena<T>, s: CowSnapshot) {
+    let si = s.id.to_u64()
+    cow_check(si < a.snapshots.len() && a.snapshots[si].alive && a.snapshots[si].epoch == s.epoch)
+    let np = a.snapshots[si].pages.len()
+    let i: u64 = 0u64
+    while i < np {
+        let pid = a.snapshots[si].pages[i]
+        arena_dec_page<T>(mut a, pid)
+        i += 1u64
+    }
+    // Keep `a.snapshots[si].pages` length intact when possible? No, clear only on mismatch;
+    // wait: keep `alive = false` and retain directory capacity+len so next `fork()` overwrites in-place!
+    a.snapshots[si].len = 0u64
+    a.snapshots[si].alive = false
+    a.free_snapshots.push(s.id)
+}
+
+/// Roll back `cur` to `target` by releasing `cur` and returning a fresh fork of `target`.
+pub fn CowArena.rollback<T: Copy>(mut a: CowArena<T>, cur: CowSnapshot, target: CowSnapshot) -> CowSnapshot {
+    CowArena.release_snapshot<T>(mut a, cur)
+    CowArena.fork<T>(mut a, target)
+}
+
+/// Number of currently live (refcount > 0) pages in `a`.
+pub fn CowArena.live_pages<T: Copy>(a: CowArena<T>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..a.refcounts.len() {
+        if a.refcounts[i] > 0u32 { n += 1u64 }
+    }
+    n
+}
+
+/// Number of recycled pages sitting on `a`'s free-list.
+pub fn CowArena.pooled_free_pages<T: Copy>(a: CowArena<T>) -> u64 { a.free_pages.len() }
+
+/// Number of pages differing between snapshots `s1` and `s2`.
+pub fn CowArena.diff_pages<T: Copy>(a: CowArena<T>, s1: CowSnapshot, s2: CowSnapshot) -> u64 {
+    let i1 = s1.id.to_u64()
+    let i2 = s2.id.to_u64()
+    cow_check(i1 < a.snapshots.len() && a.snapshots[i1].alive && i2 < a.snapshots.len() && a.snapshots[i2].alive)
+    let n1 = a.snapshots[i1].pages.len()
+    let n2 = a.snapshots[i2].pages.len()
+    let common = if n1 < n2 { n1 } else { n2 }
+    let diff: u64 = if n1 > n2 { n1 - n2 } else { n2 - n1 }
+    let p: u64 = 0u64
+    while p < common {
+        if a.snapshots[i1].pages[p] != a.snapshots[i2].pages[p] { diff += 1u64 }
+        p += 1u64
+    }
+    diff
+}

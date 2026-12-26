@@ -635,6 +635,7 @@ pub fn attr_ref(mut c: Ctx, a: blood.SurfaceAttr, arg: blood.SurfaceAttrArg) -> 
 pub fn intrinsic_function(mut c: Ctx, move h: FnHead, op: str, at: blood.TextSpan) -> blood.DefFn fails { blood.Rejected } {
     if h.func.cold { fail word_reject(blood.Code.InvalidIntrinsicSignature, at, "@cold on @intrinsic(\"$op\"): an intrinsic has no body to keep out of line") }
     if h.func.inline_never { fail word_reject(blood.Code.InvalidIntrinsicSignature, at, "@inline(never) on @intrinsic(\"$op\"): an intrinsic has no body to keep out of line") }
+    if h.func.hot_swappable { fail word_reject(blood.Code.InvalidIntrinsicSignature, at, "@hot_swappable on @intrinsic(\"$op\"): an intrinsic cannot be hot-swapped") }
     if h.func.target_features != 0u16 { fail word_reject(blood.Code.InvalidIntrinsicSignature, at, "@target_feature on @intrinsic(\"$op\"): an intrinsic has no body of its own") }
     for p in h.func.params {
         if p.default is Option.Some { fail word_reject(blood.Code.InvalidIntrinsicSignature, at, "an @intrinsic(\"$op\") function cannot have default parameter values") }
@@ -1333,6 +1334,9 @@ pub fn item_fields(mut c: Ctx, fields: Vec<blood.SurfaceField>, owner: FieldOwne
                 if a.path == "align" {
                     if !(owner is FieldOwner.Struct) || align != 0 { fail repr_reject(a.span, "@align goes once on a struct field") }
                     align = attr_align(c, a)?
+                } else if a.path == "builtin" || a.path == "location" {
+                    if !(owner is FieldOwner.Struct) { fail word_reject(blood.Code.Syntax, a.span, "@${a.path} is only valid on struct fields or @shader parameters") }
+                    if a.args.len() != 1 || a.args[0].key != "" { fail word_reject(blood.Code.Syntax, a.span, "@${a.path} takes one positional argument") }
                 } else {
                     rest.push(a.clone())
                 }
@@ -1834,9 +1838,21 @@ fn item_params_in(mut c: Ctx, params: Vec<blood.SurfaceParam>, allow_defaults: b
         let t = ty(mut c, p.ty)?
         let binder = control_binder(p.binder, t)
         let attrs: Vec<blood.DefAttr> = if p.attrs.len() == 0 { [] } else {
-            let a = item_attrs_at(mut c, p.attrs, AttrTarget.Param)?
-            item_param_iface(mut c, a)
-            a
+            let non_shader: Vec<blood.SurfaceAttr> = []
+            for a: blood.SurfaceAttr in p.attrs {
+                if a.path == "builtin" || a.path == "location" || a.path == "group" || a.path == "binding" {
+                    if a.args.len() != 1 || a.args[0].key != "" {
+                        fail word_reject(blood.Code.Syntax, a.span, "@${a.path} takes one positional argument")
+                    }
+                } else {
+                    non_shader.push(a.clone())
+                }
+            }
+            if non_shader.len() == 0 { [] } else {
+                let a = item_attrs_at(mut c, non_shader, AttrTarget.Param)?
+                item_param_iface(mut c, a)
+                a
+            }
         }
         let default: Option<std.meta.Expr> = match p.default {
             Option.Some { value } => {

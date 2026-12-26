@@ -90,7 +90,7 @@ priv fn pe_ext_det_last_segment(name: str) -> str {
 /// Explicitly allows `std.fuel.*` deterministic step-metering helpers.
 pub fn pe_ext_det_check_call(name: str) -> Option<str> {
     if name.len() == 0u64 { return .None }
-    if name.starts_with("std.fuel.") { return .None }
+    if name.starts_with("std.fuel.") || name.starts_with("std.cow.") || name.starts_with("std.shader.") { return .None }
     match name {
         "std.sync.next_unique_id" | "std.sync.latch_process_seed" =>
             return .Some("@deterministic forbids process-global non-deterministic state (`$name`)"),

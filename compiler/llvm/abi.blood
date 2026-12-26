@@ -867,6 +867,12 @@ pub fn render_abi_params(abi: FnAbi, names: AbiNames, sret_ty: str) -> Vec<str> 
     render_abi_params_at(abi, names, .Signature, sret_ty)
 }
 
+/// Renders `abi`'s full call-site forwarding arguments (`%__sret`, `%arg_0`, ..., `%__blame_*`)
+/// matching `render_abi_params(abi, AbiNames.Definition, sret_ty)`.
+pub fn render_abi_call_args(abi: FnAbi, sret_ty: str) -> Vec<str> {
+    render_abi_params_at(abi, .Definition, .Call, sret_ty)
+}
+
 /// The symbol a function, const or closure def links under. The caller names the role it reads,
 /// and a def whose ref is out of range, a layout or a lineage is a gap, never a name spelled from its words.
 pub fn ref_symbol_or_gap(m: BirModule, def: u32, role: str) -> SymbolHash fails { BodyGap } {

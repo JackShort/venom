@@ -1,0 +1,128 @@
+/// Unit tests for Venom Phase 5.1 Venom-to-WGSL single-source `@shader` compiler.
+namespace blood;
+
+test "pe_ext_compile_wgsl_sources compiles compute wave + PBR helper + vertex/fragment cleanly" {
+    let src = """
+namespace ocean;
+
+@repr(C)
+@pod
+pub struct WaveParams {
+    pub time: f32
+    pub amplitude: f32
+    pub frequency: f32
+    pub count: u32
+}
+
+@repr(C)
+@pod
+pub struct VsOut {
+    @builtin(position) pub clip_pos: Vec4
+    @location(0) pub normal: Vec3
+}
+
+@shader(helper)
+pub fn pbr_shade(n: Vec3, l: Vec3, albedo: Vec3) -> Vec3 {
+    let ndl = std.shader.clamp(n.dot(l), 0.0f32, 1.0f32)
+    let rim = std.shader.pow(1.0f32 - ndl, 3.0f32)
+    albedo * (0.15f32 + 0.85f32 * ndl) + Vec3.new(0.1f32, 0.2f32, 0.35f32) * rim
+}
+
+@shader(compute, workgroup: [64, 1, 1])
+pub fn sim_wave(
+    @builtin(global_invocation_id) gid: UVec3,
+    @group(0) @binding(0) params: WaveParams,
+    @group(0) @binding(1) pos_in: [Vec3],
+    @group(0) @binding(2) mut color_out: [Vec4],
+) {
+    let idx = gid.x
+    if idx >= params.count {
+        return
+    }
+    let p = pos_in[idx]
+    let phase = p.x * params.frequency + params.time
+    let h = std.shader.sin(phase) * params.amplitude
+    let n = Vec3.new(-std.shader.cos(phase) * params.amplitude, 1.0f32, 0.0f32).normalize()
+    let lit = pbr_shade(n, Vec3.new(0.3f32, 0.9f32, 0.2f32).normalize(), Vec3.new(0.05f32, 0.35f32, 0.65f32))
+    let xz = p.xz
+    color_out[idx] = Vec4.new(lit.x, lit.y + h * 0.01f32, lit.z + xz.x * 0.0f32, 1.0f32)
+}
+
+@shader(vertex)
+pub fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let f = vid.to_f32()
+    VsOut { clip_pos: Vec4.new(f, 0.0f32, 0.0f32, 1.0f32), normal: Vec3.UP }
+}
+
+@shader(fragment)
+pub fn fs_main(@location(0) normal: Vec3) -> Vec4 {
+    let c = pbr_shade(normal.normalize(), Vec3.UP, Vec3.ONE)
+    Vec4.new(c.x, c.y, c.z, 1.0f32)
+}
+"""
+    let out = try { pe_ext_compile_wgsl_sources([("ocean.blood", src)], ".")? } catch {
+        err => {
+            assert err.message == ""
+            return ()
+        }
+    }
+    assert out.entries.len() == 3u64
+    assert out.structs.len() == 2u64
+    assert out.bindings.len() == 3u64
+    assert out.helpers.len() == 1u64
+    assert out.wgsl.contains("struct WaveParams")
+    assert out.wgsl.contains("@builtin(position) clip_pos: vec4<f32>")
+    assert out.wgsl.contains("@location(0) normal: vec3<f32>")
+    assert out.wgsl.contains("@group(0) @binding(0)\nvar<uniform> params: WaveParams;")
+    assert out.wgsl.contains("@group(0) @binding(1)\nvar<storage, read> pos_in: array<vec3<f32>>;")
+    assert out.wgsl.contains("@group(0) @binding(2)\nvar<storage, read_write> color_out: array<vec4<f32>>;")
+    assert out.wgsl.contains("fn pbr_shade(n: vec3<f32>, l: vec3<f32>, albedo: vec3<f32>) -> vec3<f32>")
+    assert out.wgsl.contains("@compute @workgroup_size(64, 1, 1)\nfn sim_wave(@builtin(global_invocation_id) gid: vec3<u32>)")
+    assert out.wgsl.contains("p.xz")
+    assert out.wgsl.contains("normalize(")
+    assert out.wgsl.contains("dot(n, l)")
+    assert out.wgsl.contains("@vertex\nfn vs_main(@builtin(vertex_index) vid: u32) -> VsOut")
+    assert out.wgsl.contains("@fragment\nfn fs_main(@location(0) normal: vec3<f32>) -> @location(0) vec4<f32>")
+}
+
+test "pe_ext_compile_wgsl_sources fails closed on f64, heap Vec, capabilities, and recursion" {
+    let bad_f64 = """
+namespace bad;
+@shader(compute, workgroup: [64, 1, 1])
+pub fn k(@builtin(global_invocation_id) gid: UVec3) {
+    let x: f64 = 1.0f64
+}
+"""
+    assert (try pe_ext_compile_wgsl_sources([("bad_f64.blood", bad_f64)], "bad.k")) is Result.Err
+
+    let bad_vec = """
+namespace bad;
+@shader(compute, workgroup: [64, 1, 1])
+pub fn k(@builtin(global_invocation_id) gid: UVec3) {
+    let v: Vec<f32> = Vec.new()
+}
+"""
+    assert (try pe_ext_compile_wgsl_sources([("bad_vec.blood", bad_vec)], "bad.k")) is Result.Err
+
+    let bad_caps = """
+namespace bad;
+@shader(compute, workgroup: [64, 1, 1])
+pub fn k(@builtin(global_invocation_id) gid: UVec3) needs { std.sys.Fs } {
+    return
+}
+"""
+    assert (try pe_ext_compile_wgsl_sources([("bad_caps.blood", bad_caps)], "bad.k")) is Result.Err
+
+    let bad_rec = """
+namespace bad;
+@shader(helper)
+pub fn a(x: f32) -> f32 { b(x) }
+@shader(helper)
+pub fn b(x: f32) -> f32 { a(x) }
+@shader(compute, workgroup: [64, 1, 1])
+pub fn k(@builtin(global_invocation_id) gid: UVec3) {
+    let y = a(1.0f32)
+}
+"""
+    assert (try pe_ext_compile_wgsl_sources([("bad_rec.blood", bad_rec)], "bad.k")) is Result.Err
+}

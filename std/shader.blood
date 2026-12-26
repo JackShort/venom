@@ -1,0 +1,295 @@
+/// Venom Phase 5.1 — Single-source CPU/WGSL shader primitives & reflection metadata (`std.shader`).
+///
+/// Provides GPU integer vector types (`UVec2`, `UVec3`, `UVec4`, `IVec2`, `IVec3`, `IVec4`),
+/// deterministic `--fp-strict` CPU implementations of WGSL math builtins (`fract`, `smoothstep`,
+/// `mix`, `select_*`, `saturate`, `step`, `reflect`), and reflection metadata structs so `@shader`
+/// functions execute identically on CPU and lower 1:1 to WGSL via `blood build --emit wgsl`.
+namespace std.shader;
+
+// ---------------------------------------------------------------------------
+// Unsigned 32-bit GPU integer vectors (`vec2<u32>`, `vec3<u32>`, `vec4<u32>`)
+// ---------------------------------------------------------------------------
+
+@repr(C)
+@pod
+@derive(Copy, std.Eq, std.Show)
+pub struct UVec2 {
+    pub x: u32
+    pub y: u32
+}
+
+pub const UVec2.ZERO: UVec2 = UVec2 { x: 0u32, y: 0u32 }
+pub const UVec2.ONE: UVec2 = UVec2 { x: 1u32, y: 1u32 }
+
+@inline
+pub fn UVec2.new(x: u32, y: u32) -> UVec2 { UVec2 { x, y } }
+
+@inline
+pub fn UVec2.splat(v: u32) -> UVec2 { UVec2 { x: v, y: v } }
+
+@repr(C)
+@pod
+@derive(Copy, std.Eq, std.Show)
+pub struct UVec3 {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+pub const UVec3.ZERO: UVec3 = UVec3 { x: 0u32, y: 0u32, z: 0u32 }
+pub const UVec3.ONE: UVec3 = UVec3 { x: 1u32, y: 1u32, z: 1u32 }
+
+@inline
+pub fn UVec3.new(x: u32, y: u32, z: u32) -> UVec3 { UVec3 { x, y, z } }
+
+@inline
+pub fn UVec3.splat(v: u32) -> UVec3 { UVec3 { x: v, y: v, z: v } }
+
+@repr(C)
+@pod
+@derive(Copy, std.Eq, std.Show)
+pub struct UVec4 {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+    pub w: u32
+}
+
+pub const UVec4.ZERO: UVec4 = UVec4 { x: 0u32, y: 0u32, z: 0u32, w: 0u32 }
+pub const UVec4.ONE: UVec4 = UVec4 { x: 1u32, y: 1u32, z: 1u32, w: 1u32 }
+
+@inline
+pub fn UVec4.new(x: u32, y: u32, z: u32, w: u32) -> UVec4 { UVec4 { x, y, z, w } }
+
+@inline
+pub fn UVec4.splat(v: u32) -> UVec4 { UVec4 { x: v, y: v, z: v, w: v } }
+
+// ---------------------------------------------------------------------------
+// Signed 32-bit GPU integer vectors (`vec2<i32>`, `vec3<i32>`, `vec4<i32>`)
+// ---------------------------------------------------------------------------
+
+@repr(C)
+@pod
+@derive(Copy, std.Eq, std.Show)
+pub struct IVec2 {
+    pub x: i32
+    pub y: i32
+}
+
+pub const IVec2.ZERO: IVec2 = IVec2 { x: 0i32, y: 0i32 }
+pub const IVec2.ONE: IVec2 = IVec2 { x: 1i32, y: 1i32 }
+
+@inline
+pub fn IVec2.new(x: i32, y: i32) -> IVec2 { IVec2 { x, y } }
+
+@inline
+pub fn IVec2.splat(v: i32) -> IVec2 { IVec2 { x: v, y: v } }
+
+@repr(C)
+@pod
+@derive(Copy, std.Eq, std.Show)
+pub struct IVec3 {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+pub const IVec3.ZERO: IVec3 = IVec3 { x: 0i32, y: 0i32, z: 0i32 }
+pub const IVec3.ONE: IVec3 = IVec3 { x: 1i32, y: 1i32, z: 1i32 }
+
+@inline
+pub fn IVec3.new(x: i32, y: i32, z: i32) -> IVec3 { IVec3 { x, y, z } }
+
+@inline
+pub fn IVec3.splat(v: i32) -> IVec3 { IVec3 { x: v, y: v, z: v } }
+
+@repr(C)
+@pod
+@derive(Copy, std.Eq, std.Show)
+pub struct IVec4 {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub w: i32
+}
+
+pub const IVec4.ZERO: IVec4 = IVec4 { x: 0i32, y: 0i32, z: 0i32, w: 0i32 }
+pub const IVec4.ONE: IVec4 = IVec4 { x: 1i32, y: 1i32, z: 1i32, w: 1i32 }
+
+@inline
+pub fn IVec4.new(x: i32, y: i32, z: i32, w: i32) -> IVec4 { IVec4 { x, y, z, w } }
+
+@inline
+pub fn IVec4.splat(v: i32) -> IVec4 { IVec4 { x: v, y: v, z: v, w: v } }
+
+// ---------------------------------------------------------------------------
+// Deterministic CPU equivalents of WGSL shader builtins (strict IEEE-754 order)
+// ---------------------------------------------------------------------------
+
+/// WGSL `fract(x) = x - floor(x)`.
+@inline
+pub fn fract(x: f32) -> f32 {
+    x - std.f32.floor(x)
+}
+
+/// WGSL `clamp(x, lo, hi)` for `f32`.
+@inline
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// WGSL `saturate(x) = clamp(x, 0.0, 1.0)`.
+@inline
+pub fn saturate(x: f32) -> f32 {
+    clamp(x, 0.0f32, 1.0f32)
+}
+
+/// WGSL `mix(a, b, t) = a + (b - a) * t`.
+@inline
+pub fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// WGSL `mix(a, b, t)` on `Vec2`.
+@inline
+pub fn mix_vec2(a: Vec2, b: Vec2, t: f32) -> Vec2 {
+    Vec2.new(mix(a.x, b.x, t), mix(a.y, b.y, t))
+}
+
+/// WGSL `mix(a, b, t)` on `Vec3`.
+@inline
+pub fn mix_vec3(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    Vec3.new(mix(a.x, b.x, t), mix(a.y, b.y, t), mix(a.z, b.z, t))
+}
+
+/// WGSL `mix(a, b, t)` on `Vec4`.
+@inline
+pub fn mix_vec4(a: Vec4, b: Vec4, t: f32) -> Vec4 {
+    let aa = a.to_array()
+    let bb = b.to_array()
+    Vec4.new(mix(aa[0], bb[0], t), mix(aa[1], bb[1], t), mix(aa[2], bb[2], t), mix(aa[3], bb[3], t))
+}
+
+/// WGSL `smoothstep(edge0, edge1, x)`.
+@inline
+pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = clamp((x - edge0) / (edge1 - edge0), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// WGSL `step(edge, x)`: `0.0` if `x < edge`, else `1.0`.
+@inline
+pub fn step(edge: f32, x: f32) -> f32 {
+    if x < edge { 0.0f32 } else { 1.0f32 }
+}
+
+/// WGSL `select(false_val, true_val, cond)` for `f32`.
+@inline
+pub fn select(false_val: f32, true_val: f32, cond: bool) -> f32 {
+    if cond { true_val } else { false_val }
+}
+
+/// WGSL `select(false_val, true_val, cond)` for `Vec3`.
+@inline
+pub fn select_vec3(false_val: Vec3, true_val: Vec3, cond: bool) -> Vec3 {
+    if cond { true_val } else { false_val }
+}
+
+/// WGSL `reflect(incident, normal) = incident - 2.0 * dot(normal, incident) * normal`.
+@inline
+pub fn reflect(incident: Vec3, normal: Vec3) -> Vec3 {
+    let d = normal.dot(incident)
+    incident - normal * (2.0f32 * d)
+}
+
+/// WGSL `min(a, b)` for `f32`.
+@inline
+pub fn min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+/// WGSL `max(a, b)` for `f32`.
+@inline
+pub fn max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// WGSL `abs(x)` for `f32`.
+@inline
+pub fn abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+/// WGSL `sqrt(x)` for `f32`.
+@inline
+pub fn sqrt(x: f32) -> f32 { std.f32.sqrt(x) }
+
+/// WGSL `sin(x)` for `f32`.
+@inline
+pub fn sin(x: f32) -> f32 { std.f32.sin(x) }
+
+/// WGSL `cos(x)` for `f32`.
+@inline
+pub fn cos(x: f32) -> f32 { std.f32.cos(x) }
+
+/// WGSL `tan(x)` for `f32`.
+@inline
+pub fn tan(x: f32) -> f32 { std.f32.tan(x) }
+
+/// WGSL `atan2(y, x)` for `f32`.
+@inline
+pub fn atan2(y: f32, x: f32) -> f32 { std.f32.atan2(y, x) }
+
+/// WGSL `pow(x, y)` for `f32`.
+@inline
+pub fn pow(x: f32, y: f32) -> f32 { std.f32.pow(x, y) }
+
+/// WGSL `exp(x)` for `f32`.
+@inline
+pub fn exp(x: f32) -> f32 { std.f32.exp(x) }
+
+/// WGSL `log(x)` for `f32`.
+@inline
+pub fn log(x: f32) -> f32 { std.f32.ln(x) }
+
+/// WGSL `floor(x)` for `f32`.
+@inline
+pub fn floor(x: f32) -> f32 { std.f32.floor(x) }
+
+/// WGSL `ceil(x)` for `f32`.
+@inline
+pub fn ceil(x: f32) -> f32 { std.f32.ceil(x) }
+
+// ---------------------------------------------------------------------------
+// Reflection metadata types for embedded / inspected WGSL shader modules
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ShaderStage { Compute, Vertex, Fragment, Helper }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BindingKind { Uniform, StorageRead, StorageReadWrite }
+
+@derive(std.Eq, std.Show)
+pub struct ShaderBindingMeta {
+    pub group: u32
+    pub binding: u32
+    pub name: str
+    pub wgsl_type: str
+    pub kind: BindingKind
+}
+
+@derive(std.Eq, std.Show)
+pub struct ShaderEntryMeta {
+    pub name: str
+    pub stage: ShaderStage
+    pub workgroup: [u32; 3]
+}
+
+@derive(std.Eq, std.Show)
+pub struct ShaderModuleMeta {
+    pub entries: Vec<ShaderEntryMeta>
+    pub bindings: Vec<ShaderBindingMeta>
+    pub structs: Vec<str>
+    pub wgsl: str
+}

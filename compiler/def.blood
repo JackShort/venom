@@ -84,6 +84,9 @@ pub struct DefFn {
     /// `@deterministic`: Venom compile-time determinism guarantee (forbids ambient host capabilities,
     /// `extern service` calls, unstructured task racing, and non-deterministic std/rt calls).
     deterministic: bool = false
+    /// `@hot_swappable`: Venom definition-level live hot-swap hook (kept out of line, dispatched
+    /// through an atomic function-pointer slot under `--hot-swap`, and patchable via `--emit patch-dylib`).
+    hot_swappable: bool = false
 }
 
 /// One `@target(os = ..)` word and the bit it sets in `DefOpSig.target_mask`, keyed by `std.os.Os`.

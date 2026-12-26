@@ -781,7 +781,7 @@ priv enum XKept { Unavailable, CallbackCeiling, Cold, InlineNever, TargetFeature
 priv fn x_gate_body(caller_overflow: std.meta.OverflowMode, b: ExpandCfgBody, g: Cfg) -> XExpandable {
     if g.header.group is Option.Some { XExpandable.Unavailable }
     else if g.header.cold { XExpandable.Cold }
-    else if g.header.inline_never { XExpandable.InlineNever }
+    else if g.header.inline_never || g.header.hot_swappable { XExpandable.InlineNever }
     else if g.header.target_features != 0u16 { XExpandable.TargetFeature }
     // A diverging postcondition has no trap, but its proof still needs a real instance.
     else if b.has_contract_bounds || x_checks_contract(g) { .Contract }

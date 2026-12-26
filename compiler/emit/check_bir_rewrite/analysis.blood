@@ -131,6 +131,7 @@ priv fn cbr_check_headers(
         || before.inline_hint != after.inline_hint
         || before.cold != after.cold
         || before.inline_never != after.inline_never
+        || before.hot_swappable != after.hot_swappable
         || before.uses_arena != after.uses_arena
         || before.target_mask != after.target_mask
         || before.signal_safe != after.signal_safe

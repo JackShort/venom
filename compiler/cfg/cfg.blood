@@ -258,6 +258,7 @@ pub struct FnHeader {
     inline_hint: bool = false
     cold: bool = false
     inline_never: bool = false
+    hot_swappable: bool = false
     needs: Vec<blood.SlotPath> = []
     fails: Vec<blood.SlotPath> = []
     budget: Option<blood.DefBudget> = Option<blood.DefBudget>.None

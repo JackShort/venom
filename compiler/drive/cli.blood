@@ -115,7 +115,79 @@ pub fn render_emit_ir(rep: blood.emit.EmitIrReport, fmt: blood.diag.RenderFormat
 priv fn command_store_policy(inv: CliInvocation) -> StorePolicy {
     match inv.cmd {
         Command.BuildStdStore { .. } => StorePolicy.NoStore,
+        Command.Build { emit_wgsl: true, .. } => StorePolicy.NoStore,
         _ => verb_store_policy(inv.verb),
+    }
+}
+
+priv fn wgsl_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+priv fn collect_wgsl_blood_files(dir: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? return ()
+    for ent in entries {
+        let name = ent.name
+        if name == ".git" || name == ".blood" || name == "target" || name == "node_modules" { continue }
+        let full = if dir == "." { name.clone() } else { "$dir/$name" }
+        let st_opt = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))).ok()
+        if st_opt is Option.Some(st) {
+            if st.kind is .Dir {
+                collect_wgsl_blood_files(full, mut out)
+            } else if st.kind is .File && (name.ends_with(".blood") || name.ends_with(".venom")) {
+                let src_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(full)?) } catch { _ => Option.None }
+                if src_opt is Option.Some(src) {
+                    out.push((full, src))
+                }
+            }
+        }
+    }
+}
+
+priv fn exec_emit_wgsl(entry: str, out_path: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+    provide { std.sys.SystemFs } {
+        let files: Vec<(str, str)> = []
+        let target_sel = entry.trim()
+        if target_sel != "" && (target_sel.ends_with(".blood") || target_sel.ends_with(".venom")) {
+            let src_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(target_sel)?) } catch { _ => Option.None }
+            match src_opt {
+                Option.Some(src) => {
+                    files.push((target_sel.clone(), src))
+                    target_sel = "."
+                }
+                Option.None => return render_command_output("build", "error: cannot read `$target_sel`\n", 1u8, false, fmt)
+            }
+        } else {
+            let st_opt: Option<std.sys.Stat> = if target_sel != "" && target_sel != "." {
+                (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target_sel))).ok()
+            } else { Option<std.sys.Stat>.None }
+            if st_opt is Option.Some(st) && st.kind is .Dir {
+                collect_wgsl_blood_files(target_sel, mut files)
+                target_sel = "."
+            } else {
+                collect_wgsl_blood_files(".", mut files)
+            }
+        }
+        if files.len() == 0u64 {
+            return render_command_output("build", "error: no .blood/.venom shader source files found\n", 1u8, false, fmt)
+        }
+        let compiled = try { blood.pe_ext_compile_wgsl_sources(files, target_sel)? } catch {
+            blood.WgslError { file, item, message } => {
+                let loc = if file != "" { "$file ($item): " } else if item != "" { "$item: " } else { "" }
+                return render_command_output("build", "error: --emit wgsl: $loc$message\n", 1u8, false, fmt)
+            }
+        }
+        let parent = blood.drive_core.path_parent_dir(out_path)
+        if parent != "" && parent != "." {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+        if (try std.sys.Fs.write(out_path, wgsl_str_bytes(compiled.wgsl))) is Result.Err(err) {
+            return render_command_output("build", "error: cannot write WGSL `$out_path`: $err\n", 1u8, false, fmt)
+        }
+        let msg = "ok: emitted wgsl (${compiled.entries.len()} entries, ${compiled.bindings.len()} bindings, ${compiled.structs.len()} structs, ${compiled.helpers.len()} helpers) -> $out_path\n"
+        render_command_output("build", msg, 0u8, true, fmt)
     }
 }
 
@@ -154,6 +226,12 @@ priv fn exec_self_opening(mut disk: blood.drive_core.Disk, inv: CliInvocation, i
             blood.diag.Rendered { text: "", code: lsp_run_stdio(LspBackendConfig { db, db_from_env: inv.db_explicit && !inv.db_from_flag, slot: inv.slot.clone(), branch: inv.branch.clone(), identity: id }) }
         }
         Command.Guide { topic } => exec_guide(topic, inv.format)
+        Command.Build { entry, out, emit_wgsl: true, .. } => {
+            if !disk.is_system() {
+                return cli_usage_refusal("`blood build --emit wgsl` requires a real filesystem checkout", inv.format)
+            }
+            exec_emit_wgsl(entry, out, inv.format)
+        }
         Command.BuildStdStore { dir } => {
             // The V1 `SegStore` std build is retired: only the K2 std pack is built.
             if !disk.is_system() {

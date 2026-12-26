@@ -513,6 +513,9 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
         if mode is .HostExport && target_is_darwin(target) {
             push_darwin_shared_tls_accessors(mut out)
         }
+        if mode is .HostExport && !target_is_wasm(target) {
+            out.push(pe_ext_hotswap_rt_ir())
+        }
         push_objc_try_thunk(mut out, target, rt.apple_objc, mode)
         out.push("\n${unit_attrs_for(unit_unwind_for(target, rt.apple_objc, mode), target, rt.target_attrs)}")
     }

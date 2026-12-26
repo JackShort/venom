@@ -1,0 +1,114 @@
+/// Unit tests for Venom Phase 5.3 live hot-swap (`compiler/pe_ext/hot_swap.blood`).
+namespace compiler;
+
+priv fn hs_test_fn(params: Vec<BirParam>, ret: u32, fails: Option<BirEnumDef>) -> BirFunction {
+    BirFunction {
+        def: 0u32,
+        always_inline: false,
+        inline_hint: false,
+        cold: false,
+        inline_never: false,
+        hot_swappable: true,
+        budget: Option.None,
+        overflow: Option.None,
+        params: params.clone(),
+        return_type: ret,
+        slots: [],
+        reg_types: [],
+        blocks: [],
+        uses_arena: false,
+        fails: fails.clone(),
+        wired: [],
+        needs: [],
+        call_caps: [],
+    }
+}
+
+test "pe_ext_hotswap_sig_hash is body-independent and rejects any param/return/type drift" {
+    let m = empty_module()
+    // 0: f32, 1: f64, 2: i32
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.F32 },
+        BirTypeNode.Scalar { scalar: BirScalar.F64 },
+        BirTypeNode.Scalar { scalar: BirScalar.I32 },
+    ]
+    let f_base = hs_test_fn([
+        BirParam { name: "base", slot: 0u32, ty: 0u32, convention: ParamConvention.Read },
+        BirParam { name: "mult", slot: 1u32, ty: 0u32, convention: ParamConvention.Read },
+    ], 0u32, Option.None)
+    let f_renamed = hs_test_fn([
+        BirParam { name: "a", slot: 0u32, ty: 0u32, convention: ParamConvention.Read },
+        BirParam { name: "b", slot: 1u32, ty: 0u32, convention: ParamConvention.Read },
+    ], 0u32, Option.None)
+    let f_extra = hs_test_fn([
+        BirParam { name: "base", slot: 0u32, ty: 0u32, convention: ParamConvention.Read },
+        BirParam { name: "mult", slot: 1u32, ty: 0u32, convention: ParamConvention.Read },
+        BirParam { name: "bonus", slot: 2u32, ty: 0u32, convention: ParamConvention.Read },
+    ], 0u32, Option.None)
+    let f_diff_ret = hs_test_fn([
+        BirParam { name: "base", slot: 0u32, ty: 0u32, convention: ParamConvention.Read },
+        BirParam { name: "mult", slot: 1u32, ty: 0u32, convention: ParamConvention.Read },
+    ], 1u32, Option.None)
+    let f_diff_ty = hs_test_fn([
+        BirParam { name: "base", slot: 0u32, ty: 2u32, convention: ParamConvention.Read },
+        BirParam { name: "mult", slot: 1u32, ty: 0u32, convention: ParamConvention.Read },
+    ], 0u32, Option.None)
+
+    let memo = abi_memo_at(m, PtrWidth.B64)
+    let abi_base = for_function(m, mut memo, f_base)
+    let abi_ren = for_function(m, mut memo, f_renamed)
+    let abi_ext = for_function(m, mut memo, f_extra)
+    let abi_ret = for_function(m, mut memo, f_diff_ret)
+    let abi_ty = for_function(m, mut memo, f_diff_ty)
+
+    let h_base = pe_ext_hotswap_sig_hash(m, f_base, abi_base, "")
+    let h_ren = pe_ext_hotswap_sig_hash(m, f_renamed, abi_ren, "")
+    let h_ext = pe_ext_hotswap_sig_hash(m, f_extra, abi_ext, "")
+    let h_ret = pe_ext_hotswap_sig_hash(m, f_diff_ret, abi_ret, "")
+    let h_ty = pe_ext_hotswap_sig_hash(m, f_diff_ty, abi_ty, "")
+
+    assert h_base != 0u64
+    assert h_base == h_ren
+    assert h_base != h_ext
+    assert h_base != h_ret
+    assert h_base != h_ty
+}
+
+test "pe_ext_hotswap_wrap_unit emits atomic indirect trampoline, descriptor, and ctor" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Scalar { scalar: BirScalar.F32 }]
+    let f = hs_test_fn([
+        BirParam { name: "base", slot: 0u32, ty: 0u32, convention: ParamConvention.Read },
+        BirParam { name: "mult", slot: 1u32, ty: 0u32, convention: ParamConvention.Read },
+    ], 0u32, Option.None)
+    let memo = abi_memo_at(m, PtrWidth.B64)
+    let abi = for_function(m, mut memo, f)
+    let h = pe_ext_hotswap_sig_hash(m, f, abi, "")
+
+    let head = ir_fn_head(abi, "", "@blood$$compute_damage$$1234", IrLinkage.External, "", "")
+    let body_def = IrFnDef { body: "  %r = fmul float %arg_0, %arg_1\n  ret float %r\n}\n", ..head }
+    let extras: Vec<EmitRow> = []
+    let tramp = pe_ext_hotswap_wrap_unit(move body_def, abi, "", "game.compute_damage", h, IrLinkage.External, mut extras)
+
+    assert tramp.sym == "@blood$$compute_damage$$1234"
+    assert tramp.linkage is IrLinkage.External
+    assert tramp.body.contains("load atomic ptr, ptr @__blood_hs_slot_")
+    assert tramp.body.contains("call fastcc float %hs_fp(float %arg_0, float %arg_1)")
+    let all_rows = extras
+    all_rows.push(fn_def_row(tramp))
+    let ir = rows_text(all_rows)
+    assert ir.contains("define internal fastcc float @blood$$compute_damage$$1234__hs_v0(")
+    assert ir.contains("define fastcc float @blood$$compute_damage$$1234(")
+    assert ir.contains("@__blood_hs_slot_")
+    assert ir.contains("@__blood_hs_node_")
+    assert ir.contains("@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }]")
+    assert ir.contains("game.compute_damage")
+
+    let rt = pe_ext_hotswap_rt_ir()
+    assert rt.contains("define void @__blood_hs_register(ptr %node)")
+    assert rt.contains("define ptr @__blood_hotswap_head()")
+
+    let footer = pe_ext_hotswap_patch_footer("game.compute_damage", h, "@blood$$compute_damage$$1234")
+    assert footer.contains("define ptr @pe_hot_patch_entries(ptr %out_count)")
+    assert footer.contains("game.compute_damage")
+}

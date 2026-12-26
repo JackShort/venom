@@ -559,7 +559,7 @@ priv fn push_tracked_rt_decl_rows(mut rows: Vec<EmitRow>, rt_rows: Vec<UnitRtDec
     }
 }
 
-priv fn push_unit_callee_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, callees: Vec<u32>, self_def: u32, leaf_defs: Vec<u32>, fuel_enabled: bool = false) fails { BodyGap } {
+priv fn push_unit_callee_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, callees: Vec<u32>, self_def: u32, leaf_defs: Vec<u32>, fuel_enabled: bool = false, external_decls: bool = false) fails { BodyGap } {
     let probes = callees.len() + m.runtime.len()
     if probes == 0u64 { return }
     let all: Vec<u32> = if probes <= 1u64 || probes + leaf_defs.len() <= DEDUP_SET_THRESHOLD {
@@ -591,7 +591,8 @@ priv fn push_unit_callee_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, mut mem
             render_effect_attrs(effect)
         }
         let callee_ret = render_ret_signature(m, m.functions[row].function.return_type, abi.ret)
-        rows.push(decl_row(sym, ir_fn_decl(IrFnDef { ret: callee_ret, cold: m.functions[row].function.cold, decl_attrs: attrs, ..ir_fn_head(abi, llvm_sret_ty(m, mut memo, abi.ret), sym, IrLinkage.Hidden, "", "") })))
+        let decl_link = if external_decls { IrLinkage.External } else { IrLinkage.Hidden }
+        rows.push(decl_row(sym, ir_fn_decl(IrFnDef { ret: callee_ret, cold: m.functions[row].function.cold, decl_attrs: attrs, ..ir_fn_head(abi, llvm_sret_ty(m, mut memo, abi.ret), sym, decl_link, "", "") })))
     }
 }
 

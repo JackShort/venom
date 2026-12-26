@@ -549,12 +549,13 @@ pub fn emit_with_sources_for_build_archived(
     cold_oracle: bool, nominal_labels: Map<blood.link.LayoutId, str>, move debug_labels: Vec<(blood.link.LayoutId, str)>, sanitizer: compiler.Sanitizer, knobs: blood.drive_core.BuildKnobs,
     move backing_objs: Option<str>, move std_archive: Option<StdArchiveRef>,
     fp_strict: compiler.FpStrictMode = compiler.FpStrictMode.Off,
-    fuel: bool = false
+    fuel: bool = false,
+    hot_swap: bool = false
 ) -> (DirectEmitResult, CcIdentity) needs { std.os.Libc } fails { EmitFault } {
     let t_probe = std.rt.monotonic_ns()
     let const_trap_none = prog.const_trap is blood.query.ConstTrap.None
     let cc = cc_identity_from_digest(emit_cc_digest_for_build(cc_path, prog.target, purpose, kind, sanitizer, knobs)?)
-    let eff_emitter = compiler.unit_emitter_id_fuel(compiler.unit_emitter_id_fp_strict(compiler.unit_emitter_id_sanitizer(emitter, sanitizer), fp_strict), fuel)
+    let eff_emitter = compiler.unit_emitter_id_hot_swap(compiler.unit_emitter_id_fuel(compiler.unit_emitter_id_fp_strict(compiler.unit_emitter_id_sanitizer(emitter, sanitizer), fp_strict), fuel), hot_swap)
     let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
     defer std.os.DirFd.close_quiet(move objs_fd)
     let t_scan = std.rt.monotonic_ns()
@@ -578,6 +579,7 @@ pub fn emit_with_sources_for_build_archived(
     inp.sanitizer = sanitizer
     inp.fp_strict = fp_strict
     inp.fuel = fuel
+    inp.hot_swap = hot_swap
     let std_archive_path: Option<str> = match std_archive {
         Option.Some(aref) => std_archive_try_apply_with_sources(mut plan, mut inp, aref, purpose, kind, const_trap_none, cc, sources)
         Option.None => Option<str>.None

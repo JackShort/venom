@@ -18,7 +18,7 @@ priv fn emit_unit_content_digest(u: blood.Unit) -> blood.Hash {
 priv enum ScanInlineClass { Plain, Always, Never, Cold }
 
 priv fn emit_scan_inline_class(f: compiler.BirFunction) -> ScanInlineClass {
-    if f.inline_never { ScanInlineClass.Never }
+    if f.inline_never || f.hot_swappable { ScanInlineClass.Never }
     else if f.always_inline { ScanInlineClass.Always }
     else if f.cold { ScanInlineClass.Cold }
     else { ScanInlineClass.Plain }

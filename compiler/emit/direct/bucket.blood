@@ -23,6 +23,7 @@ pub struct DirectBucketJob {
     sanitizer: compiler.Sanitizer = compiler.Sanitizer.None
     fp_strict: compiler.FpStrictMode = compiler.FpStrictMode.Off
     fuel: bool = false
+    hot_swap: bool = false
     optimized: bool = true
     /// Whether `PCLMULQDQ` twin specialization runs on this bucket (`.Disabled` for `-Os`/`-Oz`).
     pub clmul_mode: ClmulOptimizationMode = .Enabled
@@ -356,8 +357,9 @@ priv fn emit_direct_run_bucket_core(
     let sanitizer = job.sanitizer
     let fp_strict = job.fp_strict
     let fuel = job.fuel
+    let hot_swap = job.hot_swap
     let optimized = job.optimized
-    let clmul_opt: ClmulOptimizationMode = if optimized && !fuel { job.clmul_mode } else { .Disabled }
+    let clmul_opt: ClmulOptimizationMode = if optimized && !fuel && !hot_swap { job.clmul_mode } else { .Disabled }
     let sname = "shard_${job.bucket.label()}"
     let assembly = compiler.ShardAssembly {}
     let shared_seen = Map.new<str, str>()
@@ -366,6 +368,7 @@ priv fn emit_direct_run_bucket_core(
     for p in job.private_units { private_ids.insert(p); () }
     let nu = job.units.len()
     let ids: Vec<blood.link.UnitId> = Vec.with_capacity(nu)
+    let hs_fqns: Vec<str> = Vec.with_capacity(nu)
     let counted: Vec<bool> = Vec.with_capacity(nu)
     let arena_cones: Vec<bool> = Vec.with_capacity(nu)
     let frame_cones: Vec<bool> = Vec.with_capacity(nu)
@@ -377,6 +380,7 @@ priv fn emit_direct_run_bucket_core(
         if u.source is Option.Some(src) { unit_sources.insert(ui, src) }
         by_name.insert(u.fname, ui)
         ids.push(u.id)
+        hs_fqns.push(u.hot_swap_fqn.clone())
         counted.push(u.counted)
         arena_cones.push(u.uses_arena_cone)
         frame_cones.push(u.uses_frame_cone)
@@ -491,6 +495,13 @@ priv fn emit_direct_run_bucket_core(
                         Option.None => ""
                     }
                     uin.fuel = compiler.pe_ext_fuel_mode_for(true, self_lbl, self_src, uin.function.signal_safe)
+                }
+                if hot_swap {
+                    let raw_lbl: str = ctx.env.label_by_id.get_cloned(ids[idx]) ?? sym.clone()
+                    let self_lbl = if hs_fqns[idx].len() > 0 { hs_fqns[idx].clone() } else { hot_patch_norm_label(raw_lbl) }
+                    uin.hot_swap = true
+                    uin.hot_swap_name = self_lbl
+                    uin.internal_call_sites = 0u64
                 }
                 for li in 0..uin.leaves.len() {
                     if li < attached.len() {

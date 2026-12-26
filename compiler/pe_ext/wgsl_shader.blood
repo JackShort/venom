@@ -1,0 +1,1240 @@
+/// Venom Phase 5.1 — Single-Source Venom-to-WGSL Shader Compiler (`@shader`, `--emit wgsl`).
+///
+/// Compiles pure Venom `@shader(compute, workgroup: [X, Y, Z])`, `@shader(vertex)`,
+/// `@shader(fragment)`, and `@shader(helper)` functions (along with referenced `@pod`/`@gpu_layout`
+/// structs) directly to self-contained, spec-compliant WGSL while keeping every `@shader` function
+/// 100% natively executable on CPU under `--fp-strict`.
+///
+/// Fail-closed GPU validation rejects:
+/// - `f64`, `DVec2`, `DVec3`, `DVec4` types, literals, and conversions;
+/// - heap/dynamic/runtime types (`Vec`, `str`, `Map`, `Set`, `Box`, `buf`, `Option`, `Result`,
+///   `CowVec`, `CowArena`, function values, closures);
+/// - capabilities & effects (`needs`, `fails`, `provide`, `scope`, `fork`, `fail`, `try`, `catch`,
+///   `race`, `all`, `with_timeout`, host `std.sys`/`std.io`/`std.time`/`std.rand` calls);
+/// - direct and mutual recursion among `@shader` functions;
+/// - invalid `@builtin` names, zero workgroup dimensions, malformed `@group`/`@binding` pairs, or
+///   duplicate `(group, binding)` slots.
+namespace blood;
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WgslStage { Compute, Vertex, Fragment, Helper }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WgslBindingKind { Uniform, StorageRead, StorageReadWrite }
+
+pub struct WgslBindingInfo {
+    pub group: u32
+    pub binding: u32
+    pub name: str
+    pub wgsl_type: str
+    pub kind: WgslBindingKind
+}
+
+pub struct WgslEntryInfo {
+    pub name: str
+    pub fqn: str
+    pub stage: WgslStage
+    pub workgroup: [u32; 3]
+}
+
+pub struct WgslOutput {
+    pub wgsl: str
+    pub entries: Vec<WgslEntryInfo>
+    pub bindings: Vec<WgslBindingInfo>
+    pub structs: Vec<str>
+    pub helpers: Vec<str>
+}
+
+pub struct WgslError {
+    pub file: str
+    pub item: str
+    pub message: str
+}
+
+priv struct WgslParsedStruct {
+    file: str
+    fqn: str
+    name: str
+    tree: Surface
+    item_idx: u64
+    fields: Vec<SurfaceField>
+}
+
+priv struct WgslParsedFn {
+    file: str
+    fqn: str
+    name: str
+    ns: str
+    stage: WgslStage
+    workgroup: [u32; 3]
+    tree: Surface
+    item_idx: u64
+    params: Vec<SurfaceParam>
+    ret: Option<SurfaceTyId>
+    body: SurfaceExprId
+}
+
+priv struct WgslParamAttr {
+    builtin: Option<str> = Option.None
+    location: Option<u32> = Option.None
+    group: Option<u32> = Option.None
+    binding: Option<u32> = Option.None
+}
+
+priv struct WgslUnitCtx {
+    structs_by_name: Map<str, u64>
+    structs: Vec<WgslParsedStruct>
+    fns_by_name: Map<str, u64>
+    fns: Vec<WgslParsedFn>
+    needed_structs: Vec<u64>
+    needed_struct_set: Set<u64>
+    needed_helpers: Vec<u64>
+    needed_helper_set: Set<u64>
+    bindings: Vec<WgslBindingInfo>
+    binding_keys: Map<u64, str>
+}
+
+priv fn wgsl_err(file: str, item: str, message: str) -> WgslError {
+    WgslError { file: file.clone(), item: item.clone(), message: message.clone() }
+}
+
+priv fn wgsl_last_seg(path: str) -> str {
+    let dot: Option<u64> = try { Option.Some(std.text.rfind(path, ".")?) } catch { std.NotFound { .. } => Option.None }
+    match dot {
+        Option.Some(pos) => path[(pos + 1u64)..path.len()].clone()
+        Option.None => path.clone()
+    }
+}
+
+priv fn wgsl_parse_u32_lit(tree: Surface, eid: SurfaceExprId) -> Option<u32> {
+    if eid.index() >= tree.exprs.len() { return Option.None }
+    let SurfaceExprKind.Lit { spelling } = tree.exprs[eid.index()].kind else { return Option.None }
+    let clean = wgsl_strip_num_suffix(spelling)
+    let v: u64 = 0u64
+    if clean.len() == 0 { return Option.None }
+    for i in 0..clean.len() {
+        let ch = clean.byte(i)
+        if ch == '_' { continue }
+        if ch < '0' || ch > '9' { return Option.None }
+        v = v * 10u64 + (ch - '0').to_u64()
+        if v > 4294967295u64 { return Option.None }
+    }
+    Option.Some(v.to_u32())
+}
+
+priv fn wgsl_strip_num_suffix(s: str) -> str {
+    let end = s.len()
+    for suf in ["u32", "i32", "u64", "i64", "f32", "f64", "u16", "i16", "u8", "i8"] {
+        if s.ends_with(suf) && s.len() > suf.len() {
+            return s[0u64..(s.len() - suf.len())].clone()
+        }
+    }
+    s[0u64..end].clone()
+}
+
+priv fn wgsl_valid_builtin(name: str) -> bool {
+    name == "global_invocation_id"
+        || name == "local_invocation_id"
+        || name == "workgroup_id"
+        || name == "local_invocation_index"
+        || name == "num_workgroups"
+        || name == "vertex_index"
+        || name == "instance_index"
+        || name == "position"
+        || name == "front_facing"
+        || name == "frag_depth"
+        || name == "sample_index"
+        || name == "sample_mask"
+}
+
+priv fn wgsl_parse_shader_attr(file: str, item: str, tree: Surface, a: SurfaceAttr) -> (WgslStage, [u32; 3]) fails { WgslError } {
+    if a.args.len() == 0 || a.args[0].key != "" || a.args[0].value.index() >= tree.exprs.len() {
+        fail wgsl_err(file, item, "@shader requires a stage: compute, vertex, fragment, or helper")
+    }
+    let stage_word = match tree.exprs[a.args[0].value.index()].kind {
+        SurfaceExprKind.Path { name } => name
+        _ => fail wgsl_err(file, item, "@shader stage must be compute, vertex, fragment, or helper")
+    }
+    let wg: [u32; 3] = [1u32, 1u32, 1u32]
+    let stage = match stage_word {
+        "compute" => {
+            if a.args.len() >= 2 {
+                let arg = a.args[1]
+                if arg.key != "workgroup" && arg.key != "workgroup_size" {
+                    fail wgsl_err(file, item, "@shader(compute, ...) expects `workgroup: [X, Y, Z]`")
+                }
+                if arg.value.index() >= tree.exprs.len() {
+                    fail wgsl_err(file, item, "malformed workgroup expression in @shader(compute)")
+                }
+                match tree.exprs[arg.value.index()].kind {
+                    SurfaceExprKind.List { items } => {
+                        if items.len() == 0 || items.len() > 3 {
+                            fail wgsl_err(file, item, "@shader(compute) workgroup must have 1 to 3 positive integer dimensions")
+                        }
+                        for d in 0..items.len() {
+                            let val = wgsl_parse_u32_lit(tree, items[d]) ?? fail wgsl_err(file, item, "@shader(compute) workgroup dimension must be a positive integer literal")
+                            if val == 0u32 { fail wgsl_err(file, item, "@shader(compute) workgroup dimension must be > 0") }
+                            wg[d] = val
+                        }
+                    }
+                    _ => fail wgsl_err(file, item, "@shader(compute) workgroup expects a list `[X, Y, Z]`")
+                }
+            }
+            WgslStage.Compute
+        }
+        "vertex" => WgslStage.Vertex
+        "fragment" => WgslStage.Fragment
+        "helper" => WgslStage.Helper
+        _ => fail wgsl_err(file, item, "unknown @shader stage `$stage_word`")
+    }
+    (stage, wg)
+}
+
+priv fn wgsl_parse_param_attrs(file: str, item: str, tree: Surface, attrs: Vec<SurfaceAttr>) -> WgslParamAttr fails { WgslError } {
+    let out = WgslParamAttr {}
+    for a in attrs {
+        match a.path {
+            "builtin" => {
+                if a.args.len() != 1 || a.args[0].value.index() >= tree.exprs.len() {
+                    fail wgsl_err(file, item, "@builtin expects one WGSL builtin identifier")
+                }
+                let bname = match tree.exprs[a.args[0].value.index()].kind {
+                    SurfaceExprKind.Path { name } => name.clone()
+                    _ => fail wgsl_err(file, item, "@builtin expects an identifier like `global_invocation_id` or `position`")
+                }
+                if !wgsl_valid_builtin(bname) {
+                    fail wgsl_err(file, item, "unsupported WGSL @builtin(`$bname`)")
+                }
+                out.builtin = Option.Some(bname)
+            }
+            "location" => {
+                if a.args.len() != 1 { fail wgsl_err(file, item, "@location expects one non-negative integer") }
+                let loc = wgsl_parse_u32_lit(tree, a.args[0].value) ?? fail wgsl_err(file, item, "@location expects a non-negative integer literal")
+                out.location = Option.Some(loc)
+            }
+            "group" => {
+                if a.args.len() != 1 { fail wgsl_err(file, item, "@group expects one non-negative integer") }
+                let grp = wgsl_parse_u32_lit(tree, a.args[0].value) ?? fail wgsl_err(file, item, "@group expects a non-negative integer literal")
+                out.group = Option.Some(grp)
+            }
+            "binding" => {
+                if a.args.len() != 1 { fail wgsl_err(file, item, "@binding expects one non-negative integer") }
+                let bnd = wgsl_parse_u32_lit(tree, a.args[0].value) ?? fail wgsl_err(file, item, "@binding expects a non-negative integer literal")
+                out.binding = Option.Some(bnd)
+            }
+            _ => ()
+        }
+    }
+    if (out.group is Option.Some && out.binding is Option.None) || (out.group is Option.None && out.binding is Option.Some) {
+        fail wgsl_err(file, item, "@group and @binding must be specified together on a @shader resource parameter")
+    }
+    out
+}
+
+/// Reject GPU-disallowed type names (`f64`, `DVec*`, heap collections, `Option`/`Result`, etc.)
+/// and convert valid Venom types to WGSL type spellings while transitively marking struct deps.
+priv fn wgsl_lower_type(
+    mut ctx: WgslUnitCtx,
+    file: str,
+    item: str,
+    tree: Surface,
+    tid: SurfaceTyId,
+    allow_runtime_array: bool,
+) -> str fails { WgslError } {
+    if tid.index() >= tree.types.len() {
+        fail wgsl_err(file, item, "malformed type reference in @shader")
+    }
+    match tree.types[tid.index()].kind {
+        SurfaceTypeKind.Unit => "void"
+        SurfaceTypeKind.Path { name, args } => {
+            let short = wgsl_last_seg(name)
+            // Fail-closed rejection of 64-bit floats and heap/dynamic types!
+            if short == "f64" || short == "DVec2" || short == "DVec3" || short == "DVec4" {
+                fail wgsl_err(file, item, "`$name` is disallowed inside @shader (WGSL does not support f64 / double-precision types; use f32 / Vec2 / Vec3 / Vec4)")
+            }
+            if short == "Vec" || short == "str" || short == "String" || short == "Map" || short == "Set"
+                || short == "Box" || short == "Option" || short == "Result" || short == "CowVec" || short == "CowArena"
+                || short == "Bytes" || short == "Arena"
+            {
+                fail wgsl_err(file, item, "heap/runtime type `$name` is disallowed inside @shader")
+            }
+            if short == "u64" || short == "i64" || short == "u8" || short == "i8" || short == "u16" || short == "i16" || short == "char" {
+                fail wgsl_err(file, item, "scalar `$name` is disallowed in WGSL @shader (use f32, i32, u32, or bool)")
+            }
+            if args.len() > 0 {
+                fail wgsl_err(file, item, "generic type `$name<...>` is not supported in WGSL @shader")
+            }
+            match short {
+                "f32" => "f32"
+                "i32" => "i32"
+                "u32" => "u32"
+                "bool" => "bool"
+                "Vec2" => "vec2<f32>"
+                "Vec3" | "Vec3A" => "vec3<f32>"
+                "Vec4" | "Color" => "vec4<f32>"
+                "UVec2" => "vec2<u32>"
+                "UVec3" => "vec3<u32>"
+                "UVec4" => "vec4<u32>"
+                "IVec2" => "vec2<i32>"
+                "IVec3" => "vec3<i32>"
+                "IVec4" => "vec4<i32>"
+                "Mat3" => "mat3x3<f32>"
+                "Mat4" => "mat4x4<f32>"
+                _ => {
+                    let sidx_opt = match ctx.structs_by_name.lookup(name) {
+                        Option.Some(v) => Option.Some(v)
+                        Option.None => ctx.structs_by_name.lookup(short)
+                    }
+                    let Option.Some(sidx) = sidx_opt else {
+                        fail wgsl_err(file, item, "unknown or unsupported GPU type `$name` in @shader")
+                    }
+                    wgsl_require_struct(mut ctx, sidx)?
+                    ctx.structs[sidx].name.clone()
+                }
+            }
+        }
+        SurfaceTypeKind.Array { elem, len } => {
+            let et = wgsl_lower_type(mut ctx, file, item, tree, elem, false)?
+            "array<$et, $len>"
+        }
+        SurfaceTypeKind.Slice { elem } => {
+            if !allow_runtime_array {
+                fail wgsl_err(file, item, "unsized slice `[T]` is only valid as a `@group/@binding` storage buffer parameter in @shader")
+            }
+            let et = wgsl_lower_type(mut ctx, file, item, tree, elem, false)?
+            "array<$et>"
+        }
+        SurfaceTypeKind.Simd { lane, width } => {
+            let lstr = match lane {
+                std.meta.Scalar.F32 => "f32"
+                std.meta.Scalar.I32 => "i32"
+                std.meta.Scalar.U32 => "u32"
+                std.meta.Scalar.F64 => fail wgsl_err(file, item, "simd<f64, ...> is disallowed inside @shader (f64 unsupported in WGSL)")
+                _ => fail wgsl_err(file, item, "unsupported SIMD lane type in @shader (use f32, i32, or u32)")
+            }
+            if width == 2u32 || width == 3u32 || width == 4u32 {
+                "vec$width<$lstr>"
+            } else {
+                "array<$lstr, $width>"
+            }
+        }
+        SurfaceTypeKind.Buf { .. } => fail wgsl_err(file, item, "heap buffer `buf<T>` is disallowed inside @shader")
+        SurfaceTypeKind.Fn { .. } | SurfaceTypeKind.Closure { .. } => fail wgsl_err(file, item, "function/closure types are disallowed inside @shader")
+        SurfaceTypeKind.Tuple { .. } => fail wgsl_err(file, item, "tuple types are not supported in WGSL @shader; use a @pod struct")
+        SurfaceTypeKind.View { elem } => wgsl_lower_type(mut ctx, file, item, tree, elem, allow_runtime_array)?
+        _ => fail wgsl_err(file, item, "unsupported type construct in @shader")
+    }
+}
+
+priv fn wgsl_require_struct(mut ctx: WgslUnitCtx, sidx: u64) fails { WgslError } {
+    if ctx.needed_struct_set.contains(sidx) { return }
+    let _ = ctx.needed_struct_set.insert(sidx)
+    let st = ctx.structs[sidx]
+    for f in st.fields {
+        let _ = wgsl_lower_type(mut ctx, st.file, st.name, st.tree, f.ty, false)?
+    }
+    ctx.needed_structs.push(sidx)
+}
+
+/// Scan an expression tree to find which local variables are ever reassigned (so WGSL emits `var`
+/// for reassigned locals and `let` for immutable bindings) AND collect called helper functions.
+priv fn wgsl_scan_expr(
+    tree: Surface,
+    eid: SurfaceExprId,
+    mut assigned: Set<str>,
+    mut called: Vec<str>,
+) {
+    if eid.index() >= tree.exprs.len() { return }
+    match tree.exprs[eid.index()].kind {
+        SurfaceExprKind.Assign { place, value } => {
+            if place.index() < tree.exprs.len() {
+                wgsl_mark_root_assigned(tree, place, mut assigned)
+            }
+            wgsl_scan_expr(tree, place, mut assigned, mut called)
+            wgsl_scan_expr(tree, value, mut assigned, mut called)
+        }
+        SurfaceExprKind.Unary { operand, .. } => wgsl_scan_expr(tree, operand, mut assigned, mut called)
+        SurfaceExprKind.Binary { lhs, rhs, .. } => {
+            wgsl_scan_expr(tree, lhs, mut assigned, mut called)
+            wgsl_scan_expr(tree, rhs, mut assigned, mut called)
+        }
+        SurfaceExprKind.Field { base, .. } => wgsl_scan_expr(tree, base, mut assigned, mut called)
+        SurfaceExprKind.Index { base, index } => {
+            wgsl_scan_expr(tree, base, mut assigned, mut called)
+            wgsl_scan_expr(tree, index, mut assigned, mut called)
+        }
+        SurfaceExprKind.Call { callee, args, .. } => {
+            if callee.index() < tree.exprs.len() {
+                if tree.exprs[callee.index()].kind is SurfaceExprKind.Path { name } {
+                    called.push(name.clone())
+                }
+            }
+            wgsl_scan_expr(tree, callee, mut assigned, mut called)
+            for a in args { wgsl_scan_expr(tree, a.value, mut assigned, mut called) }
+        }
+        SurfaceExprKind.DotCall { recv, args, .. } => {
+            wgsl_scan_expr(tree, recv, mut assigned, mut called)
+            for a in args { wgsl_scan_expr(tree, a.value, mut assigned, mut called) }
+        }
+        SurfaceExprKind.Construct { head, fields, update } => {
+            wgsl_scan_expr(tree, head, mut assigned, mut called)
+            for f in fields { wgsl_scan_expr(tree, f.value, mut assigned, mut called) }
+            if update is Option.Some(u) { wgsl_scan_expr(tree, u, mut assigned, mut called) }
+        }
+        SurfaceExprKind.Let { value, body, .. } => {
+            wgsl_scan_expr(tree, value, mut assigned, mut called)
+            wgsl_scan_expr(tree, body, mut assigned, mut called)
+        }
+        SurfaceExprKind.Block { stmts, tail } => {
+            for s in stmts { wgsl_scan_expr(tree, s, mut assigned, mut called) }
+            if tail is Option.Some(t) { wgsl_scan_expr(tree, t, mut assigned, mut called) }
+        }
+        SurfaceExprKind.If { cond, then_branch, else_branch } => {
+            wgsl_scan_expr(tree, cond, mut assigned, mut called)
+            wgsl_scan_expr(tree, then_branch, mut assigned, mut called)
+            if else_branch is Option.Some(eb) { wgsl_scan_expr(tree, eb, mut assigned, mut called) }
+        }
+        SurfaceExprKind.For { start, end, body, .. } => {
+            wgsl_scan_expr(tree, start, mut assigned, mut called)
+            if end is Option.Some(e) { wgsl_scan_expr(tree, e, mut assigned, mut called) }
+            wgsl_scan_expr(tree, body, mut assigned, mut called)
+        }
+        SurfaceExprKind.While { cond, body } => {
+            wgsl_scan_expr(tree, cond, mut assigned, mut called)
+            wgsl_scan_expr(tree, body, mut assigned, mut called)
+        }
+        SurfaceExprKind.TailLoop { init, body } => {
+            for ini in init { wgsl_scan_expr(tree, ini.value, mut assigned, mut called) }
+            wgsl_scan_expr(tree, body, mut assigned, mut called)
+        }
+        SurfaceExprKind.Return { value } => if value is Option.Some(v) { wgsl_scan_expr(tree, v, mut assigned, mut called) }
+        SurfaceExprKind.List { items } => for it in items { wgsl_scan_expr(tree, it, mut assigned, mut called) }
+        SurfaceExprKind.Repeat { value, .. } => wgsl_scan_expr(tree, value, mut assigned, mut called)
+        SurfaceExprKind.Move { value } => wgsl_scan_expr(tree, value, mut assigned, mut called)
+        _ => ()
+    }
+}
+
+priv fn wgsl_mark_root_assigned(tree: Surface, place: SurfaceExprId, mut assigned: Set<str>) {
+    if place.index() >= tree.exprs.len() { return }
+    match tree.exprs[place.index()].kind {
+        SurfaceExprKind.Path { name } => { let _ = assigned.insert(name.clone()) }
+        SurfaceExprKind.Field { base, .. } => wgsl_mark_root_assigned(tree, base, mut assigned)
+        SurfaceExprKind.Index { base, .. } => wgsl_mark_root_assigned(tree, base, mut assigned)
+        _ => ()
+    }
+}
+
+priv fn wgsl_is_disallowed_call_path(name: str) -> bool {
+    name.starts_with("std.sys.") || name.starts_with("std.io.") || name.starts_with("std.time.")
+        || name.starts_with("std.rand.") || name.starts_with("std.fs.") || name.starts_with("std.net.")
+        || name.starts_with("std.tasks.") || name.starts_with("std.sync.") || name.starts_with("std.cow.")
+        || name.starts_with("std.hot_swap.") || name == "println" || name == "print" || name == "eprintln"
+}
+
+priv fn wgsl_lit_str(file: str, item: str, spelling: str) -> str fails { WgslError } {
+    if spelling == "true" || spelling == "false" { return spelling.clone() }
+    if spelling.starts_with("\"") || spelling.starts_with("'") {
+        fail wgsl_err(file, item, "string/char literal `$spelling` is disallowed inside @shader")
+    }
+    if spelling.ends_with("f64") {
+        fail wgsl_err(file, item, "f64 literal `$spelling` is disallowed inside @shader (use f32)")
+    }
+    if spelling.ends_with("u64") || spelling.ends_with("i64") {
+        fail wgsl_err(file, item, "64-bit integer literal `$spelling` is disallowed inside @shader (use u32 or i32)")
+    }
+    let clean = std.text.replace(spelling, "_", "")
+    if clean.ends_with("f32") {
+        return clean[0u64..(clean.len() - 3u64)].clone()
+    }
+    if clean.ends_with("u32") {
+        return "${clean[0u64..(clean.len() - 3u64)]}u"
+    }
+    if clean.ends_with("i32") {
+        return "${clean[0u64..(clean.len() - 3u64)]}i"
+    }
+    clean
+}
+
+priv fn wgsl_binop_str(op: std.meta.BinOp) -> str {
+    match op {
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Rem => "%"
+        .Eq => "=="
+        .Ne => "!="
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .And => "&&"
+        .Or => "||"
+        .BitAnd => "&"
+        .BitOr => "|"
+        .BitXor => "^"
+        .Shl => "<<"
+        .Shr => ">>"
+    }
+}
+
+priv fn wgsl_unop_str(op: std.meta.UnOp) -> str {
+    match op {
+        .Neg => "-"
+        .Not => "!"
+        .BitNot => "~"
+    }
+}
+
+/// Lower a Venom qualified constant like `Vec3.ZERO`, `Vec3.UP`, `Mat4.IDENTITY` to a WGSL value.
+priv fn wgsl_const_expr(path: str) -> Option<str> {
+    match path {
+        "Vec2.ZERO" => Option.Some("vec2<f32>(0.0, 0.0)")
+        "Vec2.ONE" => Option.Some("vec2<f32>(1.0, 1.0)")
+        "Vec2.X" => Option.Some("vec2<f32>(1.0, 0.0)")
+        "Vec2.Y" => Option.Some("vec2<f32>(0.0, 1.0)")
+        "Vec3.ZERO" | "Vec3A.ZERO" => Option.Some("vec3<f32>(0.0, 0.0, 0.0)")
+        "Vec3.ONE" | "Vec3A.ONE" => Option.Some("vec3<f32>(1.0, 1.0, 1.0)")
+        "Vec3.X" | "Vec3A.X" | "Vec3.RIGHT" | "Vec3A.RIGHT" => Option.Some("vec3<f32>(1.0, 0.0, 0.0)")
+        "Vec3.Y" | "Vec3A.Y" | "Vec3.UP" | "Vec3A.UP" => Option.Some("vec3<f32>(0.0, 1.0, 0.0)")
+        "Vec3.DOWN" | "Vec3A.DOWN" => Option.Some("vec3<f32>(0.0, -1.0, 0.0)")
+        "Vec3.Z" | "Vec3A.Z" => Option.Some("vec3<f32>(0.0, 0.0, 1.0)")
+        "Vec3.FORWARD" | "Vec3A.FORWARD" => Option.Some("vec3<f32>(0.0, 0.0, -1.0)")
+        "Vec4.ZERO" | "Color.TRANSPARENT" => Option.Some("vec4<f32>(0.0, 0.0, 0.0, 0.0)")
+        "Vec4.ONE" | "Color.WHITE" => Option.Some("vec4<f32>(1.0, 1.0, 1.0, 1.0)")
+        "Color.BLACK" => Option.Some("vec4<f32>(0.0, 0.0, 0.0, 1.0)")
+        "UVec2.ZERO" => Option.Some("vec2<u32>(0u, 0u)")
+        "UVec2.ONE" => Option.Some("vec2<u32>(1u, 1u)")
+        "UVec3.ZERO" => Option.Some("vec3<u32>(0u, 0u, 0u)")
+        "UVec3.ONE" => Option.Some("vec3<u32>(1u, 1u, 1u)")
+        "UVec4.ZERO" => Option.Some("vec4<u32>(0u, 0u, 0u, 0u)")
+        "UVec4.ONE" => Option.Some("vec4<u32>(1u, 1u, 1u, 1u)")
+        "IVec2.ZERO" => Option.Some("vec2<i32>(0i, 0i)")
+        "IVec2.ONE" => Option.Some("vec2<i32>(1i, 1i)")
+        "IVec3.ZERO" => Option.Some("vec3<i32>(0i, 0i, 0i)")
+        "IVec3.ONE" => Option.Some("vec3<i32>(1i, 1i, 1i)")
+        "IVec4.ZERO" => Option.Some("vec4<i32>(0i, 0i, 0i, 0i)")
+        "IVec4.ONE" => Option.Some("vec4<i32>(1i, 1i, 1i, 1i)")
+        "std.math.PI_F32" | "PI_F32" => Option.Some("3.14159265f")
+        "std.math.TAU_F32" | "TAU_F32" => Option.Some("6.28318531f")
+        _ => Option.None
+    }
+}
+
+/// Map a Venom GPU math function name to its canonical WGSL builtin spelling.
+priv fn wgsl_builtin_fn_name(raw: str) -> Option<str> {
+    let short = wgsl_last_seg(raw)
+    match short {
+        "sin" | "sin_f32" => Option.Some("sin")
+        "cos" | "cos_f32" => Option.Some("cos")
+        "tan" | "tan_f32" => Option.Some("tan")
+        "asin" | "asin_f32" => Option.Some("asin")
+        "acos" | "acos_f32" => Option.Some("acos")
+        "atan" | "atan_f32" => Option.Some("atan")
+        "atan2" | "atan2_f32" => Option.Some("atan2")
+        "sqrt" | "sqrt_f32" => Option.Some("sqrt")
+        "abs" | "abs_f32" => Option.Some("abs")
+        "min" | "min_f32" => Option.Some("min")
+        "max" | "max_f32" => Option.Some("max")
+        "floor" | "floor_f32" => Option.Some("floor")
+        "ceil" | "ceil_f32" => Option.Some("ceil")
+        "round" | "round_f32" => Option.Some("round")
+        "fract" => Option.Some("fract")
+        "pow" | "pow_f32" => Option.Some("pow")
+        "exp" | "exp_f32" => Option.Some("exp")
+        "exp2" | "exp2_f32" => Option.Some("exp2")
+        "log" | "ln_f32" | "log_f32" => Option.Some("log")
+        "log2" | "log2_f32" => Option.Some("log2")
+        "clamp" | "clamp_f32" => Option.Some("clamp")
+        "saturate" => Option.Some("saturate")
+        "lerp" | "mix" | "mix_vec2" | "mix_vec3" | "mix_vec4" => Option.Some("mix")
+        "smoothstep" => Option.Some("smoothstep")
+        "step" => Option.Some("step")
+        "select" | "select_f32" | "select_vec3" | "select_vec4" => Option.Some("select")
+        "dot" => Option.Some("dot")
+        "cross" => Option.Some("cross")
+        "normalize" | "normalize_or_zero" => Option.Some("normalize")
+        "length" => Option.Some("length")
+        "distance" => Option.Some("distance")
+        "reflect" => Option.Some("reflect")
+        "refract" => Option.Some("refract")
+        "sign" => Option.Some("sign")
+        "fma" => Option.Some("fma")
+        _ => Option.None
+    }
+}
+
+/// Map `Vec3.new`, `Color.rgba`, `UVec3.splat`, etc. to WGSL vector constructor spellings.
+priv fn wgsl_vec_ctor(recv_name: str, member: str, arg_strs: Vec<str>) -> Option<str> {
+    let short = wgsl_last_seg(recv_name)
+    let wty = match short {
+        "Vec2" => "vec2<f32>"
+        "Vec3" | "Vec3A" => "vec3<f32>"
+        "Vec4" | "Color" => "vec4<f32>"
+        "UVec2" => "vec2<u32>"
+        "UVec3" => "vec3<u32>"
+        "UVec4" => "vec4<u32>"
+        "IVec2" => "vec2<i32>"
+        "IVec3" => "vec3<i32>"
+        "IVec4" => "vec4<i32>"
+        "Mat3" => "mat3x3<f32>"
+        "Mat4" => "mat4x4<f32>"
+        _ => return Option.None
+    }
+    match member {
+        "new" | "splat" | "rgba" | "from_cols" => Option.Some("$wty(${std.text.join(arg_strs, ", ")})")
+        "rgb" if short == "Color" && arg_strs.len() == 3u64 => Option.Some("vec4<f32>(${arg_strs[0]}, ${arg_strs[1]}, ${arg_strs[2]}, 1.0)")
+        "extend" if short == "Vec3" && arg_strs.len() == 1u64 => Option.None
+        "dot" if arg_strs.len() == 2u64 => Option.Some("dot(${arg_strs[0]}, ${arg_strs[1]})")
+        "cross" if arg_strs.len() == 2u64 => Option.Some("cross(${arg_strs[0]}, ${arg_strs[1]})")
+        "lerp" if arg_strs.len() == 3u64 => Option.Some("mix(${arg_strs[0]}, ${arg_strs[1]}, ${arg_strs[2]})")
+        _ => Option.None
+    }
+}
+
+priv fn wgsl_indent(depth: u32) -> str {
+    let out = ""
+    let i: u32 = 0u32
+    while i < depth { out.push("    "); i += 1u32 }
+    out
+}
+
+/// Emit a pure WGSL value expression.
+/// Flatten `Path("a")` or `Field(Field(Path("a"), "b"), "c")` into `"a.b.c"`.
+priv fn wgsl_dotted_path(tree: Surface, eid: SurfaceExprId) -> Option<str> {
+    if eid.index() >= tree.exprs.len() { return Option.None }
+    match tree.exprs[eid.index()].kind {
+        SurfaceExprKind.Path { name } => Option.Some(name.clone())
+        SurfaceExprKind.Field { base, name } => {
+            let b = wgsl_dotted_path(tree, base)?
+            Option.Some("$b.$name")
+        }
+        _ => Option.None
+    }
+}
+
+priv fn wgsl_emit_expr(
+    mut ctx: WgslUnitCtx,
+    file: str,
+    item: str,
+    tree: Surface,
+    eid: SurfaceExprId,
+    storage_params: Set<str>,
+) -> str fails { WgslError } {
+    if eid.index() >= tree.exprs.len() {
+        fail wgsl_err(file, item, "malformed expression in @shader")
+    }
+    match tree.exprs[eid.index()].kind {
+        SurfaceExprKind.Lit { spelling } => wgsl_lit_str(file, item, spelling)?
+        SurfaceExprKind.Path { name } => {
+            if name.starts_with("DVec") || name == "f64" {
+                fail wgsl_err(file, item, "`$name` is disallowed inside @shader (f64 unsupported in WGSL)")
+            }
+            if wgsl_const_expr(name) is Option.Some(c) { return c }
+            name.clone()
+        }
+        SurfaceExprKind.Unary { op, operand } => {
+            let inner = wgsl_emit_expr(mut ctx, file, item, tree, operand, storage_params)?
+            "(${wgsl_unop_str(op)}$inner)"
+        }
+        SurfaceExprKind.Binary { op, lhs, rhs } => {
+            let ls = wgsl_emit_expr(mut ctx, file, item, tree, lhs, storage_params)?
+            let rs = wgsl_emit_expr(mut ctx, file, item, tree, rhs, storage_params)?
+            "($ls ${wgsl_binop_str(op)} $rs)"
+        }
+        SurfaceExprKind.Field { base, name } => {
+            // Check qualified constant like `Vec3.UP`, `Color.WHITE`, `std.math.PI_F32`
+            if wgsl_dotted_path(tree, base) is Option.Some(bname) {
+                let qual = "$bname.$name"
+                if wgsl_const_expr(qual) is Option.Some(c) { return c }
+            }
+            let bs = wgsl_emit_expr(mut ctx, file, item, tree, base, storage_params)?
+            if name == "len" && storage_params.contains(bs) {
+                return "arrayLength(&$bs)"
+            }
+            "$bs.$name"
+        }
+        SurfaceExprKind.Index { base, index } => {
+            let bs = wgsl_emit_expr(mut ctx, file, item, tree, base, storage_params)?
+            let is_ = wgsl_emit_expr(mut ctx, file, item, tree, index, storage_params)?
+            "$bs[$is_]"
+        }
+        SurfaceExprKind.Call { callee, args, .. } => {
+            let arg_strs: Vec<str> = []
+            for a in args {
+                arg_strs.push(wgsl_emit_expr(mut ctx, file, item, tree, a.value, storage_params)?)
+            }
+            if callee.index() < tree.exprs.len() {
+                match tree.exprs[callee.index()].kind {
+                    SurfaceExprKind.Path { name } => {
+                        if wgsl_is_disallowed_call_path(name) {
+                            fail wgsl_err(file, item, "host/effectful call `$name` is disallowed inside @shader")
+                        }
+                        if name.contains("f64") || name.starts_with("DVec") {
+                            fail wgsl_err(file, item, "64-bit float call `$name` is disallowed inside @shader")
+                        }
+                        // Check `Type.method(...)` written as dotted Path
+                        let dot: Option<u64> = try { Option.Some(std.text.rfind(name, ".")?) } catch { std.NotFound { .. } => Option.None }
+                        if dot is Option.Some(dp) {
+                            let lhs_p = name[0u64..dp]
+                            let rhs_p = name[(dp + 1u64)..name.len()]
+                            if wgsl_vec_ctor(lhs_p, rhs_p, arg_strs) is Option.Some(vc) { return vc }
+                        }
+                        if wgsl_builtin_fn_name(name) is Option.Some(bn) {
+                            return "$bn(${std.text.join(arg_strs, ", ")})"
+                        }
+                        let short = wgsl_last_seg(name)
+                        if ctx.fns_by_name.contains(name) || ctx.fns_by_name.contains(short) {
+                            return "$short(${std.text.join(arg_strs, ", ")})"
+                        }
+                        fail wgsl_err(file, item, "call to `$name` is neither a WGSL builtin nor a `@shader(helper)` function")
+                    }
+                    SurfaceExprKind.Field { base, name: member } => {
+                        if base.index() < tree.exprs.len() {
+                            if tree.exprs[base.index()].kind is SurfaceExprKind.Path { name: rname } {
+                                if wgsl_vec_ctor(rname, member, arg_strs) is Option.Some(vc) { return vc }
+                                let full = "$rname.$member"
+                                if wgsl_is_disallowed_call_path(full) {
+                                    fail wgsl_err(file, item, "host/effectful call `$full` is disallowed inside @shader")
+                                }
+                                if wgsl_builtin_fn_name(full) is Option.Some(bn) {
+                                    return "$bn(${std.text.join(arg_strs, ", ")})"
+                                }
+                            }
+                        }
+                        let cs = wgsl_emit_expr(mut ctx, file, item, tree, callee, storage_params)?
+                        "$cs(${std.text.join(arg_strs, ", ")})"
+                    }
+                    _ => fail wgsl_err(file, item, "indirect function calls are disallowed inside @shader")
+                }
+            } else {
+                fail wgsl_err(file, item, "malformed call in @shader")
+            }
+        }
+        SurfaceExprKind.DotCall { recv, member, args, .. } => {
+            let arg_strs: Vec<str> = []
+            for a in args {
+                arg_strs.push(wgsl_emit_expr(mut ctx, file, item, tree, a.value, storage_params)?)
+            }
+            // Static constructor `Vec3.new(x, y, z)` / `Color.rgba(...)` / `std.shader.sin(x)`
+            if wgsl_dotted_path(tree, recv) is Option.Some(rname) {
+                if rname.starts_with("DVec") {
+                    fail wgsl_err(file, item, "`$rname.$member` is disallowed inside @shader (f64 unsupported in WGSL)")
+                }
+                if rname == "Vec" || rname == "Map" || rname == "Set" || rname == "Box" || rname == "CowVec" || rname == "CowArena" {
+                    fail wgsl_err(file, item, "heap container `$rname.$member` is disallowed inside @shader")
+                }
+                if wgsl_vec_ctor(rname, member, arg_strs) is Option.Some(vc) { return vc }
+                let full = "$rname.$member"
+                if wgsl_is_disallowed_call_path(full) {
+                    fail wgsl_err(file, item, "host/effectful call `$full` is disallowed inside @shader")
+                }
+                if rname.starts_with("std.") {
+                    if wgsl_builtin_fn_name(member) is Option.Some(bn) {
+                        return "$bn(${std.text.join(arg_strs, ", ")})"
+                    }
+                }
+                if ctx.fns_by_name.contains(full) {
+                    let fidx = ctx.fns_by_name.lookup(full) ?? 0u64
+                    return "${ctx.fns[fidx].name}(${std.text.join(arg_strs, ", ")})"
+                }
+            }
+            let rs = wgsl_emit_expr(mut ctx, file, item, tree, recv, storage_params)?
+            match member {
+                "to_f32" => "f32($rs)"
+                "to_u32" => "u32($rs)"
+                "to_i32" => "i32($rs)"
+                "to_f64" | "to_u64" | "to_i64" => fail wgsl_err(file, item, "`.$member()` is disallowed inside @shader (64-bit scalars unsupported in WGSL)")
+                "x" | "y" | "z" | "w" | "r" | "g" | "b" | "a" if arg_strs.len() == 0u64 => "$rs.$member"
+                "len" if arg_strs.len() == 0u64 && storage_params.contains(rs) => "arrayLength(&$rs)"
+                "dot" if arg_strs.len() == 1u64 => "dot($rs, ${arg_strs[0]})"
+                "cross" if arg_strs.len() == 1u64 => "cross($rs, ${arg_strs[0]})"
+                "length" if arg_strs.len() == 0u64 => "length($rs)"
+                "length_sq" if arg_strs.len() == 0u64 => "dot($rs, $rs)"
+                "normalize" | "normalize_or_zero" if arg_strs.len() == 0u64 => "normalize($rs)"
+                "lerp" if arg_strs.len() == 2u64 => "mix($rs, ${arg_strs[0]}, ${arg_strs[1]})"
+                "clamp" if arg_strs.len() == 2u64 => "clamp($rs, ${arg_strs[0]}, ${arg_strs[1]})"
+                "extend" if arg_strs.len() == 1u64 => "vec4<f32>($rs, ${arg_strs[0]})"
+                "abs" | "sqrt" | "sin" | "cos" | "tan" | "floor" | "ceil" | "fract" | "exp" | "log" | "saturate" if arg_strs.len() == 0u64 => "$member($rs)"
+                "min" | "max" | "pow" | "atan2" if arg_strs.len() == 1u64 => "$member($rs, ${arg_strs[0]})"
+                _ => fail wgsl_err(file, item, "unsupported method `.$member(...)` inside @shader")
+            }
+        }
+        SurfaceExprKind.Construct { head, fields, update } => {
+            if update is Option.Some {
+                fail wgsl_err(file, item, "struct update syntax `..base` is not supported inside @shader; specify fields explicitly")
+            }
+            let sname = if head.index() < tree.exprs.len() {
+                match tree.exprs[head.index()].kind {
+                    SurfaceExprKind.Path { name } => name
+                    _ => fail wgsl_err(file, item, "expected struct name in @shader struct construction")
+                }
+            } else {
+                fail wgsl_err(file, item, "malformed struct construction in @shader")
+            }
+            let short = wgsl_last_seg(sname)
+            // Built-in vector struct literal e.g. `Vec3 { x: ..., y: ..., z: ... }`
+            if short == "Vec2" || short == "Vec3" || short == "Vec4" || short == "UVec2" || short == "UVec3" || short == "UVec4" || short == "IVec2" || short == "IVec3" || short == "IVec4" || short == "Color" {
+                let wty = match short {
+                    "Vec2" => "vec2<f32>", "Vec3" => "vec3<f32>", "Vec4" | "Color" => "vec4<f32>",
+                    "UVec2" => "vec2<u32>", "UVec3" => "vec3<u32>", "UVec4" => "vec4<u32>",
+                    "IVec2" => "vec2<i32>", "IVec3" => "vec3<i32>", _ => "vec4<i32>",
+                }
+                let vals: Vec<str> = []
+                for fld in fields { vals.push(wgsl_emit_expr(mut ctx, file, item, tree, fld.value, storage_params)?) }
+                return "$wty(${std.text.join(vals, ", ")})"
+            }
+            let sidx_opt = match ctx.structs_by_name.lookup(sname) {
+                Option.Some(v) => Option.Some(v)
+                Option.None => ctx.structs_by_name.lookup(short)
+            }
+            let Option.Some(sidx) = sidx_opt else {
+                fail wgsl_err(file, item, "unknown struct `$sname` in @shader construction")
+            }
+            wgsl_require_struct(mut ctx, sidx)?
+            let st = ctx.structs[sidx]
+            let by_name: Map<str, str> = Map.new()
+            for fld in fields {
+                let v = wgsl_emit_expr(mut ctx, file, item, tree, fld.value, storage_params)?
+                by_name.insert(fld.name.clone(), v)
+            }
+            let ordered: Vec<str> = []
+            for sf in st.fields {
+                let v = by_name.lookup(sf.name) ?? fail wgsl_err(file, item, "missing field `${sf.name}` in `${st.name}` construction inside @shader")
+                ordered.push(v)
+            }
+            "${st.name}(${std.text.join(ordered, ", ")})"
+        }
+        SurfaceExprKind.If { cond, then_branch, else_branch } => {
+            let Option.Some(eb) = else_branch else {
+                fail wgsl_err(file, item, "value-position `if` in @shader requires an `else` branch")
+            }
+            let cs = wgsl_emit_expr(mut ctx, file, item, tree, cond, storage_params)?
+            let ts = wgsl_emit_value_branch(mut ctx, file, item, tree, then_branch, storage_params)?
+            let es = wgsl_emit_value_branch(mut ctx, file, item, tree, eb, storage_params)?
+            "select($es, $ts, $cs)"
+        }
+        SurfaceExprKind.Block { stmts, tail: Option.Some(t) } if stmts.len() == 0 => {
+            wgsl_emit_expr(mut ctx, file, item, tree, t, storage_params)?
+        }
+        SurfaceExprKind.Move { value } => wgsl_emit_expr(mut ctx, file, item, tree, value, storage_params)?
+        SurfaceExprKind.Provide { .. } => fail wgsl_err(file, item, "`provide` capability block is disallowed inside @shader")
+        SurfaceExprKind.Scope { .. } | SurfaceExprKind.Fork { .. } | SurfaceExprKind.Race { .. } | SurfaceExprKind.All { .. } | SurfaceExprKind.WithTimeout { .. } => {
+            fail wgsl_err(file, item, "concurrency/effect block is disallowed inside @shader")
+        }
+        SurfaceExprKind.Fail { .. } | SurfaceExprKind.Try { .. } | SurfaceExprKind.TryResult { .. } | SurfaceExprKind.Propagate { .. } => {
+            fail wgsl_err(file, item, "error-handling effect (`fail`/`try`/`?`) is disallowed inside @shader")
+        }
+        SurfaceExprKind.Closure { .. } => fail wgsl_err(file, item, "closures are disallowed inside @shader")
+        SurfaceExprKind.Format { .. } | SurfaceExprKind.TaggedFormat { .. } => fail wgsl_err(file, item, "string formatting is disallowed inside @shader")
+        _ => fail wgsl_err(file, item, "unsupported expression construct inside @shader")
+    }
+}
+
+priv fn wgsl_emit_value_branch(
+    mut ctx: WgslUnitCtx,
+    file: str,
+    item: str,
+    tree: Surface,
+    eid: SurfaceExprId,
+    storage_params: Set<str>,
+) -> str fails { WgslError } {
+    if eid.index() < tree.exprs.len() {
+        if tree.exprs[eid.index()].kind is SurfaceExprKind.Block { stmts, tail: Option.Some(t) } && stmts.len() == 0 {
+            return wgsl_emit_expr(mut ctx, file, item, tree, t, storage_params)?
+        }
+    }
+    wgsl_emit_expr(mut ctx, file, item, tree, eid, storage_params)?
+}
+
+/// Emit a statement or block body inside a WGSL function. When `is_tail_return` is true and the
+/// function has a non-void return type, the final tail expression emits `return <expr>;`.
+priv fn wgsl_emit_stmt(
+    mut ctx: WgslUnitCtx,
+    file: str,
+    item: str,
+    tree: Surface,
+    eid: SurfaceExprId,
+    depth: u32,
+    is_tail_return: bool,
+    has_ret: bool,
+    assigned: Set<str>,
+    storage_params: Set<str>,
+    mut out: str,
+) fails { WgslError } {
+    if eid.index() >= tree.exprs.len() {
+        fail wgsl_err(file, item, "malformed statement in @shader")
+    }
+    let ind = wgsl_indent(depth)
+    match tree.exprs[eid.index()].kind {
+        SurfaceExprKind.Block { stmts, tail } => {
+            for s in stmts {
+                wgsl_emit_stmt(mut ctx, file, item, tree, s, depth, false, has_ret, assigned, storage_params, mut out)?
+            }
+            if tail is Option.Some(t) {
+                wgsl_emit_stmt(mut ctx, file, item, tree, t, depth, is_tail_return, has_ret, assigned, storage_params, mut out)?
+            }
+        }
+        SurfaceExprKind.Let { name, ty, value, body } => {
+            let kw = if assigned.contains(name) { "var" } else { "let" }
+            let val_s = wgsl_emit_expr(mut ctx, file, item, tree, value, storage_params)?
+            let ty_ann: str = match ty {
+                Option.Some(tid) => ": ${wgsl_lower_type(mut ctx, file, item, tree, tid, false)?}"
+                Option.None => ""
+            }
+            out.push("$ind$kw $name$ty_ann = $val_s;\n")
+            wgsl_emit_stmt(mut ctx, file, item, tree, body, depth, is_tail_return, has_ret, assigned, storage_params, mut out)?
+        }
+        SurfaceExprKind.Assign { place, value } => {
+            let ps = wgsl_emit_expr(mut ctx, file, item, tree, place, storage_params)?
+            let vs = wgsl_emit_expr(mut ctx, file, item, tree, value, storage_params)?
+            out.push("$ind$ps = $vs;\n")
+        }
+        SurfaceExprKind.If { cond, then_branch, else_branch } => {
+            let cs = wgsl_emit_expr(mut ctx, file, item, tree, cond, storage_params)?
+            out.push("${ind}if ($cs) {\n")
+            wgsl_emit_stmt(mut ctx, file, item, tree, then_branch, depth + 1u32, is_tail_return, has_ret, assigned, storage_params, mut out)?
+            match else_branch {
+                Option.Some(eb) => {
+                    out.push("$ind} else {\n")
+                    wgsl_emit_stmt(mut ctx, file, item, tree, eb, depth + 1u32, is_tail_return, has_ret, assigned, storage_params, mut out)?
+                    out.push("$ind}\n")
+                }
+                Option.None => out.push("$ind}\n")
+            }
+        }
+        SurfaceExprKind.For { pat, ty, start, end, body, .. } => {
+            let Option.Some(end_expr) = end else {
+                fail wgsl_err(file, item, "`for` inside @shader requires a bounded integer range `for i in start..end`")
+            }
+            let var_name = if pat.index() < tree.pats.len() {
+                match tree.pats[pat.index()].kind {
+                    SurfacePatKind.Name { path } => path
+                    SurfacePatKind.Wildcard => "_i"
+                    _ => fail wgsl_err(file, item, "`for` loop pattern inside @shader must be a simple variable name")
+                }
+            } else {
+                fail wgsl_err(file, item, "malformed `for` pattern inside @shader")
+            }
+            let start_s = wgsl_emit_expr(mut ctx, file, item, tree, start, storage_params)?
+            let end_s = wgsl_emit_expr(mut ctx, file, item, tree, end_expr, storage_params)?
+            let ty_s: str = match ty {
+                Option.Some(tid) => wgsl_lower_type(mut ctx, file, item, tree, tid, false)?
+                Option.None => if start_s.ends_with("i") || end_s.ends_with("i") { "i32" } else { "u32" }
+            }
+            let one = if ty_s == "i32" { "1i" } else { "1u" }
+            out.push("${ind}for (var $var_name: $ty_s = $start_s; $var_name < $end_s; $var_name = $var_name + $one) {\n")
+            wgsl_emit_stmt(mut ctx, file, item, tree, body, depth + 1u32, false, has_ret, assigned, storage_params, mut out)?
+            out.push("$ind}\n")
+        }
+        SurfaceExprKind.While { cond, body } => {
+            let cs = wgsl_emit_expr(mut ctx, file, item, tree, cond, storage_params)?
+            out.push("${ind}while ($cs) {\n")
+            wgsl_emit_stmt(mut ctx, file, item, tree, body, depth + 1u32, false, has_ret, assigned, storage_params, mut out)?
+            out.push("$ind}\n")
+        }
+        SurfaceExprKind.Return { value } => {
+            match value {
+                Option.Some(v) => {
+                    let vs = wgsl_emit_expr(mut ctx, file, item, tree, v, storage_params)?
+                    out.push("${ind}return $vs;\n")
+                }
+                Option.None => out.push("${ind}return;\n")
+            }
+        }
+        SurfaceExprKind.Break { value } => {
+            if value is Option.Some {
+                fail wgsl_err(file, item, "value-carrying `break expr` is not supported in WGSL @shader")
+            }
+            out.push("${ind}break;\n")
+        }
+        SurfaceExprKind.Provide { .. } => fail wgsl_err(file, item, "`provide` capability block is disallowed inside @shader")
+        SurfaceExprKind.Scope { .. } | SurfaceExprKind.Fork { .. } | SurfaceExprKind.Race { .. } | SurfaceExprKind.All { .. } | SurfaceExprKind.WithTimeout { .. } => {
+            fail wgsl_err(file, item, "concurrency/effect block is disallowed inside @shader")
+        }
+        SurfaceExprKind.Fail { .. } | SurfaceExprKind.Try { .. } | SurfaceExprKind.TryResult { .. } | SurfaceExprKind.Propagate { .. } => {
+            fail wgsl_err(file, item, "error-handling effect (`fail`/`try`/`?`) is disallowed inside @shader")
+        }
+        SurfaceExprKind.Assert { .. } => ()
+        _ => {
+            let es = wgsl_emit_expr(mut ctx, file, item, tree, eid, storage_params)?
+            if is_tail_return && has_ret {
+                out.push("${ind}return $es;\n")
+            } else {
+                out.push("$ind$es;\n")
+            }
+        }
+    }
+}
+
+/// DFS 3-color cycle check over `@shader` helper call graph (0 = unvisited, 1 = visiting, 2 = done).
+/// Rejects both direct and mutual recursion cleanly and appends helpers in topological order!
+priv fn wgsl_collect_helpers_dfs(
+    mut ctx: WgslUnitCtx,
+    fn_idx: u64,
+    mut color: Vec<u8>,
+    is_entry: bool,
+) fails { WgslError } {
+    if color[fn_idx] == 2u8 { return }
+    if color[fn_idx] == 1u8 {
+        let f = ctx.fns[fn_idx]
+        fail wgsl_err(f.file, f.fqn, "recursion is disallowed in WGSL @shader (`${f.fqn}` calls itself directly or mutually)")
+    }
+    color[fn_idx] = 1u8
+    let f = ctx.fns[fn_idx]
+    let assigned: Set<str> = Set.new()
+    let called: Vec<str> = []
+    wgsl_scan_expr(f.tree, f.body, mut assigned, mut called)
+    for cname in called {
+        let short = wgsl_last_seg(cname)
+        let target_opt = match ctx.fns_by_name.lookup(cname) {
+            Option.Some(v) => Option.Some(v)
+            Option.None => ctx.fns_by_name.lookup(short)
+        }
+        if target_opt is Option.Some(tidx) {
+            wgsl_collect_helpers_dfs(mut ctx, tidx, mut color, false)?
+        }
+    }
+    color[fn_idx] = 2u8
+    if !is_entry && !ctx.needed_helper_set.contains(fn_idx) {
+        let _ = ctx.needed_helper_set.insert(fn_idx)
+        ctx.needed_helpers.push(fn_idx)
+    }
+}
+
+priv fn wgsl_fn_matches_target(f: WgslParsedFn, target: str) -> bool {
+    if target == "" || target == "." { return true }
+    f.fqn == target || f.name == target || f.ns == target || f.file == target
+        || f.file.ends_with("/$target") || f.fqn.starts_with("$target.")
+}
+
+/// Compile one or more Venom `(path, source)` files into a complete, self-contained WGSL module
+/// for the requested `target` (entry FQN, function name, namespace, file path, or `"."` for all
+/// `@shader` entry points).
+pub fn pe_ext_compile_wgsl_sources(files: Vec<(str, str)>, target: str) -> WgslOutput fails { WgslError } {
+    let ctx = WgslUnitCtx {
+        structs_by_name: Map.new(),
+        structs: [],
+        fns_by_name: Map.new(),
+        fns: [],
+        needed_structs: [],
+        needed_struct_set: Set.new(),
+        needed_helpers: [],
+        needed_helper_set: Set.new(),
+        bindings: [],
+        binding_keys: Map.new(),
+    }
+
+    for pair in files {
+        let (fpath, src) = pair
+        let tree = try { parse(src)? } catch {
+            Rejected { .. } => fail wgsl_err(fpath, fpath, "syntax error while parsing `$fpath` for --emit wgsl")
+        }
+        let file_ns = tree.ns.clone()
+        for ii in 0..tree.items.len() {
+            let it = tree.items[ii]
+            let item_ns = if it.ns != "" { it.ns.clone() } else { file_ns.clone() }
+            let fqn = if item_ns != "" { "$item_ns.${it.name}" } else { it.name.clone() }
+            match it.kind {
+                SurfaceItemKind.Struct { fields } => {
+                    let sidx = ctx.structs.len()
+                    ctx.structs.push(WgslParsedStruct {
+                        file: fpath.clone(),
+                        fqn: fqn.clone(),
+                        name: it.name.clone(),
+                        tree: tree.clone(),
+                        item_idx: ii,
+                        fields: fields.clone(),
+                    })
+                    ctx.structs_by_name.insert(fqn, sidx)
+                    ctx.structs_by_name.insert(it.name.clone(), sidx)
+                }
+                SurfaceItemKind.Fn { params, ret, needs_row, fails_row, body, generics } => {
+                    let shader_attr: Option<SurfaceAttr> = Option.None
+                    for a in it.attrs {
+                        if a.path == "shader" { shader_attr = Option.Some(a.clone()); break }
+                    }
+                    let Option.Some(sa) = shader_attr else { continue }
+                    if generics.len() > 0 {
+                        fail wgsl_err(fpath, fqn, "generic @shader functions are not supported in WGSL")
+                    }
+                    if needs_row is Option.Some(nr) && nr.len() > 0 {
+                        fail wgsl_err(fpath, fqn, "`needs { ... }` capabilities are disallowed on @shader function `$fqn`")
+                    }
+                    if !(fails_row is FailsRow.None) {
+                        fail wgsl_err(fpath, fqn, "`fails { ... }` error effects are disallowed on @shader function `$fqn`")
+                    }
+                    let (stage, workgroup) = wgsl_parse_shader_attr(fpath, fqn, tree, sa)?
+                    let fidx = ctx.fns.len()
+                    ctx.fns.push(WgslParsedFn {
+                        file: fpath.clone(),
+                        fqn: fqn.clone(),
+                        name: it.name.clone(),
+                        ns: item_ns,
+                        stage,
+                        workgroup,
+                        tree: tree.clone(),
+                        item_idx: ii,
+                        params: params.clone(),
+                        ret,
+                        body,
+                    })
+                    ctx.fns_by_name.insert(fqn, fidx)
+                    ctx.fns_by_name.insert(it.name.clone(), fidx)
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // Select matching entry points (all non-helper @shader fns matching `target`, or if `target`
+    // specifically names a helper, include it too).
+    let selected_entries: Vec<u64> = []
+    for fi in 0..ctx.fns.len() {
+        let f = ctx.fns[fi]
+        if !(f.stage is WgslStage.Helper) && wgsl_fn_matches_target(f, target) {
+            selected_entries.push(fi)
+        }
+    }
+    if selected_entries.len() == 0u64 {
+        fail wgsl_err("", target, "no @shader(compute|vertex|fragment) entry point found matching `$target`")
+    }
+
+    // Walk call graph from every selected entry to validate acyclicity & order helpers.
+    let color: Vec<u8> = Vec.filled(ctx.fns.len(), 0u8)
+    for eidx in selected_entries {
+        wgsl_collect_helpers_dfs(mut ctx, eidx, mut color, true)?
+    }
+
+    // Emit helpers + entries first into `fn_code` so transitive struct/binding discovery finishes
+    // before writing top-of-file struct & resource declarations.
+    let fn_code: str = ""
+    let helper_names: Vec<str> = []
+    for hidx in ctx.needed_helpers {
+        let hf = ctx.fns[hidx]
+        helper_names.push(hf.name.clone())
+        wgsl_emit_function(mut ctx, hf, mut fn_code)?
+    }
+    let entry_infos: Vec<WgslEntryInfo> = []
+    for eidx in selected_entries {
+        let ef = ctx.fns[eidx]
+        entry_infos.push(WgslEntryInfo {
+            name: ef.name.clone(),
+            fqn: ef.fqn.clone(),
+            stage: ef.stage,
+            workgroup: ef.workgroup,
+        })
+        wgsl_emit_function(mut ctx, ef, mut fn_code)?
+    }
+
+    // Assemble final self-contained WGSL module: header -> structs -> bindings -> helpers & entries.
+    let wgsl: str = "// Generated by Venom --emit wgsl (Phase 5.1 single-source @shader)\n\n"
+    let struct_names: Vec<str> = []
+    let struct_order = ctx.needed_structs.clone()
+    for sidx in struct_order {
+        let st = ctx.structs[sidx].clone()
+        struct_names.push(st.name.clone())
+        wgsl.push("struct ${st.name} {\n")
+        for fld in st.fields {
+            let fa = wgsl_parse_param_attrs(st.file, st.name, st.tree, fld.attrs)?
+            let attr_prefix: str = ""
+            if fa.builtin is Option.Some(b) { attr_prefix.push("@builtin($b) ") }
+            if fa.location is Option.Some(loc) { attr_prefix.push("@location($loc) ") }
+            let fty = wgsl_lower_type(mut ctx, st.file, st.name, st.tree, fld.ty, false)?
+            wgsl.push("    ${attr_prefix}${fld.name}: $fty,\n")
+        }
+        wgsl.push("}\n\n")
+    }
+    for b in ctx.bindings {
+        let space = match b.kind {
+            WgslBindingKind.Uniform => "var<uniform>"
+            WgslBindingKind.StorageRead => "var<storage, read>"
+            WgslBindingKind.StorageReadWrite => "var<storage, read_write>"
+        }
+        wgsl.push("@group(${b.group}) @binding(${b.binding})\n$space ${b.name}: ${b.wgsl_type};\n\n")
+    }
+    wgsl.push(fn_code)
+
+    WgslOutput {
+        wgsl,
+        entries: entry_infos,
+        bindings: ctx.bindings,
+        structs: struct_names,
+        helpers: helper_names,
+    }
+}
+
+priv fn wgsl_emit_function(mut ctx: WgslUnitCtx, f: WgslParsedFn, mut out: str) fails { WgslError } {
+    let storage_params: Set<str> = Set.new()
+    let fn_params: Vec<str> = []
+    for p in f.params {
+        let pa = wgsl_parse_param_attrs(f.file, f.fqn, f.tree, p.attrs)?
+        let is_slice = p.ty.index() < f.tree.types.len() && f.tree.types[p.ty.index()].kind is SurfaceTypeKind.Slice
+        if pa.group is Option.Some(grp) && pa.binding is Option.Some(bnd) {
+            if f.stage is WgslStage.Helper {
+                fail wgsl_err(f.file, f.fqn, "@group/@binding resource parameters belong on entry points, not @shader(helper) `${f.fqn}`")
+            }
+            let wty = wgsl_lower_type(mut ctx, f.file, f.fqn, f.tree, p.ty, true)?
+            let kind = if is_slice {
+                let _ = storage_params.insert(p.name.clone())
+                if p.binder is Binder.Mut { WgslBindingKind.StorageReadWrite } else { WgslBindingKind.StorageRead }
+            } else {
+                if p.binder is Binder.Mut {
+                    fail wgsl_err(f.file, f.fqn, "uniform binding `${p.name}` cannot be `mut`; use a storage slice `mut [T]` for writable buffers")
+                }
+                WgslBindingKind.Uniform
+            }
+            let key: u64 = (grp.to_u64() << 32u64) | bnd.to_u64()
+            if ctx.binding_keys.lookup(key) is Option.Some(prev_name) {
+                if prev_name != p.name {
+                    fail wgsl_err(f.file, f.fqn, "duplicate WGSL resource slot @group($grp) @binding($bnd) used by both `$prev_name` and `${p.name}`")
+                }
+            } else {
+                ctx.binding_keys.insert(key, p.name.clone())
+                ctx.bindings.push(WgslBindingInfo { group: grp, binding: bnd, name: p.name.clone(), wgsl_type: wty, kind })
+            }
+            continue
+        }
+        if is_slice {
+            fail wgsl_err(f.file, f.fqn, "storage slice parameter `${p.name}` in @shader `${f.fqn}` requires `@group(G) @binding(B)`")
+        }
+        let wty = wgsl_lower_type(mut ctx, f.file, f.fqn, f.tree, p.ty, false)?
+        let pstr = ""
+        if pa.builtin is Option.Some(b) { pstr.push("@builtin($b) ") }
+        if pa.location is Option.Some(loc) { pstr.push("@location($loc) ") }
+        pstr.push("${p.name}: $wty")
+        fn_params.push(pstr)
+    }
+
+    let ret_ty: Option<str> = match f.ret {
+        Option.Some(rtid) => {
+            let r = wgsl_lower_type(mut ctx, f.file, f.fqn, f.tree, rtid, false)?
+            if r == "void" { Option.None } else { Option.Some(r) }
+        }
+        Option.None => Option.None
+    }
+
+    match f.stage {
+        WgslStage.Compute => {
+            out.push("@compute @workgroup_size(${f.workgroup[0]}, ${f.workgroup[1]}, ${f.workgroup[2]})\n")
+        }
+        WgslStage.Vertex => out.push("@vertex\n")
+        WgslStage.Fragment => out.push("@fragment\n")
+        WgslStage.Helper => ()
+    }
+    out.push("fn ${f.name}(${std.text.join(fn_params, ", ")})")
+    if ret_ty is Option.Some(rt) {
+        if f.stage is WgslStage.Fragment && !ctx.structs_by_name.contains(rt) {
+            out.push(" -> @location(0) $rt")
+        } else {
+            out.push(" -> $rt")
+        }
+    }
+    out.push(" {\n")
+    let assigned: Set<str> = Set.new()
+    let called: Vec<str> = []
+    wgsl_scan_expr(f.tree, f.body, mut assigned, mut called)
+    wgsl_emit_stmt(mut ctx, f.file, f.fqn, f.tree, f.body, 1u32, true, ret_ty is Option.Some, assigned, storage_params, mut out)?
+    out.push("}\n\n")
+}

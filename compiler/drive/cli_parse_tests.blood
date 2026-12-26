@@ -1357,6 +1357,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--opt" { return ["build", "app.main", "-o", "out", "--opt", "2"] }
         if flag == "--lto" { return ["build", "app.main", "-o", "out", "--lto", "thin"] }
         if flag == "--pgo" { return ["build", "app.main", "-o", "out", "--pgo", "generate"] }
+        if flag == "--patch-def" { return ["build", "app.main", "-o", "out.dylib", "--emit", "patch-dylib", "--patch-def", "app.hot"] }
         if flag == "--emit-header" { return ["build", "app.main", "-o", "out", "--cdylib", "--emit-header", "a.h"] }
         if flag == "--rt-prefix" { return ["build", "app.main", "-o", "out", "--cdylib", "--rt-prefix", "app"] }
         if flag == "--state-type" { return ["build", "app.main", "-o", "out", "--state-type", "app.S"] }
@@ -2572,7 +2573,7 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
 
     // Invalid and repeated `--emit` values.
     assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit=wasm"])?; false } catch {
-        CliError.BadOperand { verb: "build", arg: "wasm", want, .. } => want == "exe, dylib, cdylib, staticlib or ir"
+        CliError.BadOperand { verb: "build", arg: "wasm", want, .. } => want == "exe, dylib, cdylib, staticlib, ir, wgsl or patch-dylib"
         _ => ?
     }
     assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit", "exe", "--emit", "dylib"])?; false } catch {
@@ -2604,7 +2605,7 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
     let all = cli_help_all()
     let build_line = help_line_for_verb(all, "  blood build")
     assert has_flag_token(bh, "--emit") && has_flag_token(all, "--emit")
-    assert bh.contains("--emit exe|dylib|cdylib|staticlib|ir") && all.contains("--emit exe|dylib|cdylib|staticlib|ir")
+    assert bh.contains("--emit exe|dylib|cdylib|staticlib|ir|wgsl|patch-dylib") && all.contains("--emit exe|dylib|cdylib|staticlib|ir|wgsl|patch-dylib")
     let hidden: Vec<str> = ["--strip-blame", "--no-fallback", "--export-rt", "--dylib", "--cdylib", "--staticlib", "--emit-ir", "--std-store"]
     for flag in hidden {
         assert !has_flag_token(bh, flag)
@@ -3479,4 +3480,30 @@ test "cli_parse: build --fuel flag defaults false and parses cleanly alongside -
         .Build { fuel, fp_strict, dev, .. } => assert fuel && !dev && (fp_strict is compiler.FpStrictMode.Strict)
         _ => assert false
     }
+}
+
+test "cli_parse: Phase 5 --emit wgsl, --hot-swap, and --emit patch-dylib --patch-def" {
+    match pa(["build", "--emit", "wgsl", "ocean.sim_wave", "-o", "/tmp/wave.wgsl"])?.cmd {
+        .Build { entry, out, emit_wgsl, hot_swap, patch_def, .. } => {
+            assert entry == "ocean.sim_wave" && out == "/tmp/wave.wgsl" && emit_wgsl && !hot_swap && patch_def is Option.None
+        }
+        _ => assert false
+    }
+    match pa(["build", "--hot-swap", "game.main", "-o", "/tmp/game"])?.cmd {
+        .Build { entry, kind, hot_swap, emit_wgsl, patch_def, .. } => {
+            assert entry == "game.main" && (kind is blood.drive_core.LinkKind.HostExport) && hot_swap && !emit_wgsl && patch_def is Option.None
+        }
+        _ => assert false
+    }
+    match pa(["build", "--emit", "patch-dylib", "--patch-def", "game.compute_damage", "game.main", "-o", "/tmp/patch.dylib"])?.cmd {
+        .Build { entry, out, hot_swap, emit_wgsl, patch_def, .. } => {
+            assert entry == "game.main" && out == "/tmp/patch.dylib" && !hot_swap && !emit_wgsl && patch_def == Option<str>.Some("game.compute_damage")
+        }
+        _ => assert false
+    }
+    // Missing required pairings are refused cleanly.
+    assert (try pa(["build", "--emit", "wgsl", "ocean.sim_wave"])) is Result.Err
+    assert (try pa(["build", "--emit", "patch-dylib", "game.main", "-o", "/tmp/p.dylib"])) is Result.Err
+    assert (try pa(["build", "--patch-def", "game.compute_damage", "game.main", "-o", "/tmp/p"])) is Result.Err
+    assert (try pa(["build", "--hot-swap", "--cdylib", "game", "-o", "/tmp/g.dylib"])) is Result.Err
 }

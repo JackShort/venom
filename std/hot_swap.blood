@@ -1,0 +1,277 @@
+/// Venom Phase 5.3 — Sub-second definition-level live hot-swap runtime (`std.hot_swap`).
+///
+/// Discovers `@hot_swappable` dispatch slots registered by a `--hot-swap` host executable,
+/// loads single-definition patch `.dylib`/`.so` artifacts built with
+/// `blood build --emit patch-dylib --patch-def <fqn>`, verifies exact 64-bit ABI `sig_hash`
+/// equality BEFORE mutating any slot, atomically swaps slots, and supports instantaneous
+/// `HotPatchTxn.rollback()` without restarting or losing host state.
+namespace std.hot_swap;
+
+@target(os: "macos", os: "linux")
+priv shareable extern service HotSwapDlSys {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn dlerror() -> u64 = "dlerror";
+    @indirect fn get_head(fp: u64) -> u64;
+    @indirect fn get_patch_entries(fp: u64, out_count_ptr: u64) -> u64;
+}
+
+/// Platform `RTLD_DEFAULT` sentinel (`-2` on Darwin, `0` on Linux glibc/musl).
+priv fn hs_rtld_default() -> u64 {
+    if std.os.target() is .MacOs { 0xffff_ffff_ffff_fffeu64 } else { 0u64 }
+}
+
+/// `RTLD_NOW | RTLD_LOCAL` (`2 | 4 = 6` on Darwin, `2 | 0 = 2` on Linux).
+priv fn hs_rtld_now_local() -> i32 {
+    if std.os.target() is .MacOs { 6i32 } else { 2i32 }
+}
+
+priv fn hs_supported_os() -> bool {
+    std.os.target() is .MacOs || std.os.target() is .Linux
+}
+
+/// Read `len` UTF-8 bytes from raw C pointer `ptr` into an owned `str`.
+priv fn hs_read_str(ptr: u64, len: u64) -> str {
+    if ptr == 0u64 || len == 0u64 { return "" }
+    let bytes: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        bytes.push(std.rt.cell_load_at<u8>(ptr + i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Read a NUL-terminated C string from `ptr` (bounded to 512 bytes for safety).
+priv fn hs_read_cstr(ptr: u64) -> str {
+    if ptr == 0u64 { return "" }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 512u64 {
+        let b = std.rt.cell_load_at<u8>(ptr + i)
+        if b == 0u8 { break }
+        bytes.push(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// One registered `@hot_swappable` dispatch slot in the running host executable.
+@derive(std.Eq, std.Show)
+pub struct HotSwapSlot {
+    pub name: str
+    pub sig_hash: u64
+    pub slot_ptr: u64
+    pub baseline_ptr: u64
+}
+
+/// Structured error returned by `HotSwapTable.apply_patch` and `HotPatchTxn.rollback`.
+@derive(std.Eq, std.Show)
+pub enum HotSwapError {
+    UnsupportedPlatform
+    NotHotSwapHost
+    LoadFailed { path: str, detail: str }
+    MissingSymbol { path: str, symbol: str }
+    EmptyPatch { path: str }
+    UnknownFunction { name: str }
+    SignatureMismatch { name: str, expected: u64, actual: u64 }
+    AlreadyRolledBack
+}
+
+priv struct HotPatchSaved {
+    name: str
+    slot_ptr: u64
+    prev_fn_ptr: u64
+    new_fn_ptr: u64
+}
+
+/// Snapshot of every `@hot_swappable` slot registered in the running host binary.
+pub struct HotSwapTable {
+    priv slots: Vec<HotSwapSlot>
+}
+
+/// Transaction handle returned by a successful `HotSwapTable.apply_patch`, holding the exact
+/// previous function pointers needed to roll back instantaneously.
+pub struct HotPatchTxn {
+    priv handle: u64
+    priv saved: Vec<HotPatchSaved>
+    priv rolled_back: bool
+}
+
+/// Discover all `@hot_swappable` slots registered in the current host process.
+/// Returns an empty table on unsupported targets (`wasm32`, Windows) or binaries built without
+/// `--hot-swap`.
+pub fn HotSwapTable.host() -> HotSwapTable {
+    let slots: Vec<HotSwapSlot> = []
+    if !hs_supported_os() { return HotSwapTable { slots } }
+    let head_fn: u64 = provide { HotSwapDlSys } {
+        HotSwapDlSys.dlsym(hs_rtld_default(), std.ffi.cstr_static("__blood_hotswap_head"))
+    }
+    if head_fn == 0u64 { return HotSwapTable { slots } }
+    let cur: u64 = provide { HotSwapDlSys } { HotSwapDlSys.get_head(head_fn) }
+    // Layout of HsNode: { next: ptr (0), name_ptr: ptr (8), name_len: u64 (16),
+    //                     sig_hash: u64 (24), slot_ptr: ptr (32), baseline_ptr: ptr (40) }.
+    let guard: u64 = 0u64
+    while cur != 0u64 && guard < 65536u64 {
+        let next = std.rt.cell_load_at<u64>(cur)
+        let name_ptr = std.rt.cell_load_at<u64>(cur + 8u64)
+        let name_len = std.rt.cell_load_at<u64>(cur + 16u64)
+        let sig_hash = std.rt.cell_load_at<u64>(cur + 24u64)
+        let slot_ptr = std.rt.cell_load_at<u64>(cur + 32u64)
+        let baseline_ptr = std.rt.cell_load_at<u64>(cur + 40u64)
+        slots.push(HotSwapSlot {
+            name: hs_read_str(name_ptr, name_len),
+            sig_hash,
+            slot_ptr,
+            baseline_ptr,
+        })
+        cur = next
+        guard += 1u64
+    }
+    HotSwapTable { slots }
+}
+
+/// Number of `@hot_swappable` dispatch slots discovered in the host.
+pub fn HotSwapTable.slot_count(t: HotSwapTable) -> u64 { t.slots.len() }
+
+/// Names of all registered `@hot_swappable` functions.
+pub fn HotSwapTable.names(t: HotSwapTable) -> Vec<str> {
+    [s.name.clone() for s in t.slots]
+}
+
+/// Whether `name` is registered as a `@hot_swappable` slot.
+pub fn HotSwapTable.has_fn(t: HotSwapTable, name: str) -> bool {
+    for s in t.slots { if s.name == name { break true } } else { false }
+}
+
+/// ABI signature hash registered for `name`, if present.
+pub fn HotSwapTable.sig_hash_of(t: HotSwapTable, name: str) -> Option<u64> {
+    for s in t.slots { if s.name == name { break Option.Some(s.sig_hash) } } else { Option.None }
+}
+
+/// Current active function pointer address installed in `name`'s dispatch slot.
+pub fn HotSwapTable.active_ptr_of(t: HotSwapTable, name: str) -> Option<u64> {
+    for s in t.slots {
+        if s.name == name {
+            break Option.Some(std.rt.atomic_load_at<u64>(s.slot_ptr, std.sync.Ordering.Acquire))
+        }
+    } else { Option.None }
+}
+
+priv fn hs_find_slot(t: HotSwapTable, name: str) -> Option<HotSwapSlot> {
+    for s in t.slots { if s.name == name { break Option.Some(s.clone()) } } else { Option.None }
+}
+
+priv struct ValidatedEntry {
+    name: str
+    slot_ptr: u64
+    new_fn_ptr: u64
+}
+
+/// Load a patch `.dylib`/`.so` built with `--emit patch-dylib --patch-def <fqn>`, verify EVERY
+/// exported entry's function name and 64-bit `sig_hash` BEFORE mutating any dispatch slot, then
+/// atomically swap every slot and return a rollbackable `HotPatchTxn`.
+pub fn HotSwapTable.apply_patch(t: HotSwapTable, dylib_path: str) -> Result<HotPatchTxn, HotSwapError> {
+    if !hs_supported_os() { return Result.Err(HotSwapError.UnsupportedPlatform) }
+    if t.slots.len() == 0u64 { return Result.Err(HotSwapError.NotHotSwapHost) }
+
+    let open_res: Result<u64, HotSwapError> = provide { std.mem.Arena } {
+        let cpath_res = try std.ffi.CStr.from_str(dylib_path)
+        match cpath_res {
+            Result.Ok(cpath) => {
+                let h = provide { HotSwapDlSys } { HotSwapDlSys.dlopen(cpath, hs_rtld_now_local()) }
+                if h == 0u64 {
+                    let err_p: u64 = provide { HotSwapDlSys } { HotSwapDlSys.dlerror() }
+                    Result.Err(HotSwapError.LoadFailed { path: dylib_path.clone(), detail: hs_read_cstr(err_p) })
+                } else {
+                    Result.Ok(h)
+                }
+            }
+            Result.Err(_) => Result.Err(HotSwapError.LoadFailed { path: dylib_path.clone(), detail: "path contains interior NUL byte" })
+        }
+    }
+    let handle = match open_res {
+        Result.Ok(h) => h
+        Result.Err(e) => return Result.Err(e)
+    }
+
+    let entries_fn: u64 = provide { HotSwapDlSys } {
+        HotSwapDlSys.dlsym(handle, std.ffi.cstr_static("pe_hot_patch_entries"))
+    }
+    if entries_fn == 0u64 {
+        return Result.Err(HotSwapError.MissingSymbol { path: dylib_path.clone(), symbol: "pe_hot_patch_entries" })
+    }
+
+    let count_cell = std.rt.cell_alloc_aligned(8u64, 8u64)
+    std.rt.cell_store_at<u64>(count_cell, 0u64)
+    let table_ptr: u64 = provide { HotSwapDlSys } { HotSwapDlSys.get_patch_entries(entries_fn, count_cell) }
+    let count = std.rt.cell_load_at<u64>(count_cell)
+    std.rt.cell_free_aligned(count_cell, 8u64)
+
+    if table_ptr == 0u64 || count == 0u64 {
+        return Result.Err(HotSwapError.EmptyPatch { path: dylib_path.clone() })
+    }
+
+    // Phase 1: Validate EVERY entry before mutating ANY slot (atomic all-or-nothing!).
+    // PeHotPatchEntry layout (32 bytes): { name_ptr: u64 (0), name_len: u64 (8),
+    //                                      sig_hash: u64 (16), fn_ptr: u64 (24) }.
+    let staged: Vec<ValidatedEntry> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let base = table_ptr + i * 32u64
+        let name_ptr = std.rt.cell_load_at<u64>(base)
+        let name_len = std.rt.cell_load_at<u64>(base + 8u64)
+        let patch_hash = std.rt.cell_load_at<u64>(base + 16u64)
+        let new_fn_ptr = std.rt.cell_load_at<u64>(base + 24u64)
+        let name = hs_read_str(name_ptr, name_len)
+        let Option.Some(slot) = hs_find_slot(t, name) else {
+            return Result.Err(HotSwapError.UnknownFunction { name })
+        }
+        if slot.sig_hash != patch_hash {
+            return Result.Err(HotSwapError.SignatureMismatch {
+                name,
+                expected: slot.sig_hash,
+                actual: patch_hash,
+            })
+        }
+        staged.push(ValidatedEntry { name, slot_ptr: slot.slot_ptr, new_fn_ptr })
+        i += 1u64
+    }
+
+    // Phase 2: Commit atomically, saving each prior function pointer for instant rollback.
+    let saved: Vec<HotPatchSaved> = Vec.with_capacity(staged.len())
+    for ent in staged {
+        let prev = std.rt.atomic_load_at<u64>(ent.slot_ptr, std.sync.Ordering.Acquire)
+        std.rt.atomic_store_at<u64>(ent.slot_ptr, ent.new_fn_ptr, std.sync.Ordering.Release)
+        saved.push(HotPatchSaved {
+            name: ent.name.clone(),
+            slot_ptr: ent.slot_ptr,
+            prev_fn_ptr: prev,
+            new_fn_ptr: ent.new_fn_ptr,
+        })
+    }
+    Result.Ok(HotPatchTxn { handle, saved, rolled_back: false })
+}
+
+/// Number of dispatch slots updated by `txn`.
+pub fn HotPatchTxn.patched_count(txn: HotPatchTxn) -> u64 { txn.saved.len() }
+
+/// Names of the functions updated by `txn`.
+pub fn HotPatchTxn.patched_names(txn: HotPatchTxn) -> Vec<str> {
+    [e.name.clone() for e in txn.saved]
+}
+
+/// Whether `txn.rollback()` has already been executed.
+pub fn HotPatchTxn.is_rolled_back(txn: HotPatchTxn) -> bool { txn.rolled_back }
+
+/// Atomically restore every dispatch slot modified by `txn` to its exact previous function pointer.
+pub fn HotPatchTxn.rollback(mut txn: HotPatchTxn) -> Result<u64, HotSwapError> {
+    if txn.rolled_back { return Result.Err(HotSwapError.AlreadyRolledBack) }
+    let restored: u64 = 0u64
+    for ent in txn.saved {
+        std.rt.atomic_store_at<u64>(ent.slot_ptr, ent.prev_fn_ptr, std.sync.Ordering.Release)
+        restored += 1u64
+    }
+    txn.rolled_back = true
+    Result.Ok(restored)
+}

@@ -91,6 +91,7 @@ priv fn self_stub_fn(f: BirFunction) -> BirFunction {
         always_inline: f.always_inline,
         inline_hint: f.inline_hint,
         inline_never: f.inline_never,
+        hot_swappable: f.hot_swappable,
         cold: f.cold,
         budget: Option.None,
         overflow: f.overflow,
@@ -163,7 +164,7 @@ pub fn emit_fn_unit_in_shard(move input: UnitInput, metadata_base: u64, mut shar
 /// (`emit_unit_body_in`, `finish_fn_unit_in`). It holds no params, slots or blocks.
 priv fn unit_fn_head(f: BirFunction) -> BirFunction {
     BirFunction {
-        def: f.def, always_inline: f.always_inline, inline_hint: f.inline_hint, inline_never: f.inline_never, cold: f.cold,
+        def: f.def, always_inline: f.always_inline, inline_hint: f.inline_hint, inline_never: f.inline_never, hot_swappable: f.hot_swappable, cold: f.cold,
         budget: Option.None, overflow: f.overflow, params: Vec.new(), return_type: f.return_type,
         slots: Vec.new(), reg_types: Vec.new(), blocks: Vec.new(), uses_arena: f.uses_arena,
         fails: f.fails.clone(), wired: Vec.new(), needs: Vec.new(), call_caps: Vec.new(),
@@ -309,7 +310,7 @@ priv fn emit_unit_body_in(
     }
     let ownership = match move f.counted { Option.Some(value) => value, Option.None => fail Malformed { at: 4 } }
     f.counted = Option<FnOwnership>.None
-    let run_linkage: IrLinkage = if input.internal_call_sites > 0u64 { IrLinkage.Internal } else { IrLinkage.Hidden }
+    let run_linkage: IrLinkage = if input.hot_swap { IrLinkage.External } else if input.internal_call_sites > 0u64 { IrLinkage.Internal } else { IrLinkage.Hidden }
     let eff_steps = effective_unit_steps(input.self_sym.unit_name, input.steps)
     let run_decl_attrs = if input.steps is StepCount.Off && !input.fuel.is_enabled() { input.decl_attrs.clone() } else { "" }
     let eff_mask: u16 = if input.monotonic_contracts { 0u16 } else { x86_target_feature_effective(target, input.target_attrs, input.simd_isa, f.target_features) }
@@ -354,6 +355,12 @@ priv fn emit_unit_body_in(
     if eff_mask != 0 { body_def.attr_group = 16 + eff_mask }
     let ret_sig = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
     let bodies: Vec<EmitRow> = []
+    if input.hot_swap && run.ctx.f.hot_swappable && !target_is_wasm(target) {
+        let hs_fqn = if input.hot_swap_name.len() > 0 { input.hot_swap_name.clone() } else { input.self_sym.unit_name.clone() }
+        let hs_sret = llvm_sret_ty(m, mut e.memo, run.ctx.abi.ret)
+        let hs_hash = pe_ext_hotswap_sig_hash(m, run.ctx.f, run.ctx.abi, hs_sret)
+        body_def = pe_ext_hotswap_wrap_unit(move body_def, run.ctx.abi, hs_sret, hs_fqn, hs_hash, run_linkage, mut bodies)
+    }
     let clmul_attr = push_clmul_unit_bodies(
         mut e, mut run, m, move body_def, ret_sig, run_linkage,
         cdec.all_twins, move clmul_action, mut bodies,
@@ -790,7 +797,8 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
     } else { base_unit_c_decls_for(target) }
     // Every trap a `signal_safe` body or entry raises is [[SIGNAL_TRAP_IR]].
     if input.function.signal_safe { c_decls.push(c_decl("llvm.trap", DECL_TRAP)); sort_and_dedup(mut c_decls)? }
-    push_unit_callee_decl_rows(mut c_decls, m, mut e.memo, parts.refs.callees, input.function.def, parts.leaf_defs, input.fuel.is_enabled())?
+    let external_decls = input.hot_swap || (input.rt_mode is RtMode.Shared)
+    push_unit_callee_decl_rows(mut c_decls, m, mut e.memo, parts.refs.callees, input.function.def, parts.leaf_defs, input.fuel.is_enabled(), external_decls)?
     if parts.refs.consts.len() > 0u64 {
         let use_idx = m.consts.len() > DEDUP_SET_THRESHOLD
         if use_idx && e.memo.module_consts.rows.len() == 0u64 && e.memo.module_consts.extra.len() == 0u64 {
@@ -807,7 +815,8 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
             let at = row ?? fail BodyGap { reason: "missing const row in emit_fn_unit" }
             let cty = m.consts[at].ty
             let sym = memo_const_symbol(m, e.memo, cdef)?
-            c_decls.push(external_global_row(sym, "$sym = external hidden constant ${mem_ty(m, mut e.memo, cty)}"))
+            let cvis = if external_decls { "" } else { "hidden " }
+            c_decls.push(external_global_row(sym, "$sym = external ${cvis}constant ${mem_ty(m, mut e.memo, cty)}"))
         }
     }
     push_used_typedef_rows(mut rows, m, mut e.memo)?
@@ -862,4 +871,46 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
     rows.push(EmitRow { kind: RowKind.Named, key: "!1", text: COLD_PROF_ELSE_ROW })
     if e.md.nodes.len() > 0 || e.md.debug { move_rows_into(mut rows, metadata_rows(e.md)) }
     UnitEmission { ir: "", rows, meta, metadata_count: e.md.nodes.len() }
+}
+
+/// Emit a single standalone `.ll` module for `--emit patch-dylib --patch-def <fqn>`, returning
+/// `(llvm_ir, sig_hash)`. Forces `RtMode.Shared` (host TLS accessors + non-hidden callee decls),
+/// `LocateMode.Strip` (local anonymous blame strings), and appends `@pe_hot_patch_entries`.
+pub fn emit_fn_unit_for_hot_patch(move input: UnitInput, fqn: str) -> (str, u64) fails { Malformed, BodyGap } {
+    input.hot_swap = false
+    input.hot_swap_name = ""
+    input.rt_mode = RtMode.Shared
+    input.locate = LocateMode.Strip
+    input.located = false
+    input.internal_call_sites = 0u64
+    let target = target_from_triple(input.target) ?? fail BodyGap { reason: "target" }
+    let layout = shard_layout(target)
+    let fn_sym = input.self_sym.fn_sym.raw.clone()
+    let sig_m = nominal_unit_module(input.types, input.structs, input.enums, unit_input_min_defs(input, input.function))
+    let sig_memo = unit_emit_memo_for(sig_m, target, build_emit_syms(input))
+    if sig_m.structs.len() > 0 || sig_m.enums.len() > 0 { populate_nominal_layouts(sig_m, mut sig_memo) }
+    let sig_abi = for_function(sig_m, mut sig_memo.abi, input.function)
+    let sig_sret = llvm_sret_ty(sig_m, mut sig_memo, sig_abi.ret)
+    let sig_hash = pe_ext_hotswap_sig_hash(sig_m, input.function, sig_abi, sig_sret)
+
+    let empty_glue: Set<str> = Set.new()
+    let em = emit_fn_unit_in_shard(move input, 2u64, mut empty_glue)?
+    let out = "source_filename = \"hot_patch\"\ntarget datalayout = \"$layout\"\ntarget triple = \"${target_triple_str(target)}\"\n"
+    push_rows_text(mut out, em.rows)
+    out.push(pe_ext_hotswap_patch_footer(fqn, sig_hash, fn_sym))
+    (out, sig_hash)
+}
+
+priv fn target_triple_str(t: LlvmTarget) -> str {
+    match t {
+        .Aarch64MacOs => "arm64-apple-macosx15.0"
+        .X86_64MacOs => "x86_64-apple-macosx15.0"
+        .X86_64Linux => "x86_64-unknown-linux-gnu"
+        .Aarch64Linux => "aarch64-unknown-linux-gnu"
+        .X86_64Windows => "x86_64-pc-windows-msvc"
+        .Aarch64Windows => "aarch64-pc-windows-msvc"
+        .Wasm32Unknown => "wasm32-unknown-unknown"
+        .Wasm32Wasi => "wasm32-wasip1"
+        _ => "arm64-apple-macosx15.0"
+    }
 }

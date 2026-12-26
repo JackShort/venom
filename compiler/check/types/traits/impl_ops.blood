@@ -93,6 +93,7 @@ pub fn impl_op_state(move ctx: Env, type_params: Vec<blood.TypeParam>, op: blood
     s.b.g.header.inline_hint = op.func.inline_hint
     s.b.g.header.cold = op.func.cold
     s.b.g.header.inline_never = op.func.inline_never
+    s.b.g.header.hot_swappable = op.func.hot_swappable
     s.b.g.header.target_features = op.func.target_features
     s.b.g.header.budget = op.func.budget
     s.deterministic = op.func.deterministic
