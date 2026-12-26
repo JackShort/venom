@@ -1,0 +1,117 @@
+/// Unit tests for Venom's `std.math` origins, WGSL/Godot swizzle planner, and operator planner.
+namespace compiler;
+
+priv fn sw_push_le(mut out: Vec<u8>, v: u64, n: u64) {
+    for i in 0..n { out.push(((v >> (i * 8)) & 255).to_u8()) }
+}
+
+priv fn sw_load_le(bytes: [u8; 32], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 { v = v | (bytes[at + i].to_u64() << (i * 8)) }
+    v
+}
+
+priv fn sw_derived_origin(ns: str, name: str) -> (u64, u64) {
+    let data: Vec<u8> = Vec.new()
+    sw_push_le(mut data, ns.len, 8)
+    for i in 0..ns.len { data.push(ns.byte(i)) }
+    sw_push_le(mut data, name.len, 8)
+    for i in 0..name.len { data.push(name.byte(i)) }
+    sw_push_le(mut data, 0, 4)
+    let digest = std.hash.blake3_derive_key("blood.origin.v1", data.view_of())
+    (sw_load_le(digest, 0), sw_load_le(digest, 8))
+}
+
+test "pe_ext std.math origins match blood.origin.v1 derivation" {
+    let table: [(PeMathKind, str); 11] = [
+        (PeMathKind.Vec2, "Vec2"),
+        (PeMathKind.Vec3, "Vec3"),
+        (PeMathKind.Vec3A, "Vec3A"),
+        (PeMathKind.Vec4, "Vec4"),
+        (PeMathKind.DVec2, "DVec2"),
+        (PeMathKind.DVec3, "DVec3"),
+        (PeMathKind.DVec4, "DVec4"),
+        (PeMathKind.Quat, "Quat"),
+        (PeMathKind.Mat3, "Mat3"),
+        (PeMathKind.Mat4, "Mat4"),
+        (PeMathKind.Color, "Color"),
+    ]
+    for i in 0..11 {
+        let (kind, name) = table[i]
+        let (a, b) = sw_derived_origin("std.math", name)
+        assert pe_ext_math_origin(kind) == (a, b)
+        assert pe_ext_math_kind(a, b) == Option.Some(kind)
+    }
+    assert pe_ext_math_kind(0u64, 0u64) is Option.None
+}
+
+test "pe_ext swizzle planner validates spatial/color sets and rejects out-of-range and mixed swizzles" {
+    assert pe_ext_parse_swizzle(PeMathKind.Vec3, "xy") == SwizzlePlan.Swizzle { out_kind: PeMathKind.Vec2, len: 2u8, l0: 0u8, l1: 1u8, l2: 0u8, l3: 0u8 }
+    assert pe_ext_parse_swizzle(PeMathKind.Vec3, "xz") == SwizzlePlan.Swizzle { out_kind: PeMathKind.Vec2, len: 2u8, l0: 0u8, l1: 2u8, l2: 0u8, l3: 0u8 }
+    assert pe_ext_parse_swizzle(PeMathKind.Vec3, "zyx") == SwizzlePlan.Swizzle { out_kind: PeMathKind.Vec3, len: 3u8, l0: 2u8, l1: 1u8, l2: 0u8, l3: 0u8 }
+    assert pe_ext_parse_swizzle(PeMathKind.Vec3, "xxx") == SwizzlePlan.Swizzle { out_kind: PeMathKind.Vec3, len: 3u8, l0: 0u8, l1: 0u8, l2: 0u8, l3: 0u8 }
+    assert pe_ext_parse_swizzle(PeMathKind.Vec4, "xyzw") == SwizzlePlan.Swizzle { out_kind: PeMathKind.Vec4, len: 4u8, l0: 0u8, l1: 1u8, l2: 2u8, l3: 3u8 }
+    assert pe_ext_parse_swizzle(PeMathKind.Color, "rgb") == SwizzlePlan.Swizzle { out_kind: PeMathKind.Vec3, len: 3u8, l0: 0u8, l1: 1u8, l2: 2u8, l3: 0u8 }
+    assert pe_ext_parse_swizzle(PeMathKind.Color, "bgr") == SwizzlePlan.Swizzle { out_kind: PeMathKind.Vec3, len: 3u8, l0: 2u8, l1: 1u8, l2: 0u8, l3: 0u8 }
+    assert pe_ext_parse_swizzle(PeMathKind.Color, "rgba") == SwizzlePlan.Swizzle { out_kind: PeMathKind.Vec4, len: 4u8, l0: 0u8, l1: 1u8, l2: 2u8, l3: 3u8 }
+    assert pe_ext_parse_swizzle(PeMathKind.DVec3, "xz") == SwizzlePlan.Swizzle { out_kind: PeMathKind.DVec2, len: 2u8, l0: 0u8, l1: 2u8, l2: 0u8, l3: 0u8 }
+    assert pe_ext_parse_swizzle(PeMathKind.Vec3A, "x") == SwizzlePlan.Lane1 { lane: 0u8 }
+    assert pe_ext_parse_swizzle(PeMathKind.Vec4, "w") == SwizzlePlan.Lane1 { lane: 3u8 }
+
+    // Out-of-range components are rejected cleanly.
+    assert pe_ext_parse_swizzle(PeMathKind.Vec2, "z") is SwizzlePlan.Invalid
+    assert pe_ext_parse_swizzle(PeMathKind.Vec2, "xz") is SwizzlePlan.Invalid
+    assert pe_ext_parse_swizzle(PeMathKind.Vec3, "w") is SwizzlePlan.Invalid
+    assert pe_ext_parse_swizzle(PeMathKind.Vec3A, "w") is SwizzlePlan.Invalid
+    assert pe_ext_parse_swizzle(PeMathKind.Vec3, "xyzw") is SwizzlePlan.Invalid
+
+    // Mixed spatial + color sets are rejected cleanly (note: real struct field `.raw` is resolved
+    // before swizzle lookup in `agg_named_field`).
+    assert pe_ext_parse_swizzle(PeMathKind.Vec4, "xr") is SwizzlePlan.Invalid
+    assert pe_ext_parse_swizzle(PeMathKind.Color, "rgz") is SwizzlePlan.Invalid
+    assert pe_ext_parse_swizzle(PeMathKind.Vec4, "raw") is SwizzlePlan.Invalid
+
+    // Non-swizzle identifiers pass through untouched.
+    assert pe_ext_parse_swizzle(PeMathKind.Vec4, "qux") is SwizzlePlan.NotSwizzle
+    assert pe_ext_parse_swizzle(PeMathKind.Vec3, "foo") is SwizzlePlan.NotSwizzle
+    assert pe_ext_parse_swizzle(PeMathKind.Mat4, "xy") is SwizzlePlan.NotSwizzle
+
+    assert pe_ext_is_swizzle_spelling("xy")
+    assert pe_ext_is_swizzle_spelling("zyx")
+    assert pe_ext_is_swizzle_spelling("rgba")
+    assert !pe_ext_is_swizzle_spelling("x")
+    assert !pe_ext_is_swizzle_spelling("xr")
+    assert !pe_ext_is_swizzle_spelling("x_axis")
+}
+
+test "pe_ext math operator planner covers vectors, scalars, quats, and matrices" {
+    assert pe_ext_plan_math_binary(Option.Some(PeMathKind.Vec3), 0u8, Option.Some(PeMathKind.Vec3), 0u8, MathBinOp.Add)
+        == Option.Some(MathBinPlan.VecVec { kind: PeMathKind.Vec3, op: MathBinOp.Add })
+    assert pe_ext_plan_math_binary(Option.Some(PeMathKind.Vec3), 0u8, Option.None, 32u8, MathBinOp.Mul)
+        == Option.Some(MathBinPlan.VecScalar { kind: PeMathKind.Vec3, op: MathBinOp.Mul, scalar_on_left: false })
+    assert pe_ext_plan_math_binary(Option.None, 32u8, Option.Some(PeMathKind.Vec3A), 0u8, MathBinOp.Mul)
+        == Option.Some(MathBinPlan.VecScalar { kind: PeMathKind.Vec3A, op: MathBinOp.Mul, scalar_on_left: true })
+    assert pe_ext_plan_math_binary(Option.Some(PeMathKind.DVec3), 0u8, Option.None, 64u8, MathBinOp.Div)
+        == Option.Some(MathBinPlan.VecScalar { kind: PeMathKind.DVec3, op: MathBinOp.Div, scalar_on_left: false })
+    // Scalar / Vec is not valid; mismatched f64 * Vec3 is not valid.
+    assert pe_ext_plan_math_binary(Option.None, 32u8, Option.Some(PeMathKind.Vec3), 0u8, MathBinOp.Div) is Option.None
+    assert pe_ext_plan_math_binary(Option.None, 64u8, Option.Some(PeMathKind.Vec3), 0u8, MathBinOp.Mul) is Option.None
+
+    assert pe_ext_plan_math_binary(Option.Some(PeMathKind.Quat), 0u8, Option.Some(PeMathKind.Quat), 0u8, MathBinOp.Mul)
+        == Option.Some(MathBinPlan.QuatMulQuat)
+    assert pe_ext_plan_math_binary(Option.Some(PeMathKind.Quat), 0u8, Option.Some(PeMathKind.Vec3), 0u8, MathBinOp.Mul)
+        == Option.Some(MathBinPlan.QuatMulVec3 { is_vec3a: false })
+    assert pe_ext_plan_math_binary(Option.Some(PeMathKind.Quat), 0u8, Option.Some(PeMathKind.Vec3A), 0u8, MathBinOp.Mul)
+        == Option.Some(MathBinPlan.QuatMulVec3 { is_vec3a: true })
+    assert pe_ext_plan_math_binary(Option.Some(PeMathKind.Mat3), 0u8, Option.Some(PeMathKind.Vec3), 0u8, MathBinOp.Mul)
+        == Option.Some(MathBinPlan.Mat3MulVec3)
+    assert pe_ext_plan_math_binary(Option.Some(PeMathKind.Mat3), 0u8, Option.Some(PeMathKind.Mat3), 0u8, MathBinOp.Mul)
+        == Option.Some(MathBinPlan.Mat3MulMat3)
+    assert pe_ext_plan_math_binary(Option.Some(PeMathKind.Mat4), 0u8, Option.Some(PeMathKind.Vec4), 0u8, MathBinOp.Mul)
+        == Option.Some(MathBinPlan.Mat4MulVec4)
+    assert pe_ext_plan_math_binary(Option.Some(PeMathKind.Mat4), 0u8, Option.Some(PeMathKind.Mat4), 0u8, MathBinOp.Mul)
+        == Option.Some(MathBinPlan.Mat4MulMat4)
+    assert pe_ext_math_allows_neg(PeMathKind.Vec3)
+    assert pe_ext_math_allows_neg(PeMathKind.Color)
+    assert !pe_ext_math_allows_neg(PeMathKind.Mat4)
+}

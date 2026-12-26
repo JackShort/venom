@@ -243,3 +243,40 @@ struct Outer { code: u64 }
     }
     let _ = ct_check_program_at("${r3_hdr}fn c() -> u64 fails { Boom, Outer } { inline_apply_two(boom_fn, |x| { if x == 0u64 { fail Outer { code: 9u64 } }; x })? }", "t.c", "src/main.blood")?
 }
+
+test "block-scoped non-escaping local closures capture locals, infer types, forward to callbacks, and reject escaping uses" {
+    let hdr = "namespace t;\nstruct Holder { cb: fn(f32) -> f32 }\nfn apply(x: f32, f: |f32| -> f32) -> f32 { f(x) }\n"
+
+    // 1. Annotated capturing local closure invoked multiple times.
+    let ann = ct_check_program_at("${hdr}fn c(k: f32, bias: f32) -> f32 { let scale = |x: f32| -> f32 { x * k + bias }; scale(3.0f32) + scale(4.0f32) }", "t.c", "src/main.blood")?
+    assert ann.cfg.closures.rows.len() == 1
+
+    // 2. Inferred parameter & return capturing local closure.
+    let inf = ct_check_program_at("${hdr}fn c(k: f32, bias: f32) -> f32 { let scale = |x| x * k + bias; scale(3.0f32) }", "t.c", "src/main.blood")?
+    assert inf.cfg.closures.rows.len() == 1
+
+    // 3. Unconstrained param local closure inferred from its call site (`let id = |x| x; id(3.0f32)`).
+    let call_inf = ct_check_program_at("${hdr}fn c() -> f32 { let id = |x| x; id(3.0f32) }", "t.c", "src/main.blood")?
+    assert call_inf.cfg.closures.rows.len() == 1
+
+    // 4. Local closure forwarded to a view-callback HOF parameter.
+    let fwd = ct_check_program_at("${hdr}fn c(k: f32, bias: f32) -> f32 { let scale = |x: f32| -> f32 { x * k + bias }; apply(3.0f32, scale) }", "t.c", "src/main.blood")?
+    assert fwd.cfg.closures.rows.len() == 1
+
+    // 5. Escaping via `return`, block tail, struct field, or rebinding is rejected with SecondClassClosure.
+    for bad in [
+        "${hdr}fn c(k: f32) -> f32 { let scale = |x: f32| -> f32 { x * k }; return scale }",
+        "${hdr}fn c(k: f32) -> f32 { let scale = |x: f32| -> f32 { x * k }; scale }",
+        "${hdr}fn c(k: f32) -> Holder { let scale = |x: f32| -> f32 { x * k }; Holder { cb: scale } }",
+        "${hdr}fn c(k: f32) -> f32 { let scale = |x: f32| -> f32 { x * k }; let g = scale; g(1.0f32) }",
+    ] {
+        let rejected = try {
+            let _ = ct_check_program_at(bad, "t.c", "src/main.blood")?
+            false
+        } catch {
+            blood.Rejected { diags } => diags.any(|d| d.code is blood.Code.SecondClassClosure)
+            other => fail other
+        }
+        assert rejected
+    }
+}

@@ -123,6 +123,121 @@ pub fn call_closure_stored(env: Env, mut s: State, r: Request, c: std.meta.Closu
     val
 }
 
+/// Check a closure literal bound directly to a block-scoped `let` local (`let f = |...| ...`).
+/// Capturing closures stay second-class (`TyNode.Closure`): they may be invoked by name or
+/// forwarded to a view-callback parameter within the binding's scope, while any escaping value
+/// read (`return f`, struct/enum/Vec field, reassignment) is rejected with `SecondClassClosure`.
+pub fn call_closure_local(env: Env, mut s: State, r: Request, c: std.meta.Closure, expected_closure: Option<blood.TyId>) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    if env.own.node is blood.SigNode.Const || env.own.node is blood.SigNode.Refined {
+        fail reject(at, blood.Code.InvalidConstExpression, [])
+    }
+    if c.fails.len() != 0 { fail gap(at, blood.Feature.Closure) }
+    let (exp_params, exp_ret): (Option<Vec<blood.SigParam>>, Option<blood.TyId>) = match expected_closure {
+        Option.Some(cty) => match pat_node(s.b.g.types, cty, at)? {
+            blood.TyNode.Closure { params, ret, .. } => {
+                if params.len() != c.params.len() { fail reject(at, blood.Code.ArgumentArityMismatch, [blood.DiagArg.Num { n: params.len() }, blood.DiagArg.Num { n: c.params.len() }]) }
+                (Option.Some(params), Option.Some(ret))
+            }
+            _ => (Option.None, Option.None)
+        }
+        Option.None => (Option.None, Option.None)
+    }
+    let closure_open_idx = open_closure_index(env.open, r.expr.id.to_u32())
+    let has_open = closure_open_idx is Option.Some
+    let ret_open = match closure_open_idx {
+        Option.Some(oi) => match env.open.entries[oi] {
+            blood.Open.ClosureOpen { ret_open, .. } => ret_open
+            _ => false
+        }
+        Option.None => false
+    }
+    let open_param_cursor: u64 = 0u64
+    let scope = r.scope.clone()
+    let first = s.b.g.locals.rows.len()
+    let locals: Vec<u32> = Vec.with_capacity(c.params.len())
+    let signature: Vec<blood.SigParam> = Vec.with_capacity(c.params.len())
+    for i in 0..c.params.len() {
+        let p = c.params[i]
+        let param_written_open = closure_param_is_open(env.open, closure_open_idx, i, mut open_param_cursor)
+        let (binder, annotation_ty) = match exp_params {
+            Option.Some(ep) => closure_param_binder(env, r.expr.id, i, ep.len(), ep[i].binder, p.binder, param_written_open, at)?
+            Option.None => {
+                let (wb, aty): (blood.Binder, std.meta.Ty) = match p.binder {
+                    std.meta.Binder.View { ty } => (blood.Binder.View, ty)
+                    std.meta.Binder.Mut { ty } => (blood.Binder.Mut, ty)
+                    std.meta.Binder.Move { ty } => (blood.Binder.Move, ty)
+                }
+                if aty.id < env.d.types.len() && env.d.types[aty.id] is std.meta.TyNode.ClosureFrom {
+                    fail gap(at, blood.Feature.Construct { what: blood.Construct.FnTypeFrom })
+                }
+                (wb, aty)
+            }
+        }
+        let param_origin = ExpectOrigin.CallbackParam { site: at, index: i.to_u32() }
+        let id = if param_written_open {
+            match exp_params {
+                Option.Some(ep) => ep[i].ty
+                Option.None => {
+                    let (_, tid) = elab_fresh(mut s, param_origin, InferKind.General)?
+                    tid
+                }
+            }
+        } else {
+            let ann = annotation(env, mut s, annotation_ty, at)?
+            if exp_params is Option.Some(ep) {
+                elab_unify_cty(env, mut s, ep[i].ty, ann, Rel.Exact, param_origin, blood.Code.TypeMismatch)?
+            }
+            ann
+        }
+        let param_is_open = ty_open(mut s, id)
+        let local = new_user_local(mut s, id, binder, env.pres_locals.binder_at(r.expr.id, i))
+        if param_is_open { s.elab.open_locals.push(local) }
+        locals.push(local)
+        scope.push(Binding { name: p.name.clone(), local, binder })
+        signature.push(blood.SigParam { binder, ty: id })
+    }
+    let ret_origin = ExpectOrigin.CallbackResult { site: at }
+    let result = if ret_open {
+        match exp_ret {
+            Option.Some(er) => er
+            Option.None => {
+                let (_, tid) = elab_fresh(mut s, ret_origin, InferKind.General)?
+                tid
+            }
+        }
+    } else {
+        let ann = annotation(env, mut s, c.ret, at)?
+        if exp_ret is Option.Some(er) {
+            elab_unify_cty(env, mut s, er, ann, Rel.Exact, ret_origin, blood.Code.TypeMismatch)?
+        }
+        ann
+    }
+    let unit_default: Option<blood.UVarId> = if ret_open {
+        match s.b.g.types.nodes[blood.Ordinal.index(result)] {
+            blood.TyNode.Infer { var } => Option.Some(var)
+            _ => Option.None
+        }
+    } else { Option.None }
+    let callable = ty(mut s, blood.TyNode.Closure { params: signature, ret: result, forwards_fails: false }, at)?
+    let inner = child_scoped(r, c.body, move scope, Mode.Check { expected: result, origin: ExpectOrigin.CallbackResult { site: site(c.body) } })
+    if r.in_plain_fn {
+        inner.provided = []
+        inner.lazy_unconfirmed = []
+        inner.in_region = false
+        inner.in_plain_fn = true
+    } else {
+        inner.in_region = false
+    }
+    let ambient = if r.in_plain_fn { BodyAmbient.PlainFn } else { BodyAmbient.Scoped }
+    let val = call_closure_run_in(env, mut s, inner, result, unit_default, first, locals, callable, InlineMode.None, false, ambient, false)?
+    if has_open {
+        let final_callable = (elab_try_zonk(mut s, callable)?) ?? callable
+        seal_patch(mut s, SealPatch.ClosureTy { expr: r.expr.id.to_u32(), ty: final_callable })
+    }
+    val
+}
+
 pub fn call_closure_arg(env: Env, mut s: State, r: Request, t: Target, mut inf: Infer, formal: blood.TyId, c: std.meta.Closure, param: u64) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     let (params, ret, plain): (Vec<blood.SigParam>, blood.TyId, bool) = call_callback_formal(t, formal, at)?

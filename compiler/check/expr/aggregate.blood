@@ -228,7 +228,7 @@ pub fn agg_field_of(env: Env, mut s: State, r: Request, base: std.meta.Expr, nam
         blood.TyNode.Named { slot, .. } => {
             let sp = slot.clone()
             let sub = nominal_subst(env, s, bt, at)?
-            agg_named_field(env, mut s, r, b, sp, nominal_sig_view(env, sp, at)?, sub, name, at)?
+            agg_named_field(env, mut s, r, b, bt, sp, nominal_sig_view(env, sp, at)?, sub, name, at)?
         }
         blood.TyNode.Param { .. } => fail gap(at, blood.Feature.Generics)
         _ => fail agg_name_error(at, blood.Code.UnknownField, name)
@@ -276,9 +276,14 @@ priv fn agg_check_indexed_base(env: Env, mut s: State, n: u32, elem: blood.TyId,
     true
 }
 
-priv fn agg_named_field(env: Env, mut s: State, r: Request, b: u32, slot: blood.SlotPath, sig: blood.Sig, sub: Subst, name: str, at: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
+priv fn agg_named_field(env: Env, mut s: State, r: Request, b: u32, bt: blood.TyId, slot: blood.SlotPath, sig: blood.Sig, sub: Subst, name: str, at: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
     match sig.node {
         blood.SigNode.Struct { fields, repr, .. } => {
+            if agg_scan_member(fields, name) is Option.None {
+                if try_math_swizzle(env, mut s, b, bt, sig, name, r.expr)? is Option.Some(sw) {
+                    return sw
+                }
+            }
             let i = agg_read_member(env, fields, slot, name, at)?
             let is_union = repr is blood.StructRepr.Union
             if is_union { agg_union_access(env, s, r, slot, sig, fields[i].ty, name, at)? }

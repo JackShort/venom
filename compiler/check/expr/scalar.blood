@@ -552,6 +552,9 @@ pub fn scalar_binary(env: Env, mut s: State, r: Request, op: std.meta.BinOp, lhs
     let lane_a: Option<blood.TyId> = if first_has_hint && !(f is OpFamily.Logical) {
         scalar_lane(s.b.g.types, first_ty, site(r.expr))?
     } else { .None }
+    let math_sc: Option<blood.TyId> = if first_has_hint && lane_a is .None && scalar_untyped(env, two) {
+        math_scalar_hint(env, mut s, op, first_ty, site(r.expr))?
+    } else { .None }
     let bytes_list = first_has_hint && f is OpFamily.Equality && two.id < env.d.exprs.len()
         && env.d.exprs[two.id] is std.meta.ExprNode.List
         && std_bytes(env, s, scalar_peel_view_ty(s.b.g.types, first_ty), site(r.expr))?
@@ -559,6 +562,8 @@ pub fn scalar_binary(env: Env, mut s: State, r: Request, op: std.meta.BinOp, lhs
         hint
     } else if lane_a is .Some {
         lane_a
+    } else if math_sc is .Some {
+        math_sc
     } else if bytes_list {
         let byte = ty(mut s, blood.TyNode.Int { signed: false, bits: 8 }, site(r.expr))?
         .Some(ty(mut s, blood.TyNode.Slice { elem: byte }, site(r.expr))?)
@@ -619,6 +624,11 @@ pub fn scalar_closed_binary(env: Env, mut s: State, op: std.meta.BinOp, lhs: u32
     if !ty_open(mut s, lt) && !ty_open(mut s, rt) {
         if scalar_lane(s.b.g.types, lt, at)? is Option.Some || scalar_lane(s.b.g.types, rt, at)? is Option.Some {
             return ClosedOp.Done { node: scalar_lane_binary(env, mut s, origin, op, f, left, right)? }
+        }
+        if f is OpFamily.Numeric {
+            if try_math_binary(env, mut s, op, left, lt, right, rt, origin)? is Option.Some(node) {
+                return ClosedOp.Done { node }
+            }
         }
         if f is OpFamily.Equality {
             if scalar_try_slice_eq(env, mut s, op, left, lt, right, rt, reach, at)? is Option.Some(node) {
@@ -776,6 +786,7 @@ pub fn scalar_closed_unary(env: Env, mut s: State, op: std.meta.UnOp, operand: u
     let x = refine_operand(env, mut s, operand, read_at)?
     let t = known_ty(mut s, x, at)?
     if ty_is_never(s.b.g.types, t) { return v_unary(env, mut s, op, x, t, origin)? }
+    if try_math_unary(env, mut s, op, x, t, origin)? is Option.Some(node) { return node }
     let raw_n = s.b.g.types.nodes[blood.Ordinal.index(t)]
     let n = match raw_n { blood.TyNode.Simd { lane, .. } => s.b.g.types.nodes[blood.Ordinal.index(lane)], _ => raw_n }
     let ok = match op {

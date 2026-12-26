@@ -299,6 +299,37 @@ priv fn array_ty_supported_in(s: std.meta.Schema, mask: buf<u8>, ty: std.meta.Ty
     false
 }
 
+/// Whether `ty` is a (possibly nested) container (`[T; N]`, `[T]`, `buf<T>`, `std.Vec<T>`, or
+/// `std.Option<T>`) whose inner element type implements `s.trait_def` (used by `derive_show` so
+/// fields like `Vec<[f32; 3]>`, `Option<[f32; 4]>`, and `Vec<Vec<[u32; 3]>>` format cleanly),
+/// within `ARRAY_DERIVE_DEPTH_CAP`.
+priv fn show_container_supported_in(s: std.meta.Schema, mask: buf<u8>, ty: std.meta.Ty, depth: u64) -> bool {
+    if depth >= ARRAY_DERIVE_DEPTH_CAP || ty.id >= s.types.len() { return false }
+    match s.types[ty.id] {
+        std.meta.TyNode.Array { elem, .. } | std.meta.TyNode.Slice { elem } | std.meta.TyNode.Buf { elem } => {
+            ty_has_impl_in(s, mask, elem) || show_container_supported_in(s, mask, elem, depth + 1)
+        },
+        std.meta.TyNode.Named { def, args } => {
+            if args.len() != 1u64 || def.id >= s.defs.len() { return false }
+            let path: str = s.defs[def.id].path
+            if path != "std.Vec" && path != "std.Option" { return false }
+            let elem: std.meta.Ty = args[0]
+            ty_has_impl_in(s, mask, elem) || show_container_supported_in(s, mask, elem, depth + 1)
+        },
+        _ => false,
+    }
+}
+
+/// Whether `f` should derive `Show` element-wise through a container loop/match rather than a
+/// direct trait call: plain (unrefined), `Read`-only, lacking a direct `Show` impl, with
+/// element type(s) that implement `Show`.
+priv fn field_uses_show_container(s: std.meta.Schema, mask: buf<u8>, f: std.meta.Field, read_only: bool) -> bool {
+    if !read_only || f.refined is std.Option.Some || ty_has_impl_in(s, mask, f.ty) {
+        return false
+    }
+    show_container_supported_in(s, mask, f.ty, 0)
+}
+
 /// Whether `f` should derive element-wise through a `TailLoop` rather than a direct trait call:
 /// plain (unrefined), `Read`-only, lacking a direct impl for its array type, with an element type
 /// that implements `s.trait_def`.
@@ -964,9 +995,10 @@ priv fn show_text(
     show_call(mut b, trait_def, sig, lit)
 }
 
-/// Formats a fixed-size array `[T; N]` as `[a, b, c]` (or `[]` when `N == 0`), matching `Vec<T>`'s
-/// `std.Show` impl without unrolling `N` statements.
-priv fn show_array_expr(
+/// Formats a fixed-size array `[T; N]`, slice `[T]`, `buf<T>`, `std.Vec<T>`, or `std.Option<T>`
+/// whose inner type contains fixed-size arrays (e.g. `Vec<[f32; 3]>`, `Option<[f32; 4]>`,
+/// `Vec<Vec<[u32; 2]>>`), matching `std.Show`'s standard container formatting without unrolling.
+priv fn show_container_expr(
     mut b: std.meta.Builder,
     s: std.meta.Schema,
     mask: buf<u8>,
@@ -976,32 +1008,130 @@ priv fn show_array_expr(
     depth: u64,
 ) -> std.meta.Expr {
     if depth < ARRAY_DERIVE_DEPTH_CAP && !ty_has_impl_in(s, mask, ty) && ty.id < s.types.len() {
-        if s.types[ty.id] is std.meta.TyNode.Array { elem, len } {
-            if len == 0u32 {
-                return show_text(mut b, s.trait_def, sig, "[]")
-            }
-            let open: std.meta.Expr = show_text(mut b, s.trait_def, sig, "[")
-            let close: std.meta.Expr = show_text(mut b, s.trait_def, sig, "]")
-            let sep: std.meta.Expr = show_text(mut b, s.trait_def, sig, ", ")
-            let idx_name: str = "arr_i_${depth}"
-            let idx: std.meta.Expr = std.meta.local(mut b, idx_name)
-            let vi: std.meta.Expr = quote { $value[$idx] }
-            let step: std.meta.Expr = show_array_expr(mut b, s, mask, sig, elem, vi, depth + 1)
-            let bound: std.meta.Expr = std.meta.u64_lit(mut b, len.to_u64())
-            let body: std.meta.Expr = quote {
-                if $idx < $bound {
-                    if $idx > 0u64 { $sep } else { () };
-                    $step;
-                    continue($idx + 1u64)
-                } else {
-                    break ()
+        match s.types[ty.id] {
+            std.meta.TyNode.Array { elem, len } => {
+                if len == 0u32 {
+                    return show_text(mut b, s.trait_def, sig, "[]")
                 }
-            }
-            let inits: std.Vec<std.meta.LoopInit> = [
-                std.meta.LoopInit { name: idx_name, ty: std.meta.u64_ty(mut b), value: std.meta.u64_lit(mut b, 0u64) },
-            ]
-            let lp: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.TailLoop { inits, body })
-            return quote { $open; $lp; $close }
+                let open: std.meta.Expr = show_text(mut b, s.trait_def, sig, "[")
+                let close: std.meta.Expr = show_text(mut b, s.trait_def, sig, "]")
+                let sep: std.meta.Expr = show_text(mut b, s.trait_def, sig, ", ")
+                let idx_name: str = "arr_i_${depth}"
+                let idx: std.meta.Expr = std.meta.local(mut b, idx_name)
+                let vi: std.meta.Expr = quote { $value[$idx] }
+                let step: std.meta.Expr = show_container_expr(mut b, s, mask, sig, elem, vi, depth + 1)
+                let bound: std.meta.Expr = std.meta.u64_lit(mut b, len.to_u64())
+                let body: std.meta.Expr = quote {
+                    if $idx < $bound {
+                        if $idx > 0u64 { $sep } else { () };
+                        $step;
+                        continue($idx + 1u64)
+                    } else {
+                        break ()
+                    }
+                }
+                let inits: std.Vec<std.meta.LoopInit> = [
+                    std.meta.LoopInit { name: idx_name, ty: std.meta.u64_ty(mut b), value: std.meta.u64_lit(mut b, 0u64) },
+                ]
+                let lp: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.TailLoop { inits, body })
+                return quote { $open; $lp; $close }
+            },
+            std.meta.TyNode.Slice { elem } => {
+                let open: std.meta.Expr = show_text(mut b, s.trait_def, sig, "[")
+                let close: std.meta.Expr = show_text(mut b, s.trait_def, sig, "]")
+                let sep: std.meta.Expr = show_text(mut b, s.trait_def, sig, ", ")
+                let idx_name: str = "arr_i_${depth}"
+                let idx: std.meta.Expr = std.meta.local(mut b, idx_name)
+                let vi: std.meta.Expr = quote { $value[$idx] }
+                let step: std.meta.Expr = show_container_expr(mut b, s, mask, sig, elem, vi, depth + 1)
+                let body: std.meta.Expr = quote {
+                    if $idx < $value.len {
+                        if $idx > 0u64 { $sep } else { () };
+                        $step;
+                        continue($idx + 1u64)
+                    } else {
+                        break ()
+                    }
+                }
+                let inits: std.Vec<std.meta.LoopInit> = [
+                    std.meta.LoopInit { name: idx_name, ty: std.meta.u64_ty(mut b), value: std.meta.u64_lit(mut b, 0u64) },
+                ]
+                let lp: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.TailLoop { inits, body })
+                return quote { $open; $lp; $close }
+            },
+            std.meta.TyNode.Buf { elem } => {
+                let open: std.meta.Expr = show_text(mut b, s.trait_def, sig, "[")
+                let close: std.meta.Expr = show_text(mut b, s.trait_def, sig, "]")
+                let sep: std.meta.Expr = show_text(mut b, s.trait_def, sig, ", ")
+                let idx_name: str = "arr_i_${depth}"
+                let idx: std.meta.Expr = std.meta.local(mut b, idx_name)
+                let vi: std.meta.Expr = quote { std.buf.get($value, $idx) }
+                let step: std.meta.Expr = show_container_expr(mut b, s, mask, sig, elem, vi, depth + 1)
+                let body: std.meta.Expr = quote {
+                    if $idx < std.buf.len($value) {
+                        if $idx > 0u64 { $sep } else { () };
+                        $step;
+                        continue($idx + 1u64)
+                    } else {
+                        break ()
+                    }
+                }
+                let inits: std.Vec<std.meta.LoopInit> = [
+                    std.meta.LoopInit { name: idx_name, ty: std.meta.u64_ty(mut b), value: std.meta.u64_lit(mut b, 0u64) },
+                ]
+                let lp: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.TailLoop { inits, body })
+                return quote { $open; $lp; $close }
+            },
+            std.meta.TyNode.Named { def, args } => {
+                if args.len() == 1u64 && def.id < s.defs.len() {
+                    let path: str = s.defs[def.id].path
+                    let elem: std.meta.Ty = args[0]
+                    if path == "std.Vec" {
+                        let open: std.meta.Expr = show_text(mut b, s.trait_def, sig, "[")
+                        let close: std.meta.Expr = show_text(mut b, s.trait_def, sig, "]")
+                        let sep: std.meta.Expr = show_text(mut b, s.trait_def, sig, ", ")
+                        let idx_name: str = "arr_i_${depth}"
+                        let idx: std.meta.Expr = std.meta.local(mut b, idx_name)
+                        let vi: std.meta.Expr = quote { std.buf.get($value.items, $idx) }
+                        let step: std.meta.Expr = show_container_expr(mut b, s, mask, sig, elem, vi, depth + 1)
+                        let body: std.meta.Expr = quote {
+                            if $idx < std.buf.len($value.items) {
+                                if $idx > 0u64 { $sep } else { () };
+                                $step;
+                                continue($idx + 1u64)
+                            } else {
+                                break ()
+                            }
+                        }
+                        let inits: std.Vec<std.meta.LoopInit> = [
+                            std.meta.LoopInit { name: idx_name, ty: std.meta.u64_ty(mut b), value: std.meta.u64_lit(mut b, 0u64) },
+                        ]
+                        let lp: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.TailLoop { inits, body })
+                        return quote { $open; $lp; $close }
+                    } else if path == "std.Option" {
+                        let vname: str = "opt_v_${depth}"
+                        let none_pat: std.meta.Pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: def, variant: "None", fields: [] })
+                        let none_body: std.meta.Expr = show_text(mut b, s.trait_def, sig, "Option.None")
+                        let bind_pat: std.meta.Pat = std.meta.push_pat(mut b, std.meta.PatNode.Bind { name: vname.clone() })
+                        let some_pat: std.meta.Pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant {
+                            ty: def,
+                            variant: "Some",
+                            fields: [std.meta.PatField { name: "value", pat: bind_pat }],
+                        })
+                        let vexpr: std.meta.Expr = std.meta.local(mut b, vname)
+                        let head: std.meta.Expr = show_text(mut b, s.trait_def, sig, "Option.Some { value: ")
+                        let inner: std.meta.Expr = show_container_expr(mut b, s, mask, sig, elem, vexpr, depth + 1)
+                        let tail: std.meta.Expr = show_text(mut b, s.trait_def, sig, " }")
+                        let some_body: std.meta.Expr = quote { $head; $inner; $tail }
+                        let arms: std.Vec<std.meta.MatchArm> = [
+                            std.meta.arm(mut b, none_pat, none_body),
+                            std.meta.arm(mut b, some_pat, some_body),
+                        ]
+                        return quote { match $value { ..$arms } }
+                    }
+                }
+            },
+            _ => (),
         }
     }
     show_call(mut b, s.trait_def, sig, value)
@@ -1030,15 +1160,15 @@ priv fn show_record(
         text.push(f.name)
         text.push(": ")
         let has_override: bool = std.meta.has_attr(f.attrs, sig.name)?
-        let is_arr: bool = !has_override && field_uses_array_loop(s, mask, f, read_only)
-        if has_override || is_arr || field_takes_part_in(s, mask, f)? {
+        let is_container: bool = !has_override && field_uses_show_container(s, mask, f, read_only)
+        if has_override || is_container || field_takes_part_in(s, mask, f)? {
             let chunk: std.meta.Expr = quote { $text }
             text = ""
             stmts.push(show_call(mut b, s.trait_def, sig, chunk))
             let op: std.meta.Operand = ops[i]
             let val: std.meta.Expr = std.meta.read_op(mut b, op)
-            if is_arr {
-                stmts.push(show_array_expr(mut b, s, mask, sig, f.ty, val, 0))
+            if is_container {
+                stmts.push(show_container_expr(mut b, s, mask, sig, f.ty, val, 0))
             } else {
                 stmts.push(std.meta.show_field(mut b, s.trait_def, sig, f.attrs, std.meta.field_self(f), val)?)
             }

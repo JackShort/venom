@@ -235,9 +235,9 @@ priv fn row_eq(a: Row, b: Row) -> bool {
 
 /// Exhaustive 172-row parity check pinning every field of `row_at`, `row_of`, `shape_of`,
 /// `accepts`, `binder_at`, `binder_of`, `caps_of`, `host_caps_of`, `index_of` and `id_of` against `ROWS`.
-test "exhaustive 172-row parity between ROWS and fast metadata / row_at lookups" {
+test "exhaustive 174-row parity between ROWS and fast metadata / row_at lookups" {
     let all: Vec<IntrinsicId> = std.Variants.values()
-    assert ROWS.len() == 172 && all.len() == ROWS.len()
+    assert ROWS.len() == 174 && all.len() == ROWS.len()
     let bb = row_at(IntrinsicId.RtBindBorrow)
     assert bb.views_first && bb.deterministic && bb.total && bb.caps == blood.Cap.Unsafe.bit() && id_of("rt_bind_borrow") is Option.Some(IntrinsicId.RtBindBorrow)
     assert id_of("cpu_has") is Option.Some(IntrinsicId.CpuHas)
@@ -252,6 +252,12 @@ test "exhaustive 172-row parity between ROWS and fast metadata / row_at lookups"
     let oo = row_at(.OffsetOf)
     assert oo.id == .OffsetOf && oo.id.index() == 171 && oo.total && oo.deterministic && !oo.worker_sync && oo.target_abi && oo.transient && oo.caps == 0 && host_caps_of_id(.OffsetOf) == 0 && oo.args.len() == 1 && oo.args[0] is .Index && oo.types.len() == 1 && oo.types[0] is .Index && oo.ret is .Index
     assert id_of("offset_of") is .Some(.OffsetOf)
+    let sq = row_at(.SimdSqrt)
+    assert sq.id == .SimdSqrt && sq.id.index() == 172 && sq.total && sq.deterministic && sq.caps == 0 && sq.args.len() == 1 && sq.ret is .Simd
+    assert id_of("simd_sqrt") is .Some(.SimdSqrt)
+    let ab = row_at(.SimdAbs)
+    assert ab.id == .SimdAbs && ab.id.index() == 173 && ab.total && ab.deterministic && ab.caps == 0 && ab.args.len() == 1 && ab.ret is .Simd
+    assert id_of("simd_abs") is .Some(.SimdAbs)
     let rows = ROWS
     let unsafe_bit = blood.Cap.Unsafe.bit()
     for i in 0..rows.len {

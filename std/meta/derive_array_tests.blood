@@ -488,3 +488,50 @@ test "derived Show borrows non-Copy structs with fixed arrays without moving, mu
     assert "${owned}" == want
     assert owned.name == "pkt" && owned.id == [0u8, 255u8, 1u8, 2u8]
 }
+
+@derive(std.Show)
+priv struct ShowMeshData {
+    priv positions: Vec<[f32; 3]>,
+    priv indices: Vec<[u32; 3]>,
+    priv bounds: [f32; 4],
+    priv tint: Option<[u8; 4]>,
+    priv nested: Vec<Vec<[u32; 2]>>,
+    priv tags: Vec<[str; 2]>,
+}
+
+@derive(std.Show)
+priv enum ShowMeshTree {
+    Leaf { tris: Vec<[u32; 3]> },
+    Group { label: str, kids: Vec<ShowMeshTree> },
+}
+
+test "derived Show formats Vec<[T; N]>, Option<[T; N]>, nested Vec<Vec<[T; N]>>, and recursive enum Vec<[T; N]>" {
+    let mesh = ShowMeshData {
+        positions: [[1.0f32, 2.0f32, 3.0f32], [4.5f32, -1.0f32, 0.0f32]],
+        indices: [[0u32, 1u32, 2u32], [2u32, 3u32, 0u32]],
+        bounds: [0.0f32, 1.0f32, 2.0f32, 3.0f32],
+        tint: Option<[u8; 4]>.Some([255u8, 128u8, 64u8, 255u8]),
+        nested: [[[1u32, 2u32], [3u32, 4u32]], []],
+        tags: [["a", "b"], ["c", "d"]],
+    }
+    let want: str = "ShowMeshData { positions: [[1.0, 2.0, 3.0], [4.5, -1.0, 0.0]], indices: [[0, 1, 2], [2, 3, 0]], bounds: [0.0, 1.0, 2.0, 3.0], tint: Option.Some { value: [255, 128, 64, 255] }, nested: [[[1, 2], [3, 4]], []], tags: [[a, b], [c, d]] }"
+    assert show_str(mesh) == want
+
+    let empty = ShowMeshData {
+        positions: [],
+        indices: [],
+        bounds: [0.0f32; 4],
+        tint: Option<[u8; 4]>.None,
+        nested: [],
+        tags: [],
+    }
+    assert show_str(empty)
+        == "ShowMeshData { positions: [], indices: [], bounds: [0.0, 0.0, 0.0, 0.0], tint: Option.None, nested: [], tags: [] }"
+
+    let tree = ShowMeshTree.Group {
+        label: "root",
+        kids: [ShowMeshTree.Leaf { tris: [[0u32, 1u32, 2u32]] }],
+    }
+    assert show_str(tree)
+        == "ShowMeshTree.Group { label: root, kids: [ShowMeshTree.Leaf { tris: [[0, 1, 2]] }] }"
+}

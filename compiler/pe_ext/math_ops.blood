@@ -1,0 +1,106 @@
+/// Venom (`compiler/pe_ext`) operator planner for first-class `std.math` types.
+///
+/// Maps `(lhs, op, rhs)` pairs involving `std.math.{Vec2, Vec3, Vec3A, Vec4, DVec2, DVec3, DVec4,
+/// Quat, Mat3, Mat4, Color}` and scalar `f32`/`f64` operands to deterministic IEEE-754 operator
+/// lowering plans consumed by `compiler/check/expr/math_ops.blood`.
+namespace compiler;
+
+/// Arithmetic binary operator subset supported on `std.math` types.
+@derive(std.Eq, std.Show, Copy)
+pub enum MathBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// Planned lowering for a `std.math` binary operator.
+@derive(std.Eq, std.Show, Copy)
+pub enum MathBinPlan {
+    /// Component-wise vector/color `+`, `-`, `*`, `/`.
+    VecVec { kind: PeMathKind, op: MathBinOp },
+    /// Vector/color scaled by `f32`/`f64` (`v * s`, `s * v`, `v / s`).
+    VecScalar { kind: PeMathKind, op: MathBinOp, scalar_on_left: bool },
+    /// Hamilton quaternion product `Quat * Quat -> Quat`.
+    QuatMulQuat,
+    /// Quaternion rotation of 3D vector (`Quat * Vec3 -> Vec3` or `Quat * Vec3A -> Vec3A`).
+    QuatMulVec3 { is_vec3a: bool },
+    /// Column-major `Mat3 * Vec3 -> Vec3`.
+    Mat3MulVec3,
+    /// Column-major `Mat3 * Mat3 -> Mat3`.
+    Mat3MulMat3,
+    /// Column-major `Mat4 * Vec4 -> Vec4`.
+    Mat4MulVec4,
+    /// Column-major `Mat4 * Mat4 -> Mat4`.
+    Mat4MulMat4,
+}
+
+/// Whether `kind` supports component-wise vector/color arithmetic (`+`, `-`, `*`, `/`, scalar `*`/`/`).
+pub fn pe_ext_math_is_arith_vec(k: PeMathKind) -> bool {
+    k is PeMathKind.Vec2 | PeMathKind.Vec3 | PeMathKind.Vec3A | PeMathKind.Vec4
+        | PeMathKind.DVec2 | PeMathKind.DVec3 | PeMathKind.DVec4 | PeMathKind.Color
+}
+
+/// Whether `kind` supports unary negation `-x`.
+pub fn pe_ext_math_allows_neg(k: PeMathKind) -> bool {
+    pe_ext_math_is_arith_vec(k) || k is PeMathKind.Quat
+}
+
+/// Scalar float hint width (`32` or `64`, or `0` if none) when multiplying/dividing a `std.math`
+/// vector/color with an untyped float literal (`dir * 2.0`, `2.0 * dir`, `dir / 2.0`).
+pub fn pe_ext_math_scalar_hint_bits(k: PeMathKind, op: MathBinOp) -> u8 {
+    if !pe_ext_math_is_arith_vec(k) { return 0u8 }
+    if !(op is MathBinOp.Mul | MathBinOp.Div) { return 0u8 }
+    pe_ext_math_scalar_bits(k)
+}
+
+/// Plan a binary operator on `(lhs, rhs)` where `lhs_float_bits` / `rhs_float_bits` is `32` for
+/// `f32`, `64` for `f64`, or `0` otherwise. Returns `None` if this pair is not a valid `std.math`
+/// operator combination (letting normal typechecking report `InvalidOperator`/`TypeMismatch`).
+pub fn pe_ext_plan_math_binary(
+    lhs_kind: Option<PeMathKind>,
+    lhs_float_bits: u8,
+    rhs_kind: Option<PeMathKind>,
+    rhs_float_bits: u8,
+    op: MathBinOp,
+) -> Option<MathBinPlan> {
+    match (lhs_kind, rhs_kind) {
+        (Option.Some(lk), Option.Some(rk)) => {
+            if lk == rk && pe_ext_math_is_arith_vec(lk) {
+                return Option.Some(MathBinPlan.VecVec { kind: lk, op })
+            }
+            if op is MathBinOp.Mul {
+                match (lk, rk) {
+                    (PeMathKind.Quat, PeMathKind.Quat) => return Option.Some(MathBinPlan.QuatMulQuat)
+                    (PeMathKind.Quat, PeMathKind.Vec3) => return Option.Some(MathBinPlan.QuatMulVec3 { is_vec3a: false })
+                    (PeMathKind.Quat, PeMathKind.Vec3A) => return Option.Some(MathBinPlan.QuatMulVec3 { is_vec3a: true })
+                    (PeMathKind.Mat3, PeMathKind.Vec3) => return Option.Some(MathBinPlan.Mat3MulVec3)
+                    (PeMathKind.Mat3, PeMathKind.Mat3) => return Option.Some(MathBinPlan.Mat3MulMat3)
+                    (PeMathKind.Mat4, PeMathKind.Vec4) => return Option.Some(MathBinPlan.Mat4MulVec4)
+                    (PeMathKind.Mat4, PeMathKind.Mat4) => return Option.Some(MathBinPlan.Mat4MulMat4)
+                    _ => ()
+                }
+            }
+            Option.None
+        }
+        (Option.Some(lk), Option.None) => {
+            if pe_ext_math_is_arith_vec(lk)
+                && (op is MathBinOp.Mul | MathBinOp.Div)
+                && rhs_float_bits == pe_ext_math_scalar_bits(lk)
+            {
+                return Option.Some(MathBinPlan.VecScalar { kind: lk, op, scalar_on_left: false })
+            }
+            Option.None
+        }
+        (Option.None, Option.Some(rk)) => {
+            if pe_ext_math_is_arith_vec(rk)
+                && op is MathBinOp.Mul
+                && lhs_float_bits == pe_ext_math_scalar_bits(rk)
+            {
+                return Option.Some(MathBinPlan.VecScalar { kind: rk, op, scalar_on_left: true })
+            }
+            Option.None
+        }
+        (Option.None, Option.None) => Option.None,
+    }
+}

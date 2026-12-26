@@ -1,0 +1,244 @@
+/// Venom (`compiler/pe_ext`) engine math type origins and WGSL/Godot-style vector swizzle planner.
+///
+/// Pure, zero-dependency classifier shared across `blood.query`, `blood.check`, and tests so
+/// upstream `anomalyco/blood` merges stay clean while supporting:
+/// - `std.math.{Vec2, Vec3, Vec3A, Vec4, DVec2, DVec3, DVec4, Quat, Mat3, Mat4, Color}` lookup
+///   by canonical `blood.origin.v1` digest (so package-local shadowing structs like `pe_math.Vec3`
+///   never collide with prelude `std.math.Vec3`).
+/// - Validated 2-, 3-, and 4-component read swizzles (`[xyzw]{2,4}` and `[rgba]{2,4}`, rejecting
+///   mixed spatial/color sets and out-of-range components like `Vec2.z` or `Vec3.w` at typecheck).
+/// - Single-component `.x`/`.y`/`.z`/`.w` (and `.r`/`.g`/`.b`/`.a`) reads on SIMD-backed
+///   `Vec3A` and `Vec4`.
+namespace compiler;
+
+/// Canonical `std.math` engine math nominal types recognized by Venom's operators & swizzles.
+@derive(std.Eq, std.Show, Copy)
+pub enum PeMathKind {
+    Vec2,
+    Vec3,
+    Vec3A,
+    Vec4,
+    DVec2,
+    DVec3,
+    DVec4,
+    Quat,
+    Mat3,
+    Mat4,
+    Color,
+}
+
+// Pinned `blood.origin.v1` digests of `("std.math", name, 0)`.
+pub const PE_MATH_VEC2_A: u64 = 143516876204686539u64
+pub const PE_MATH_VEC2_B: u64 = 17794301262770694077u64
+pub const PE_MATH_VEC3_A: u64 = 3557249677036713308u64
+pub const PE_MATH_VEC3_B: u64 = 10519550657965835664u64
+pub const PE_MATH_VEC3A_A: u64 = 4113122942896903831u64
+pub const PE_MATH_VEC3A_B: u64 = 17948308816997081050u64
+pub const PE_MATH_VEC4_A: u64 = 15528963039935014722u64
+pub const PE_MATH_VEC4_B: u64 = 3745990356682963034u64
+pub const PE_MATH_DVEC2_A: u64 = 1652137690480576875u64
+pub const PE_MATH_DVEC2_B: u64 = 4537202342724107040u64
+pub const PE_MATH_DVEC3_A: u64 = 6554563911442195u64
+pub const PE_MATH_DVEC3_B: u64 = 6089843114395865771u64
+pub const PE_MATH_DVEC4_A: u64 = 17163635630290451756u64
+pub const PE_MATH_DVEC4_B: u64 = 1072814587732152899u64
+pub const PE_MATH_QUAT_A: u64 = 1651680767192176236u64
+pub const PE_MATH_QUAT_B: u64 = 14233542844586658575u64
+pub const PE_MATH_MAT3_A: u64 = 15152222879982280098u64
+pub const PE_MATH_MAT3_B: u64 = 15197800787526265920u64
+pub const PE_MATH_MAT4_A: u64 = 7815820740247348375u64
+pub const PE_MATH_MAT4_B: u64 = 10845152045038330140u64
+pub const PE_MATH_COLOR_A: u64 = 8434741511058817372u64
+pub const PE_MATH_COLOR_B: u64 = 18099108323264314832u64
+
+/// Map a nominal's `(origin.a, origin.b)` to its `PeMathKind`, or `None`.
+pub fn pe_ext_math_kind(a: u64, b: u64) -> Option<PeMathKind> {
+    if a == PE_MATH_VEC2_A && b == PE_MATH_VEC2_B { return Option.Some(PeMathKind.Vec2) }
+    if a == PE_MATH_VEC3_A && b == PE_MATH_VEC3_B { return Option.Some(PeMathKind.Vec3) }
+    if a == PE_MATH_VEC3A_A && b == PE_MATH_VEC3A_B { return Option.Some(PeMathKind.Vec3A) }
+    if a == PE_MATH_VEC4_A && b == PE_MATH_VEC4_B { return Option.Some(PeMathKind.Vec4) }
+    if a == PE_MATH_DVEC2_A && b == PE_MATH_DVEC2_B { return Option.Some(PeMathKind.DVec2) }
+    if a == PE_MATH_DVEC3_A && b == PE_MATH_DVEC3_B { return Option.Some(PeMathKind.DVec3) }
+    if a == PE_MATH_DVEC4_A && b == PE_MATH_DVEC4_B { return Option.Some(PeMathKind.DVec4) }
+    if a == PE_MATH_QUAT_A && b == PE_MATH_QUAT_B { return Option.Some(PeMathKind.Quat) }
+    if a == PE_MATH_MAT3_A && b == PE_MATH_MAT3_B { return Option.Some(PeMathKind.Mat3) }
+    if a == PE_MATH_MAT4_A && b == PE_MATH_MAT4_B { return Option.Some(PeMathKind.Mat4) }
+    if a == PE_MATH_COLOR_A && b == PE_MATH_COLOR_B { return Option.Some(PeMathKind.Color) }
+    Option.None
+}
+
+/// Pinned `(origin.a, origin.b)` for `k`.
+pub fn pe_ext_math_origin(k: PeMathKind) -> (u64, u64) {
+    match k {
+        PeMathKind.Vec2 => (PE_MATH_VEC2_A, PE_MATH_VEC2_B)
+        PeMathKind.Vec3 => (PE_MATH_VEC3_A, PE_MATH_VEC3_B)
+        PeMathKind.Vec3A => (PE_MATH_VEC3A_A, PE_MATH_VEC3A_B)
+        PeMathKind.Vec4 => (PE_MATH_VEC4_A, PE_MATH_VEC4_B)
+        PeMathKind.DVec2 => (PE_MATH_DVEC2_A, PE_MATH_DVEC2_B)
+        PeMathKind.DVec3 => (PE_MATH_DVEC3_A, PE_MATH_DVEC3_B)
+        PeMathKind.DVec4 => (PE_MATH_DVEC4_A, PE_MATH_DVEC4_B)
+        PeMathKind.Quat => (PE_MATH_QUAT_A, PE_MATH_QUAT_B)
+        PeMathKind.Mat3 => (PE_MATH_MAT3_A, PE_MATH_MAT3_B)
+        PeMathKind.Mat4 => (PE_MATH_MAT4_A, PE_MATH_MAT4_B)
+        PeMathKind.Color => (PE_MATH_COLOR_A, PE_MATH_COLOR_B)
+    }
+}
+
+/// Short display name for diagnostics.
+pub fn pe_ext_math_name(k: PeMathKind) -> str {
+    match k {
+        PeMathKind.Vec2 => "std.math.Vec2"
+        PeMathKind.Vec3 => "std.math.Vec3"
+        PeMathKind.Vec3A => "std.math.Vec3A"
+        PeMathKind.Vec4 => "std.math.Vec4"
+        PeMathKind.DVec2 => "std.math.DVec2"
+        PeMathKind.DVec3 => "std.math.DVec3"
+        PeMathKind.DVec4 => "std.math.DVec4"
+        PeMathKind.Quat => "std.math.Quat"
+        PeMathKind.Mat3 => "std.math.Mat3"
+        PeMathKind.Mat4 => "std.math.Mat4"
+        PeMathKind.Color => "std.math.Color"
+    }
+}
+
+/// Scalar element width in bits (`32` for `f32`, `64` for `f64`).
+pub fn pe_ext_math_scalar_bits(k: PeMathKind) -> u8 {
+    match k {
+        PeMathKind.DVec2 | PeMathKind.DVec3 | PeMathKind.DVec4 => 64u8
+        _ => 32u8
+    }
+}
+
+/// Whether `k` stores its components in a single `raw: simd<f32, 4>` field.
+pub fn pe_ext_math_is_simd4(k: PeMathKind) -> bool {
+    k is PeMathKind.Vec3A | PeMathKind.Vec4
+}
+
+/// Swizzleable component count (`2`, `3`, `4`), or `0` for non-vector types (`Quat`, `Mat3`, `Mat4`).
+pub fn pe_ext_math_vec_arity(k: PeMathKind) -> u8 {
+    match k {
+        PeMathKind.Vec2 | PeMathKind.DVec2 => 2u8
+        PeMathKind.Vec3 | PeMathKind.Vec3A | PeMathKind.DVec3 => 3u8
+        PeMathKind.Vec4 | PeMathKind.DVec4 | PeMathKind.Color => 4u8
+        PeMathKind.Quat | PeMathKind.Mat3 | PeMathKind.Mat4 => 0u8
+    }
+}
+
+/// Decoded swizzle action for a field access `base.<name>` on a `std.math` vector/color type.
+@derive(std.Eq, std.Show)
+pub enum SwizzlePlan {
+    /// Not a swizzle spelling — fall back to normal unknown-field handling.
+    NotSwizzle,
+    /// Single-component read (`Vec3A.x`, `Vec4.w`, `Color.x`, `Vec3.r`).
+    Lane1 { lane: u8 },
+    /// 2-, 3-, or 4-component swizzle returning `out_kind`.
+    Swizzle { out_kind: PeMathKind, len: u8, l0: u8, l1: u8, l2: u8, l3: u8 },
+    /// Swizzle syntax recognized but invalid (mixed sets or out-of-range component).
+    Invalid { reason: str },
+}
+
+priv fn swizzle_spatial_lane(b: u8) -> i32 {
+    if b == 120u8 { 0 }       // 'x'
+    else if b == 121u8 { 1 }  // 'y'
+    else if b == 122u8 { 2 }  // 'z'
+    else if b == 119u8 { 3 }  // 'w'
+    else { -1 }
+}
+
+priv fn swizzle_color_lane(b: u8) -> i32 {
+    if b == 114u8 { 0 }       // 'r'
+    else if b == 103u8 { 1 }  // 'g'
+    else if b == 98u8 { 2 }   // 'b'
+    else if b == 97u8 { 3 }   // 'a'
+    else { -1 }
+}
+
+/// Fast coarse spelling check used by `FrontExprFlags` to decide whether a body may construct a
+/// swizzle result (`Vec2`, `Vec3`, `Vec4`, `DVec2`, `DVec3`, `DVec4`) not otherwise named in the
+/// body's signature.
+pub fn pe_ext_is_swizzle_spelling(name: str) -> bool {
+    let n = name.len
+    if n < 2u64 || n > 4u64 { return false }
+    let has_s = false
+    let has_c = false
+    for i in 0..n {
+        let b = name.byte(i)
+        let s = swizzle_spatial_lane(b)
+        let c = swizzle_color_lane(b)
+        if s >= 0 { has_s = true }
+        else if c >= 0 { has_c = true }
+        else { return false }
+    }
+    !(has_s && has_c)
+}
+
+priv fn swizzle_valid_desc(arity: u8, is_color_set: bool) -> str {
+    if is_color_set {
+        if arity == 2u8 { "`r`, `g`" }
+        else if arity == 3u8 { "`r`, `g`, `b`" }
+        else { "`r`, `g`, `b`, `a`" }
+    } else {
+        if arity == 2u8 { "`x`, `y`" }
+        else if arity == 3u8 { "`x`, `y`, `z`" }
+        else { "`x`, `y`, `z`, `w`" }
+    }
+}
+
+/// Parse and validate `base.<name>` as a WGSL/Godot-style swizzle on `kind`.
+pub fn pe_ext_parse_swizzle(kind: PeMathKind, name: str) -> SwizzlePlan {
+    let arity = pe_ext_math_vec_arity(kind)
+    if arity == 0u8 { return SwizzlePlan.NotSwizzle }
+    let n = name.len
+    if n == 0u64 || n > 4u64 { return SwizzlePlan.NotSwizzle }
+    let lanes: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let has_s = false
+    let has_c = false
+    for i in 0..n {
+        let b = name.byte(i)
+        let s = swizzle_spatial_lane(b)
+        let c = swizzle_color_lane(b)
+        if s >= 0 {
+            has_s = true
+            lanes[i] = s.to_u8()
+        } else if c >= 0 {
+            has_c = true
+            lanes[i] = c.to_u8()
+        } else {
+            return SwizzlePlan.NotSwizzle
+        }
+    }
+    if has_s && has_c {
+        return SwizzlePlan.Invalid {
+            reason: "cannot mix spatial (`x,y,z,w`) and color (`r,g,b,a`) swizzle components in `.${name}`",
+        }
+    }
+    for i in 0..n {
+        if lanes[i] >= arity {
+            let desc = swizzle_valid_desc(arity, has_c)
+            return SwizzlePlan.Invalid {
+                reason: "swizzle `.${name}` references a component out of range for `${pe_ext_math_name(kind)}` (valid components: ${desc})",
+            }
+        }
+    }
+    if n == 1u64 {
+        return SwizzlePlan.Lane1 { lane: lanes[0] }
+    }
+    let is_f64 = pe_ext_math_scalar_bits(kind) == 64u8
+    let out_kind: PeMathKind = if is_f64 {
+        if n == 2u64 { PeMathKind.DVec2 }
+        else if n == 3u64 { PeMathKind.DVec3 }
+        else { PeMathKind.DVec4 }
+    } else {
+        if n == 2u64 { PeMathKind.Vec2 }
+        else if n == 3u64 { PeMathKind.Vec3 }
+        else { PeMathKind.Vec4 }
+    }
+    SwizzlePlan.Swizzle {
+        out_kind,
+        len: n.to_u8(),
+        l0: lanes[0],
+        l1: lanes[1],
+        l2: lanes[2],
+        l3: lanes[3],
+    }
+}

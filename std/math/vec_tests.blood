@@ -1,0 +1,148 @@
+/// Tests for first-class engine math types (`Vec2`, `Vec3`, `Vec3A`, `Vec4`, `DVec2`, `DVec3`,
+/// `DVec4`, `Quat`, `Mat3`, `Mat4`, `Color`), native operators, WGSL/Godot swizzles, and Pod layout.
+namespace std.math_vec_tests;
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool { std.f32.abs(a - b) <= eps }
+priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool { std.f64.abs(a - b) <= eps }
+
+test "std.math engine types have exact C/Pod sizes and alignments" {
+    assert std.mem.size_of<Vec2>() == 8u64 && std.mem.align_of<Vec2>() == 4u64
+    assert std.mem.size_of<Vec3>() == 12u64 && std.mem.align_of<Vec3>() == 4u64
+    assert std.mem.size_of<Vec3A>() == 16u64 && std.mem.align_of<Vec3A>() == 16u64
+    assert std.mem.size_of<Vec4>() == 16u64 && std.mem.align_of<Vec4>() == 16u64
+    assert std.mem.size_of<DVec2>() == 16u64 && std.mem.align_of<DVec2>() == 8u64
+    assert std.mem.size_of<DVec3>() == 24u64 && std.mem.align_of<DVec3>() == 8u64
+    assert std.mem.size_of<DVec4>() == 32u64 && std.mem.align_of<DVec4>() == 8u64
+    assert std.mem.size_of<Quat>() == 16u64 && std.mem.align_of<Quat>() == 4u64
+    assert std.mem.size_of<Mat3>() == 36u64 && std.mem.align_of<Mat3>() == 4u64
+    assert std.mem.size_of<Mat4>() == 64u64 && std.mem.align_of<Mat4>() == 16u64
+    assert std.mem.size_of<Color>() == 16u64 && std.mem.align_of<Color>() == 4u64
+
+    // Pod byte round-trip works with zero unsafe.
+    let v = Vec3.new(1.5f32, -2.25f32, 4.0f32)
+    let raw = std.pod.to_bytes(v)
+    assert raw.len() == 12u64
+    assert std.pod.from_bytes<Vec3>(raw.view_of()) == Result<Vec3, std.PodError>.Ok(v)
+}
+
+test "std.math native operators on Vec2/Vec3/Vec3A/Vec4/DVec/Color/Quat/Mat3/Mat4" {
+    let pos = Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    let dir = Vec3.new(0.0f32, 1.0f32, -1.0f32)
+    let speed: f32 = 10.0f32
+    let dt: f32 = 0.5f32
+    let next = pos + dir * speed * dt
+    assert next == Vec3.new(1.0f32, 7.0f32, -2.0f32)
+
+    // Untyped float literal scalar broadcast on both sides + unary negation.
+    let scaled_l = 2.0 * pos
+    let scaled_r = pos * 2.0
+    let halved = scaled_r / 2.0
+    assert scaled_l == Vec3.new(2.0f32, 4.0f32, 6.0f32)
+    assert scaled_r == scaled_l
+    assert halved == pos
+    assert -pos == Vec3.new(-1.0f32, -2.0f32, -3.0f32)
+
+    // SIMD-backed Vec3A & Vec4 operators including Vec3A / Vec3A (no NaN in lane 3).
+    let a3 = Vec3A.new(2.0f32, 6.0f32, 8.0f32)
+    let b3 = Vec3A.new(1.0f32, 2.0f32, 4.0f32)
+    assert (a3 + b3) == Vec3A.new(3.0f32, 8.0f32, 12.0f32)
+    assert (a3 - b3) == Vec3A.new(1.0f32, 4.0f32, 4.0f32)
+    assert (a3 * b3) == Vec3A.new(2.0f32, 12.0f32, 32.0f32)
+    assert (a3 / b3) == Vec3A.new(2.0f32, 3.0f32, 2.0f32)
+    assert (2.0 * b3) == Vec3A.new(2.0f32, 4.0f32, 8.0f32)
+    assert (-a3).abs() == a3
+
+    let a4 = Vec4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let b4 = Vec4.new(2.0f32, 4.0f32, 6.0f32, 8.0f32)
+    assert (a4 + b4) == Vec4.new(3.0f32, 6.0f32, 9.0f32, 12.0f32)
+    assert (b4 / a4) == Vec4.new(2.0f32, 2.0f32, 2.0f32, 2.0f32)
+    assert (-a4) == Vec4.new(-1.0f32, -2.0f32, -3.0f32, -4.0f32)
+
+    // DVec2 / DVec3 operators.
+    let d3 = DVec3.new(1.0, 2.0, 3.0)
+    assert (d3 * 3.0 - DVec3.ONE) == DVec3.new(2.0, 5.0, 8.0)
+    assert (0.5 * DVec2.new(4.0, 6.0)) == DVec2.new(2.0, 3.0)
+
+    // Quat * Quat, Quat * Vec3, Quat * Vec3A match explicit methods bit-for-bit.
+    let rot = Quat.from_axis_angle(Vec3.UP, std.math.rad(90.0f32))
+    let v = Vec3.new(1.0f32, 2.0f32, 0.0f32)
+    let rv = rot * v
+    assert rv == Quat.mul_vec3(rot, v)
+    assert approx_f32(rv.x, 0.0f32, 1e-6f32) && approx_f32(rv.y, 2.0f32, 1e-6f32) && approx_f32(rv.z, -1.0f32, 1e-6f32)
+    assert (rot * Vec3A.from_vec3(v)) == Quat.mul_vec3a(rot, Vec3A.from_vec3(v))
+    let q2 = Quat.from_rotation_x(0.4f32)
+    assert (rot * q2) == Quat.mul_quat(rot, q2)
+
+    // Mat3 * Vec3, Mat3 * Mat3, Mat4 * Vec4, Mat4 * Mat4 match explicit methods bit-for-bit.
+    let m3 = Mat3.from_quat(rot)
+    assert (m3 * v) == Mat3.mul_vec3(m3, v)
+    assert (m3 * m3) == Mat3.mul_mat3(m3, m3)
+    let m4 = Mat4.from_scale_rotation_translation(Vec3.new(2.0f32, 3.0f32, 4.0f32), rot, Vec3.new(5.0f32, 6.0f32, 7.0f32))
+    let v4 = Vec4.new(1.0f32, 2.0f32, 3.0f32, 1.0f32)
+    assert (m4 * v4) == Mat4.mul_vec4(m4, v4)
+    assert (m4 * m4) == Mat4.mul_mat4(m4, m4)
+
+    // Color.hex and Color arithmetic.
+    let c = Color.hex(0xa4f0ffu32)
+    assert approx_f32(c.r, 164.0f32 / 255.0f32, 1e-6f32)
+    assert approx_f32(c.g, 240.0f32 / 255.0f32, 1e-6f32)
+    assert approx_f32(c.b, 1.0f32, 1e-6f32)
+    assert c.a == 1.0f32
+    assert (Color.RED + Color.BLUE) == Color.rgba(1.0f32, 0.0f32, 1.0f32, 2.0f32)
+}
+
+test "std.math WGSL/Godot vector swizzles on Vec2, Vec3, Vec3A, Vec4, DVec3, and Color" {
+    let v3 = Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    assert v3.xy == Vec2.new(1.0f32, 2.0f32)
+    assert v3.xz == Vec2.new(1.0f32, 3.0f32)
+    assert v3.yx == Vec2.new(2.0f32, 1.0f32)
+    assert v3.xyz == v3
+    assert v3.xzy == Vec3.new(1.0f32, 3.0f32, 2.0f32)
+    assert v3.zyx == Vec3.new(3.0f32, 2.0f32, 1.0f32)
+    assert v3.xxx == Vec3.new(1.0f32, 1.0f32, 1.0f32)
+    assert v3.xyzz == Vec4.new(1.0f32, 2.0f32, 3.0f32, 3.0f32)
+
+    let v3a = Vec3A.new(4.0f32, 5.0f32, 6.0f32)
+    assert v3a.x == 4.0f32 && v3a.y == 5.0f32 && v3a.z == 6.0f32
+    assert v3a.xz == Vec2.new(4.0f32, 6.0f32)
+    assert v3a.zyx == Vec3.new(6.0f32, 5.0f32, 4.0f32)
+
+    let v4 = Vec4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    assert v4.x == 1.0f32 && v4.y == 2.0f32 && v4.z == 3.0f32 && v4.w == 4.0f32
+    assert v4.xyzw == v4
+    assert v4.wzyx == Vec4.new(4.0f32, 3.0f32, 2.0f32, 1.0f32)
+    assert v4.xyz == Vec3.new(1.0f32, 2.0f32, 3.0f32)
+
+    let c = Color.rgba(0.25f32, 0.5f32, 0.75f32, 1.0f32)
+    assert c.rgb == Vec3.new(0.25f32, 0.5f32, 0.75f32)
+    assert c.bgr == Vec3.new(0.75f32, 0.5f32, 0.25f32)
+    assert c.rgba == Vec4.new(0.25f32, 0.5f32, 0.75f32, 1.0f32)
+    assert c.ra == Vec2.new(0.25f32, 1.0f32)
+
+    let d3 = DVec3.new(10.0, 20.0, 30.0)
+    assert d3.xz == DVec2.new(10.0, 30.0)
+    assert d3.zyx == DVec3.new(30.0, 20.0, 10.0)
+}
+
+test "std.math helpers: dot, cross, normalize, lerp, slerp, perspective_rh, look_at_rh" {
+    assert Vec3.X.cross(Vec3.Y) == Vec3.Z
+    assert approx_f32(std.math.deg(std.f32.PI), 180.0f32, 1e-4f32)
+    assert approx_f32(std.math.rad(180.0f32), std.f32.PI, 1e-5f32)
+    assert approx_f64(std.math.deg64(std.f64.PI), 180.0, 1e-12)
+    assert Vec3.ZERO.normalize_or_zero() == Vec3.ZERO
+    assert approx_f32(Vec3.new(3.0f32, 4.0f32, 0.0f32).length(), 5.0f32, 1e-6f32)
+
+    let qa = Quat.IDENTITY
+    let qb = Quat.from_rotation_y(std.math.rad(90.0f32))
+    let qm = Quat.slerp(qa, qb, 0.5f32)
+    let rot45 = qm * Vec3.X
+    assert approx_f32(rot45.x, 0.70710677f32, 1e-5f32) && approx_f32(rot45.z, -0.70710677f32, 1e-5f32)
+
+    let view = Mat4.look_at_rh(Vec3.new(0.0f32, 0.0f32, 5.0f32), Vec3.ZERO, Vec3.UP)
+    let p_view = view.transform_point3(Vec3.ZERO)
+    assert approx_f32(p_view.x, 0.0f32, 1e-5f32) && approx_f32(p_view.y, 0.0f32, 1e-5f32) && approx_f32(p_view.z, -5.0f32, 1e-5f32)
+
+    let proj = Mat4.perspective_rh(std.math.rad(60.0f32), 16.0f32 / 9.0f32, 0.1f32, 100.0f32)
+    let clip_near = proj * Vec4.new(0.0f32, 0.0f32, -0.1f32, 1.0f32)
+    assert approx_f32(clip_near.z / clip_near.w, 0.0f32, 1e-5f32)
+}

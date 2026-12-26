@@ -1,0 +1,546 @@
+/// Venom first-class `std.math` operator & WGSL/Godot swizzle lowering in `blood.check`.
+///
+/// Recognizes `std.math.{Vec2, Vec3, Vec3A, Vec4, DVec2, DVec3, DVec4, Quat, Mat3, Mat4, Color}`
+/// strictly by their pinned `blood.origin.v1` digests (so user/package structs like `pe_math.Vec3`
+/// that shadow the prelude stay completely unaffected) and lowers `+`, `-`, `*`, `/`, unary `-`,
+/// and 2/3/4-component read swizzles directly to zero-overhead CFG ops with exact left-associative
+/// IEEE-754 evaluation order.
+namespace blood.check;
+
+priv fn math_to_binop(op: std.meta.BinOp) -> Option<compiler.MathBinOp> {
+    match op {
+        std.meta.BinOp.Add => Option.Some(compiler.MathBinOp.Add)
+        std.meta.BinOp.Sub => Option.Some(compiler.MathBinOp.Sub)
+        std.meta.BinOp.Mul => Option.Some(compiler.MathBinOp.Mul)
+        std.meta.BinOp.Div => Option.Some(compiler.MathBinOp.Div)
+        _ => Option.None
+    }
+}
+
+priv fn math_peel_view(types: blood.Types, tid: blood.TyId) -> blood.TyId {
+    let cur = tid
+    for _ in 0..types.nodes.len() {
+        let i = blood.Ordinal.index(cur)
+        if i >= types.nodes.len() { break }
+        let blood.TyNode.View { elem } = types.nodes[i] else { break }
+        cur = elem
+    }
+    cur
+}
+
+priv fn math_kind_of(env: Env, s: State, tid: blood.TyId, at: blood.Site) -> Option<compiler.PeMathKind> fails { blood.Unsupported } {
+    let base = math_peel_view(s.b.g.types, tid)
+    let idx = blood.Ordinal.index(base)
+    if idx >= s.b.g.types.nodes.len() { return Option.None }
+    let blood.TyNode.Named { slot, args } = s.b.g.types.nodes[idx] else { return Option.None }
+    if args.len() != 0 { return Option.None }
+    let sig = nominal_sig_view(env, slot, at)?
+    let blood.SigNode.Struct { origin, .. } = sig.node else { return Option.None }
+    compiler.pe_ext_math_kind(origin.a, origin.b)
+}
+
+priv fn math_float_bits_of(s: State, tid: blood.TyId) -> u8 {
+    let base = math_peel_view(s.b.g.types, tid)
+    let idx = blood.Ordinal.index(base)
+    if idx >= s.b.g.types.nodes.len() { return 0u8 }
+    match s.b.g.types.nodes[idx] {
+        blood.TyNode.Float { bits } => bits
+        _ => 0u8
+    }
+}
+
+priv fn math_struct_ty_for(env: Env, mut s: State, kind: compiler.PeMathKind, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    let (want_a, want_b) = compiler.pe_ext_math_origin(kind)
+    for i in 0..env.sigs.slot.len() {
+        let row = env.sigs.slot[i].to_u64()
+        if row < env.sigs.sig_count() {
+            let sig = env.sigs.sig_view(row)
+            if sig.node is blood.SigNode.Struct { origin, .. } && origin.a == want_a && origin.b == want_b {
+                if !blood.slot_rows_ok(i + 1) { fail missing(at, blood.Construct.Malformed) }
+                return ty(mut s, blood.TyNode.Named { slot: blood.SlotPath { slots: [i.to_u16()] }, args: [] }, at)?
+            }
+        }
+    }
+    fail missing(at, blood.Construct.Malformed)
+}
+
+priv fn math_first_field_ty(env: Env, mut s: State, mat_ty: blood.TyId, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    let base = math_peel_view(s.b.g.types, mat_ty)
+    let blood.TyNode.Named { slot, .. } = s.b.g.types.nodes[blood.Ordinal.index(base)] else { fail missing(at, blood.Construct.Malformed) }
+    let sp = slot.clone()
+    let sig = nominal_sig_view(env, sp, at)?
+    let blood.SigNode.Struct { fields, .. } = sig.node else { fail missing(at, blood.Construct.Malformed) }
+    if fields.len() == 0 { fail missing(at, blood.Construct.Malformed) }
+    import_ty(env, mut s, sig.types, sp, fields[0].ty, at)?
+}
+
+priv fn math_f32_ty(mut s: State, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    ty(mut s, blood.TyNode.Float { bits: 32u8 }, at)?
+}
+
+priv fn math_f64_ty(mut s: State, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    ty(mut s, blood.TyNode.Float { bits: 64u8 }, at)?
+}
+
+priv fn math_scalar_ty(mut s: State, kind: compiler.PeMathKind, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    ty(mut s, blood.TyNode.Float { bits: compiler.pe_ext_math_scalar_bits(kind) }, at)?
+}
+
+priv fn math_simd4_ty(mut s: State, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    let f32t = math_f32_ty(mut s, at)?
+    ty(mut s, blood.TyNode.Simd { lane: f32t, width: 4u32 }, at)?
+}
+
+priv fn math_f32_lit(mut s: State, v: f32, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let f32t = math_f32_ty(mut s, site(origin))?
+    v_lit(mut s, v.to_bits().to_u64(), f32t, origin)?
+}
+
+/// Bind `val` once into a local of type `val_ty` so multi-component lowering reads fields without
+/// re-evaluating side effects or copying non-trivial expressions multiple times.
+priv fn math_pin_local(env: Env, mut s: State, val: u32, val_ty: blood.TyId, origin: std.meta.Expr) -> Option<u32> fails { blood.Unsupported } {
+    let base_ty = math_peel_view(s.b.g.types, val_ty)
+    let tmp = new_view_local(mut s, base_ty)
+    if !v_bind(env, mut s, tmp, val)? { return Option.None }
+    Option.Some(tmp)
+}
+
+priv fn math_local_field(mut s: State, local: u32, idx: u32, fty: blood.TyId, origin: std.meta.Expr) -> u32 {
+    v_local_use(mut s, local, [VStep.Field { index: idx, ty: fty }], fty, origin)
+}
+
+priv fn math_simd_lane(env: Env, mut s: State, raw: u32, lane: u8, f32t: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let idx_ty = index_ty(mut s, site(origin))?
+    let idx_v = v_lit(mut s, lane.to_u64(), idx_ty, origin)?
+    v_intrinsic_vals(env, mut s, "simd_lane", [raw, idx_v], [], f32t, origin)?
+}
+
+priv fn math_simd_splat(env: Env, mut s: State, scalar: u32, simd_ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    v_intrinsic_vals(env, mut s, "simd_splat", [scalar], [], simd_ty, origin)?
+}
+
+priv fn math_simd_from4(env: Env, mut s: State, c0: u32, c1: u32, c2: u32, c3: u32, f32t: blood.TyId, simd_ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let arr_ty = ty(mut s, blood.TyNode.Array { elem: f32t, len: 4u32 }, site(origin))?
+    let arr = v_make_vals(env, mut s, blood.cfg.Shape.Array, [c0, c1, c2, c3], [], arr_ty, origin)?
+    v_intrinsic_vals(env, mut s, "simd_from_array", [arr], [], simd_ty, origin)?
+}
+
+/// Scalar float hint for an untyped float literal paired with a `std.math` vector/color under `*`/`/`.
+pub fn math_scalar_hint(env: Env, mut s: State, op: std.meta.BinOp, first_ty: blood.TyId, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
+    let Option.Some(mop) = math_to_binop(op) else { return Option.None }
+    let Option.Some(kind) = math_kind_of(env, s, first_ty, at)? else { return Option.None }
+    let bits = compiler.pe_ext_math_scalar_hint_bits(kind, mop)
+    if bits == 0u8 { return Option.None }
+    Option.Some(ty(mut s, blood.TyNode.Float { bits }, at)?)
+}
+
+/// Try lowering a field access `base.<name>` on a `std.math` vector/color as a WGSL/Godot read
+/// swizzle (`.xy`, `.xz`, `.xyz`, `.zyx`, `.rgb`, `.rgba`, or `.x`/`.y`/`.z`/`.w` on `Vec3A`/`Vec4`).
+pub fn try_math_swizzle(
+    env: Env,
+    mut s: State,
+    base: u32,
+    base_ty: blood.TyId,
+    sig: blood.Sig,
+    name: str,
+    origin: std.meta.Expr,
+) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let blood.SigNode.Struct { origin: nom_origin, .. } = sig.node else { return Option.None }
+    let Option.Some(kind) = compiler.pe_ext_math_kind(nom_origin.a, nom_origin.b) else { return Option.None }
+    match compiler.pe_ext_parse_swizzle(kind, name) {
+        compiler.SwizzlePlan.NotSwizzle => Option.None
+        compiler.SwizzlePlan.Invalid { reason } => {
+            fail reject(at, blood.Code.UnknownField, [blood.DiagArg.Word { text: reason }])
+        }
+        compiler.SwizzlePlan.Lane1 { lane } => {
+            let st = math_scalar_ty(mut s, kind, at)?
+            if compiler.pe_ext_math_is_simd4(kind) {
+                let simd_ty = math_simd4_ty(mut s, at)?
+                let raw = agg_project(mut s, base, VStep.Field { index: 0u32, ty: simd_ty }, simd_ty, origin)
+                Option.Some(math_simd_lane(env, mut s, raw, lane, st, origin)?)
+            } else {
+                Option.Some(agg_project(mut s, base, VStep.Field { index: lane.to_u32(), ty: st }, st, origin))
+            }
+        }
+        compiler.SwizzlePlan.Swizzle { out_kind, len, l0, l1, l2, l3 } => {
+            let out_ty = math_struct_ty_for(env, mut s, out_kind, at)?
+            let st = math_scalar_ty(mut s, kind, at)?
+            let Option.Some(loc) = math_pin_local(env, mut s, base, base_ty, origin)? else {
+                return Option.Some(v_dead(mut s, out_ty, origin))
+            }
+            let lanes: [u8; 4] = [l0, l1, l2, l3]
+            let is_simd = compiler.pe_ext_math_is_simd4(kind)
+            let simd_ty = if is_simd || out_kind is compiler.PeMathKind.Vec4 { math_simd4_ty(mut s, at)? } else { blood.TY_ZERO }
+            let comps: Vec<u32> = Vec.with_capacity(len.to_u64())
+            for k in 0..len.to_u64() {
+                let ln = lanes[k]
+                let c = if is_simd {
+                    let raw = math_local_field(mut s, loc, 0u32, simd_ty, origin)
+                    math_simd_lane(env, mut s, raw, ln, st, origin)?
+                } else {
+                    math_local_field(mut s, loc, ln.to_u32(), st, origin)
+                }
+                comps.push(c)
+            }
+            if out_kind is compiler.PeMathKind.Vec4 {
+                let raw = math_simd_from4(env, mut s, comps[0], comps[1], comps[2], comps[3], st, simd_ty, origin)?
+                Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, [raw], [], out_ty, origin)?)
+            } else {
+                Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, comps, [], out_ty, origin)?)
+            }
+        }
+    }
+}
+
+/// Try lowering unary negation `-v` on `std.math` vector, color, and quaternion types.
+pub fn try_math_unary(
+    env: Env,
+    mut s: State,
+    op: std.meta.UnOp,
+    operand: u32,
+    t: blood.TyId,
+    origin: std.meta.Expr,
+) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
+    if !(op is std.meta.UnOp.Neg) { return Option.None }
+    let at = site(origin)
+    let Option.Some(kind) = math_kind_of(env, s, t, at)? else { return Option.None }
+    if !compiler.pe_ext_math_allows_neg(kind) { return Option.None }
+    let out_ty = math_peel_view(s.b.g.types, t)
+    if compiler.pe_ext_math_is_simd4(kind) {
+        let simd_ty = math_simd4_ty(mut s, at)?
+        let Option.Some(loc) = math_pin_local(env, mut s, operand, t, origin)? else {
+            return Option.Some(v_dead(mut s, out_ty, origin))
+        }
+        let raw = math_local_field(mut s, loc, 0u32, simd_ty, origin)
+        let neg = v_unary(env, mut s, std.meta.UnOp.Neg, raw, simd_ty, origin)?
+        return Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, [neg], [], out_ty, origin)?)
+    }
+    let arity: u64 = if kind is compiler.PeMathKind.Quat { 4u64 } else { compiler.pe_ext_math_vec_arity(kind).to_u64() }
+    let st = math_scalar_ty(mut s, kind, at)?
+    let Option.Some(loc) = math_pin_local(env, mut s, operand, t, origin)? else {
+        return Option.Some(v_dead(mut s, out_ty, origin))
+    }
+    let comps: Vec<u32> = Vec.with_capacity(arity)
+    for i in 0..arity {
+        let f = math_local_field(mut s, loc, i.to_u32(), st, origin)
+        comps.push(v_unary(env, mut s, std.meta.UnOp.Neg, f, st, origin)?)
+    }
+    Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, comps, [], out_ty, origin)?)
+}
+
+priv fn math_emit_mat3_mul_vec3_locals(
+    env: Env,
+    mut s: State,
+    mloc: u32,
+    vloc: u32,
+    vec3_ty: blood.TyId,
+    origin: std.meta.Expr,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let f32t = math_f32_ty(mut s, site(origin))?
+    let vx = math_local_field(mut s, vloc, 0u32, f32t, origin)
+    let vy = math_local_field(mut s, vloc, 1u32, f32t, origin)
+    let vz = math_local_field(mut s, vloc, 2u32, f32t, origin)
+    let res: Vec<u32> = Vec.with_capacity(3u64)
+    for row in 0..3u32 {
+        let c0 = v_local_use(mut s, mloc, [VStep.Field { index: 0u32, ty: vec3_ty }, VStep.Field { index: row, ty: f32t }], f32t, origin)
+        let c1 = v_local_use(mut s, mloc, [VStep.Field { index: 1u32, ty: vec3_ty }, VStep.Field { index: row, ty: f32t }], f32t, origin)
+        let c2 = v_local_use(mut s, mloc, [VStep.Field { index: 2u32, ty: vec3_ty }, VStep.Field { index: row, ty: f32t }], f32t, origin)
+        let p0 = v_binary(env, mut s, std.meta.BinOp.Mul, c0, vx, f32t, origin)?
+        let p1 = v_binary(env, mut s, std.meta.BinOp.Mul, c1, vy, f32t, origin)?
+        let p2 = v_binary(env, mut s, std.meta.BinOp.Mul, c2, vz, f32t, origin)?
+        let s01 = v_binary(env, mut s, std.meta.BinOp.Add, p0, p1, f32t, origin)?
+        res.push(v_binary(env, mut s, std.meta.BinOp.Add, s01, p2, f32t, origin)?)
+    }
+    v_make_vals(env, mut s, blood.cfg.Shape.Struct, res, [], vec3_ty, origin)?
+}
+
+priv fn math_emit_mat4_mul_vec4_locals(
+    env: Env,
+    mut s: State,
+    mloc: u32,
+    vloc: u32,
+    vec4_ty: blood.TyId,
+    origin: std.meta.Expr,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let f32t = math_f32_ty(mut s, at)?
+    let simd_ty = math_simd4_ty(mut s, at)?
+    let vraw0 = math_local_field(mut s, vloc, 0u32, simd_ty, origin)
+    let lx = math_simd_lane(env, mut s, vraw0, 0u8, f32t, origin)?
+    let vx = math_simd_splat(env, mut s, lx, simd_ty, origin)?
+    let vraw1 = math_local_field(mut s, vloc, 0u32, simd_ty, origin)
+    let ly = math_simd_lane(env, mut s, vraw1, 1u8, f32t, origin)?
+    let vy = math_simd_splat(env, mut s, ly, simd_ty, origin)?
+    let vraw2 = math_local_field(mut s, vloc, 0u32, simd_ty, origin)
+    let lz = math_simd_lane(env, mut s, vraw2, 2u8, f32t, origin)?
+    let vz = math_simd_splat(env, mut s, lz, simd_ty, origin)?
+    let vraw3 = math_local_field(mut s, vloc, 0u32, simd_ty, origin)
+    let lw = math_simd_lane(env, mut s, vraw3, 3u8, f32t, origin)?
+    let vw = math_simd_splat(env, mut s, lw, simd_ty, origin)?
+    let c0 = v_local_use(mut s, mloc, [VStep.Field { index: 0u32, ty: vec4_ty }, VStep.Field { index: 0u32, ty: simd_ty }], simd_ty, origin)
+    let c1 = v_local_use(mut s, mloc, [VStep.Field { index: 1u32, ty: vec4_ty }, VStep.Field { index: 0u32, ty: simd_ty }], simd_ty, origin)
+    let c2 = v_local_use(mut s, mloc, [VStep.Field { index: 2u32, ty: vec4_ty }, VStep.Field { index: 0u32, ty: simd_ty }], simd_ty, origin)
+    let c3 = v_local_use(mut s, mloc, [VStep.Field { index: 3u32, ty: vec4_ty }, VStep.Field { index: 0u32, ty: simd_ty }], simd_ty, origin)
+    let t0 = v_binary(env, mut s, std.meta.BinOp.Mul, c0, vx, simd_ty, origin)?
+    let t1 = v_binary(env, mut s, std.meta.BinOp.Mul, c1, vy, simd_ty, origin)?
+    let t2 = v_binary(env, mut s, std.meta.BinOp.Mul, c2, vz, simd_ty, origin)?
+    let t3 = v_binary(env, mut s, std.meta.BinOp.Mul, c3, vw, simd_ty, origin)?
+    let s01 = v_binary(env, mut s, std.meta.BinOp.Add, t0, t1, simd_ty, origin)?
+    let s012 = v_binary(env, mut s, std.meta.BinOp.Add, s01, t2, simd_ty, origin)?
+    let sum = v_binary(env, mut s, std.meta.BinOp.Add, s012, t3, simd_ty, origin)?
+    v_make_vals(env, mut s, blood.cfg.Shape.Struct, [sum], [], vec4_ty, origin)?
+}
+
+/// Try lowering a binary operator (`+`, `-`, `*`, `/`) involving `std.math` types.
+pub fn try_math_binary(
+    env: Env,
+    mut s: State,
+    op: std.meta.BinOp,
+    left: u32,
+    lt: blood.TyId,
+    right: u32,
+    rt: blood.TyId,
+    origin: std.meta.Expr,
+) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
+    let Option.Some(mop) = math_to_binop(op) else { return Option.None }
+    let at = site(origin)
+    let lk = math_kind_of(env, s, lt, at)?
+    let rk = math_kind_of(env, s, rt, at)?
+    if lk is Option.None && rk is Option.None { return Option.None }
+    let lbits = math_float_bits_of(s, lt)
+    let rbits = math_float_bits_of(s, rt)
+    let Option.Some(plan) = compiler.pe_ext_plan_math_binary(lk, lbits, rk, rbits, mop) else {
+        return Option.None
+    }
+    match plan {
+        compiler.MathBinPlan.VecVec { kind, .. } => {
+            let out_ty = math_peel_view(s.b.g.types, lt)
+            if compiler.pe_ext_math_is_simd4(kind) {
+                let simd_ty = math_simd4_ty(mut s, at)?
+                let Option.Some(lloc) = math_pin_local(env, mut s, left, lt, origin)? else { return Option.Some(v_dead(mut s, out_ty, origin)) }
+                let Option.Some(rloc) = math_pin_local(env, mut s, right, rt, origin)? else { return Option.Some(v_dead(mut s, out_ty, origin)) }
+                if kind is compiler.PeMathKind.Vec3A && op is std.meta.BinOp.Div {
+                    // Avoid 0.0 / 0.0 NaN in Vec3A's unused 4th padding lane.
+                    let f32t = math_f32_ty(mut s, at)?
+                    let lr0 = math_local_field(mut s, lloc, 0u32, simd_ty, origin)
+                    let lx = math_simd_lane(env, mut s, lr0, 0u8, f32t, origin)?
+                    let lr1 = math_local_field(mut s, lloc, 0u32, simd_ty, origin)
+                    let ly = math_simd_lane(env, mut s, lr1, 1u8, f32t, origin)?
+                    let lr2 = math_local_field(mut s, lloc, 0u32, simd_ty, origin)
+                    let lz = math_simd_lane(env, mut s, lr2, 2u8, f32t, origin)?
+                    let rr0 = math_local_field(mut s, rloc, 0u32, simd_ty, origin)
+                    let rx = math_simd_lane(env, mut s, rr0, 0u8, f32t, origin)?
+                    let rr1 = math_local_field(mut s, rloc, 0u32, simd_ty, origin)
+                    let ry = math_simd_lane(env, mut s, rr1, 1u8, f32t, origin)?
+                    let rr2 = math_local_field(mut s, rloc, 0u32, simd_ty, origin)
+                    let rz = math_simd_lane(env, mut s, rr2, 2u8, f32t, origin)?
+                    let dx = v_binary(env, mut s, op, lx, rx, f32t, origin)?
+                    let dy = v_binary(env, mut s, op, ly, ry, f32t, origin)?
+                    let dz = v_binary(env, mut s, op, lz, rz, f32t, origin)?
+                    let zero = math_f32_lit(mut s, 0.0f32, origin)?
+                    let raw = math_simd_from4(env, mut s, dx, dy, dz, zero, f32t, simd_ty, origin)?
+                    return Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, [raw], [], out_ty, origin)?)
+                }
+                let lraw = math_local_field(mut s, lloc, 0u32, simd_ty, origin)
+                let rraw = math_local_field(mut s, rloc, 0u32, simd_ty, origin)
+                let res = v_binary(env, mut s, op, lraw, rraw, simd_ty, origin)?
+                return Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, [res], [], out_ty, origin)?)
+            }
+            let arity = compiler.pe_ext_math_vec_arity(kind).to_u64()
+            let st = math_scalar_ty(mut s, kind, at)?
+            let Option.Some(lloc) = math_pin_local(env, mut s, left, lt, origin)? else { return Option.Some(v_dead(mut s, out_ty, origin)) }
+            let Option.Some(rloc) = math_pin_local(env, mut s, right, rt, origin)? else { return Option.Some(v_dead(mut s, out_ty, origin)) }
+            let comps: Vec<u32> = Vec.with_capacity(arity)
+            for i in 0..arity {
+                let lf = math_local_field(mut s, lloc, i.to_u32(), st, origin)
+                let rf = math_local_field(mut s, rloc, i.to_u32(), st, origin)
+                comps.push(v_binary(env, mut s, op, lf, rf, st, origin)?)
+            }
+            Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, comps, [], out_ty, origin)?)
+        }
+        compiler.MathBinPlan.VecScalar { kind, scalar_on_left, .. } => {
+            let (vec_val, vec_ty, sc_val, sc_ty): (u32, blood.TyId, u32, blood.TyId) = if scalar_on_left {
+                (right, rt, left, lt)
+            } else {
+                (left, lt, right, rt)
+            }
+            let out_ty = math_peel_view(s.b.g.types, vec_ty)
+            if compiler.pe_ext_math_is_simd4(kind) {
+                let simd_ty = math_simd4_ty(mut s, at)?
+                let Option.Some(vloc) = math_pin_local(env, mut s, vec_val, vec_ty, origin)? else { return Option.Some(v_dead(mut s, out_ty, origin)) }
+                let sp = math_simd_splat(env, mut s, sc_val, simd_ty, origin)?
+                let vraw = math_local_field(mut s, vloc, 0u32, simd_ty, origin)
+                let res = if scalar_on_left {
+                    v_binary(env, mut s, op, sp, vraw, simd_ty, origin)?
+                } else {
+                    v_binary(env, mut s, op, vraw, sp, simd_ty, origin)?
+                }
+                return Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, [res], [], out_ty, origin)?)
+            }
+            let arity = compiler.pe_ext_math_vec_arity(kind).to_u64()
+            let st = math_scalar_ty(mut s, kind, at)?
+            let Option.Some(vloc) = math_pin_local(env, mut s, vec_val, vec_ty, origin)? else { return Option.Some(v_dead(mut s, out_ty, origin)) }
+            let Option.Some(sloc) = math_pin_local(env, mut s, sc_val, sc_ty, origin)? else { return Option.Some(v_dead(mut s, out_ty, origin)) }
+            let comps: Vec<u32> = Vec.with_capacity(arity)
+            for i in 0..arity {
+                let vf = math_local_field(mut s, vloc, i.to_u32(), st, origin)
+                let sf = v_local_use(mut s, sloc, [], st, origin)
+                let c = if scalar_on_left {
+                    v_binary(env, mut s, op, sf, vf, st, origin)?
+                } else {
+                    v_binary(env, mut s, op, vf, sf, st, origin)?
+                }
+                comps.push(c)
+            }
+            Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, comps, [], out_ty, origin)?)
+        }
+        compiler.MathBinPlan.QuatMulQuat => {
+            let out_ty = math_peel_view(s.b.g.types, lt)
+            let f32t = math_f32_ty(mut s, at)?
+            let Option.Some(al) = math_pin_local(env, mut s, left, lt, origin)? else { return Option.Some(v_dead(mut s, out_ty, origin)) }
+            let Option.Some(bl) = math_pin_local(env, mut s, right, rt, origin)? else { return Option.Some(v_dead(mut s, out_ty, origin)) }
+            let ax = math_local_field(mut s, al, 0u32, f32t, origin)
+            let ay = math_local_field(mut s, al, 1u32, f32t, origin)
+            let az = math_local_field(mut s, al, 2u32, f32t, origin)
+            let aw = math_local_field(mut s, al, 3u32, f32t, origin)
+            let bx = math_local_field(mut s, bl, 0u32, f32t, origin)
+            let by = math_local_field(mut s, bl, 1u32, f32t, origin)
+            let bz = math_local_field(mut s, bl, 2u32, f32t, origin)
+            let bw = math_local_field(mut s, bl, 3u32, f32t, origin)
+            // x = ((aw*bx + ax*bw) + ay*bz) - az*by
+            let xp0 = v_binary(env, mut s, std.meta.BinOp.Mul, aw, bx, f32t, origin)?
+            let xp1 = v_binary(env, mut s, std.meta.BinOp.Mul, ax, bw, f32t, origin)?
+            let xp2 = v_binary(env, mut s, std.meta.BinOp.Mul, ay, bz, f32t, origin)?
+            let xp3 = v_binary(env, mut s, std.meta.BinOp.Mul, az, by, f32t, origin)?
+            let x0 = v_binary(env, mut s, std.meta.BinOp.Add, xp0, xp1, f32t, origin)?
+            let x1 = v_binary(env, mut s, std.meta.BinOp.Add, x0, xp2, f32t, origin)?
+            let rx = v_binary(env, mut s, std.meta.BinOp.Sub, x1, xp3, f32t, origin)?
+            // y = ((aw*by - ax*bz) + ay*bw) + az*bx
+            let yp0 = v_binary(env, mut s, std.meta.BinOp.Mul, aw, by, f32t, origin)?
+            let yp1 = v_binary(env, mut s, std.meta.BinOp.Mul, ax, bz, f32t, origin)?
+            let yp2 = v_binary(env, mut s, std.meta.BinOp.Mul, ay, bw, f32t, origin)?
+            let yp3 = v_binary(env, mut s, std.meta.BinOp.Mul, az, bx, f32t, origin)?
+            let y0 = v_binary(env, mut s, std.meta.BinOp.Sub, yp0, yp1, f32t, origin)?
+            let y1 = v_binary(env, mut s, std.meta.BinOp.Add, y0, yp2, f32t, origin)?
+            let ry = v_binary(env, mut s, std.meta.BinOp.Add, y1, yp3, f32t, origin)?
+            // z = ((aw*bz + ax*by) - ay*bx) + az*bw
+            let zp0 = v_binary(env, mut s, std.meta.BinOp.Mul, aw, bz, f32t, origin)?
+            let zp1 = v_binary(env, mut s, std.meta.BinOp.Mul, ax, by, f32t, origin)?
+            let zp2 = v_binary(env, mut s, std.meta.BinOp.Mul, ay, bx, f32t, origin)?
+            let zp3 = v_binary(env, mut s, std.meta.BinOp.Mul, az, bw, f32t, origin)?
+            let z0 = v_binary(env, mut s, std.meta.BinOp.Add, zp0, zp1, f32t, origin)?
+            let z1 = v_binary(env, mut s, std.meta.BinOp.Sub, z0, zp2, f32t, origin)?
+            let rz = v_binary(env, mut s, std.meta.BinOp.Add, z1, zp3, f32t, origin)?
+            // w = ((aw*bw - ax*bx) - ay*by) - az*bz
+            let wp0 = v_binary(env, mut s, std.meta.BinOp.Mul, aw, bw, f32t, origin)?
+            let wp1 = v_binary(env, mut s, std.meta.BinOp.Mul, ax, bx, f32t, origin)?
+            let wp2 = v_binary(env, mut s, std.meta.BinOp.Mul, ay, by, f32t, origin)?
+            let wp3 = v_binary(env, mut s, std.meta.BinOp.Mul, az, bz, f32t, origin)?
+            let w0 = v_binary(env, mut s, std.meta.BinOp.Sub, wp0, wp1, f32t, origin)?
+            let w1 = v_binary(env, mut s, std.meta.BinOp.Sub, w0, wp2, f32t, origin)?
+            let rw = v_binary(env, mut s, std.meta.BinOp.Sub, w1, wp3, f32t, origin)?
+            Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, [rx, ry, rz, rw], [], out_ty, origin)?)
+        }
+        compiler.MathBinPlan.QuatMulVec3 { is_vec3a } => {
+            let out_ty = math_peel_view(s.b.g.types, rt)
+            let f32t = math_f32_ty(mut s, at)?
+            let Option.Some(ql) = math_pin_local(env, mut s, left, lt, origin)? else { return Option.Some(v_dead(mut s, out_ty, origin)) }
+            let Option.Some(vl) = math_pin_local(env, mut s, right, rt, origin)? else { return Option.Some(v_dead(mut s, out_ty, origin)) }
+            let qx = math_local_field(mut s, ql, 0u32, f32t, origin)
+            let qy = math_local_field(mut s, ql, 1u32, f32t, origin)
+            let qz = math_local_field(mut s, ql, 2u32, f32t, origin)
+            let qw = math_local_field(mut s, ql, 3u32, f32t, origin)
+            let simd_ty = if is_vec3a { math_simd4_ty(mut s, at)? } else { blood.TY_ZERO }
+            let vx = if is_vec3a { let r0 = math_local_field(mut s, vl, 0u32, simd_ty, origin); math_simd_lane(env, mut s, r0, 0u8, f32t, origin)? } else { math_local_field(mut s, vl, 0u32, f32t, origin) }
+            let vy = if is_vec3a { let r1 = math_local_field(mut s, vl, 0u32, simd_ty, origin); math_simd_lane(env, mut s, r1, 1u8, f32t, origin)? } else { math_local_field(mut s, vl, 1u32, f32t, origin) }
+            let vz = if is_vec3a { let r2 = math_local_field(mut s, vl, 0u32, simd_ty, origin); math_simd_lane(env, mut s, r2, 2u8, f32t, origin)? } else { math_local_field(mut s, vl, 2u32, f32t, origin) }
+            // Exact glam::Quat::mul_vec3 IEEE-754 order:
+            let qxx = v_binary(env, mut s, std.meta.BinOp.Mul, qx, qx, f32t, origin)?
+            let qyy = v_binary(env, mut s, std.meta.BinOp.Mul, qy, qy, f32t, origin)?
+            let qzz = v_binary(env, mut s, std.meta.BinOp.Mul, qz, qz, f32t, origin)?
+            let b2_0 = v_binary(env, mut s, std.meta.BinOp.Add, qxx, qyy, f32t, origin)?
+            let b2 = v_binary(env, mut s, std.meta.BinOp.Add, b2_0, qzz, f32t, origin)?
+            let qww = v_binary(env, mut s, std.meta.BinOp.Mul, qw, qw, f32t, origin)?
+            let s0 = v_binary(env, mut s, std.meta.BinOp.Sub, qww, b2, f32t, origin)?
+            let vqx = v_binary(env, mut s, std.meta.BinOp.Mul, vx, qx, f32t, origin)?
+            let vqy = v_binary(env, mut s, std.meta.BinOp.Mul, vy, qy, f32t, origin)?
+            let vqz = v_binary(env, mut s, std.meta.BinOp.Mul, vz, qz, f32t, origin)?
+            let vb0 = v_binary(env, mut s, std.meta.BinOp.Add, vqx, vqy, f32t, origin)?
+            let vb = v_binary(env, mut s, std.meta.BinOp.Add, vb0, vqz, f32t, origin)?
+            let two_a = math_f32_lit(mut s, 2.0f32, origin)?
+            let s1 = v_binary(env, mut s, std.meta.BinOp.Mul, vb, two_a, f32t, origin)?
+            let two_b = math_f32_lit(mut s, 2.0f32, origin)?
+            let s2 = v_binary(env, mut s, std.meta.BinOp.Mul, qw, two_b, f32t, origin)?
+            let cxa = v_binary(env, mut s, std.meta.BinOp.Mul, qy, vz, f32t, origin)?
+            let cxb = v_binary(env, mut s, std.meta.BinOp.Mul, qz, vy, f32t, origin)?
+            let cx = v_binary(env, mut s, std.meta.BinOp.Sub, cxa, cxb, f32t, origin)?
+            let cya = v_binary(env, mut s, std.meta.BinOp.Mul, qz, vx, f32t, origin)?
+            let cyb = v_binary(env, mut s, std.meta.BinOp.Mul, qx, vz, f32t, origin)?
+            let cy = v_binary(env, mut s, std.meta.BinOp.Sub, cya, cyb, f32t, origin)?
+            let cza = v_binary(env, mut s, std.meta.BinOp.Mul, qx, vy, f32t, origin)?
+            let czb = v_binary(env, mut s, std.meta.BinOp.Mul, qy, vx, f32t, origin)?
+            let cz = v_binary(env, mut s, std.meta.BinOp.Sub, cza, czb, f32t, origin)?
+            let ox0 = v_binary(env, mut s, std.meta.BinOp.Mul, vx, s0, f32t, origin)?
+            let ox1 = v_binary(env, mut s, std.meta.BinOp.Mul, qx, s1, f32t, origin)?
+            let ox2 = v_binary(env, mut s, std.meta.BinOp.Mul, cx, s2, f32t, origin)?
+            let ox01 = v_binary(env, mut s, std.meta.BinOp.Add, ox0, ox1, f32t, origin)?
+            let ox = v_binary(env, mut s, std.meta.BinOp.Add, ox01, ox2, f32t, origin)?
+            let oy0 = v_binary(env, mut s, std.meta.BinOp.Mul, vy, s0, f32t, origin)?
+            let oy1 = v_binary(env, mut s, std.meta.BinOp.Mul, qy, s1, f32t, origin)?
+            let oy2 = v_binary(env, mut s, std.meta.BinOp.Mul, cy, s2, f32t, origin)?
+            let oy01 = v_binary(env, mut s, std.meta.BinOp.Add, oy0, oy1, f32t, origin)?
+            let oy = v_binary(env, mut s, std.meta.BinOp.Add, oy01, oy2, f32t, origin)?
+            let oz0 = v_binary(env, mut s, std.meta.BinOp.Mul, vz, s0, f32t, origin)?
+            let oz1 = v_binary(env, mut s, std.meta.BinOp.Mul, qz, s1, f32t, origin)?
+            let oz2 = v_binary(env, mut s, std.meta.BinOp.Mul, cz, s2, f32t, origin)?
+            let oz01 = v_binary(env, mut s, std.meta.BinOp.Add, oz0, oz1, f32t, origin)?
+            let oz = v_binary(env, mut s, std.meta.BinOp.Add, oz01, oz2, f32t, origin)?
+            if is_vec3a {
+                let zero = math_f32_lit(mut s, 0.0f32, origin)?
+                let raw = math_simd_from4(env, mut s, ox, oy, oz, zero, f32t, simd_ty, origin)?
+                Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, [raw], [], out_ty, origin)?)
+            } else {
+                Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, [ox, oy, oz], [], out_ty, origin)?)
+            }
+        }
+        compiler.MathBinPlan.Mat3MulVec3 => {
+            let vec3_ty = math_peel_view(s.b.g.types, rt)
+            let Option.Some(mloc) = math_pin_local(env, mut s, left, lt, origin)? else { return Option.Some(v_dead(mut s, vec3_ty, origin)) }
+            let Option.Some(vloc) = math_pin_local(env, mut s, right, rt, origin)? else { return Option.Some(v_dead(mut s, vec3_ty, origin)) }
+            Option.Some(math_emit_mat3_mul_vec3_locals(env, mut s, mloc, vloc, vec3_ty, origin)?)
+        }
+        compiler.MathBinPlan.Mat3MulMat3 => {
+            let mat3_ty = math_peel_view(s.b.g.types, lt)
+            let vec3_ty = math_first_field_ty(env, mut s, mat3_ty, at)?
+            let Option.Some(aloc) = math_pin_local(env, mut s, left, lt, origin)? else { return Option.Some(v_dead(mut s, mat3_ty, origin)) }
+            let Option.Some(bloc) = math_pin_local(env, mut s, right, rt, origin)? else { return Option.Some(v_dead(mut s, mat3_ty, origin)) }
+            let cols: Vec<u32> = Vec.with_capacity(3u64)
+            for col in 0..3u32 {
+                let bcol = math_local_field(mut s, bloc, col, vec3_ty, origin)
+                let Option.Some(cloc) = math_pin_local(env, mut s, bcol, vec3_ty, origin)? else { return Option.Some(v_dead(mut s, mat3_ty, origin)) }
+                cols.push(math_emit_mat3_mul_vec3_locals(env, mut s, aloc, cloc, vec3_ty, origin)?)
+            }
+            Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, cols, [], mat3_ty, origin)?)
+        }
+        compiler.MathBinPlan.Mat4MulVec4 => {
+            let vec4_ty = math_peel_view(s.b.g.types, rt)
+            let Option.Some(mloc) = math_pin_local(env, mut s, left, lt, origin)? else { return Option.Some(v_dead(mut s, vec4_ty, origin)) }
+            let Option.Some(vloc) = math_pin_local(env, mut s, right, rt, origin)? else { return Option.Some(v_dead(mut s, vec4_ty, origin)) }
+            Option.Some(math_emit_mat4_mul_vec4_locals(env, mut s, mloc, vloc, vec4_ty, origin)?)
+        }
+        compiler.MathBinPlan.Mat4MulMat4 => {
+            let mat4_ty = math_peel_view(s.b.g.types, lt)
+            let vec4_ty = math_first_field_ty(env, mut s, mat4_ty, at)?
+            let Option.Some(aloc) = math_pin_local(env, mut s, left, lt, origin)? else { return Option.Some(v_dead(mut s, mat4_ty, origin)) }
+            let Option.Some(bloc) = math_pin_local(env, mut s, right, rt, origin)? else { return Option.Some(v_dead(mut s, mat4_ty, origin)) }
+            let cols: Vec<u32> = Vec.with_capacity(4u64)
+            for col in 0..4u32 {
+                let bcol = math_local_field(mut s, bloc, col, vec4_ty, origin)
+                let Option.Some(cloc) = math_pin_local(env, mut s, bcol, vec4_ty, origin)? else { return Option.Some(v_dead(mut s, mat4_ty, origin)) }
+                cols.push(math_emit_mat4_mul_vec4_locals(env, mut s, aloc, cloc, vec4_ty, origin)?)
+            }
+            Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, cols, [], mat4_ty, origin)?)
+        }
+    }
+}

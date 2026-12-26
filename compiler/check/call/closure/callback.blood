@@ -53,6 +53,7 @@ pub fn callback_invoke(env: Env, mut s: State, r: Request, name: str, args: Vec<
     if v_isolated_outer_local(s, i.to_u32()) {
         fail reject(at, blood.Code.SecondClassClosure, [blood.DiagArg.Word { text: "cannot call an outer callback from inside `std.tasks.fiber_spawn`: the spawned fiber cannot capture or call ambient-service callbacks because it may outlive enclosing `provide` scopes" }])
     }
+    let is_local_closure = false
     let (sig, formals, ret, forwards_fails): (blood.Sig, Vec<blood.SigParam>, blood.TyId, bool) = if is_param {
         let (fs, fwd): (Vec<blood.SigParam>, bool) = match pat_node(env.own.types, params[i].ty, at)? {
             blood.TyNode.Closure { params: formals, forwards_fails } => (formals, forwards_fails)
@@ -67,11 +68,52 @@ pub fn callback_invoke(env: Env, mut s: State, r: Request, name: str, args: Vec<
         }
         (env.own.clone(), fs, rty, fwd)
     } else {
-        let got = known_local_ty(mut s, i.to_u32(), at)?
-        let blood.TyNode.Fn { ret: rty, .. } = pat_node(s.b.g.types, got, at)? else { fail gap(at, blood.Feature.Closure) }
-        let tree = blood.detach_ty(s.b.g.types, got)
-        let blood.TyNode.Fn { params: fs, .. } = pat_node(tree.types, tree.root, at)? else { fail missing(at, blood.Construct.Malformed) }
-        (blood.Sig { types: tree.types, ..env.own.clone() }, fs, rty, false)
+        let got_raw = local_ty(mut s, i.to_u32())?
+        let got = (elab_try_zonk(mut s, got_raw)?) ?? got_raw
+        match pat_node(s.b.g.types, got, at)? {
+            blood.TyNode.Closure { params: cp, ret: rty, forwards_fails: fwd } => {
+                if fwd && r.ctx.mode is FailureMode.Plain {
+                    fail reject(at, blood.Code.UnhandledFailure, [blood.DiagArg.Word { text: "this callback forwards its caller's failures, so a bare call lets them escape here: handle them inside `try ... catch`, or pass a callback whose failures are its own" }])
+                }
+                if ty_open(mut s, got) {
+                    if args.len() != cp.len() {
+                        fail reject(at, blood.Code.ArgumentArityMismatch, [blood.DiagArg.Num { n: cp.len() }, blood.DiagArg.Num { n: args.len() }])
+                    }
+                    let checked: Vec<CArg> = Vec.with_capacity(cp.len())
+                    for j in 0..cp.len() {
+                        let arg = args[j]
+                        let access = call_access(arg.convention)
+                        if access != cp[j].binder {
+                            fail reject(site(arg.value), blood.Code.ConventionMismatch, [blood.DiagArg.Num { n: j }, blood.DiagArg.Conv { b: cp[j].binder }, blood.DiagArg.Conv { b: access }])
+                        }
+                        let pty = (elab_try_zonk(mut s, cp[j].ty)?) ?? cp[j].ty
+                        let mode = if ty_open(mut s, pty) {
+                            Mode.Synth
+                        } else {
+                            Mode.Check { expected: pty, origin: ExpectOrigin.Slot { site: site(arg.value) } }
+                        }
+                        let n = expr(env, mut s, child_as_mode(r, arg.value, mode))?
+                        let _ = elab_expect(env, mut s, n, pty, Rel.Read, ExpectOrigin.Slot { site: site(arg.value) }, blood.Code.TypeMismatch)?
+                        checked.push(CArg { value: n, access })
+                    }
+                    let final_ret = (elab_try_zonk(mut s, rty)?) ?? rty
+                    let callee = blood.Callee.Local { local: i.to_u32() }
+                    let raised = EffectRow.wire(EffectRow.with_callback([], fwd))
+                    return v_call(env, mut s, callee, checked, raised, [], [], final_ret, r.expr)?
+                }
+                is_local_closure = true
+                let tree = blood.detach_ty(s.b.g.types, got)
+                let blood.TyNode.Closure { params: fs, .. } = pat_node(tree.types, tree.root, at)? else { fail missing(at, blood.Construct.Malformed) }
+                (blood.Sig { types: tree.types, ..env.own.clone() }, fs, rty, fwd)
+            }
+            blood.TyNode.Fn { ret: rty, .. } => {
+                let got_closed = known_local_ty(mut s, i.to_u32(), at)?
+                let tree = blood.detach_ty(s.b.g.types, got_closed)
+                let blood.TyNode.Fn { params: fs, .. } = pat_node(tree.types, tree.root, at)? else { fail missing(at, blood.Construct.Malformed) }
+                (blood.Sig { types: tree.types, ..env.own.clone() }, fs, rty, false)
+            }
+            _ => fail gap(at, blood.Feature.Closure)
+        }
     }
     let inf: Infer = Infer { binds: [], self_ty: Option.None, self_mode: MatchSelf.Closed }
     for j in 0..env.own.generics.len() {
@@ -79,7 +121,7 @@ pub fn callback_invoke(env: Env, mut s: State, r: Request, name: str, args: Vec<
         inf.binds.push(Bind.Fixed { ty: rigid })
     }
     let lid: blood.LocalId = blood.Ordinal.of(i)
-    let call_local: u32 = if !is_param && (s.b.names_place(lid) || s.b.names_element(lid) || args.len() > 0) {
+    let call_local: u32 = if !is_param && !is_local_closure && (s.b.names_place(lid) || s.b.names_element(lid) || args.len() > 0) {
         // Materialize aliased bindings (`for f in mut xs`) and non-parameter stored `fn` locals
         // called with arguments into a fresh local before evaluating arguments so
         // `f({ f = sub1; 5u64 })` and `f(swap(mut f))` invoke the pre-argument callable.

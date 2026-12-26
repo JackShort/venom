@@ -483,17 +483,28 @@ priv struct QtStdRows {
     priv ord: QtStdRow = .Unread
     priv iter: QtStdRow = .Unread
     priv option: QtStdRow = .Unread
+    priv math_vec2: QtStdRow = .Unread
+    priv math_vec3: QtStdRow = .Unread
+    priv math_vec4: QtStdRow = .Unread
+    priv math_dvec2: QtStdRow = .Unread
+    priv math_dvec3: QtStdRow = .Unread
+    priv math_dvec4: QtStdRow = .Unread
 }
 
 /// Add the standard definition a written operator answers through: the trait row of `==`, `<` or
 /// `for`, or the `Option` a refine check reads, as its package binds it. Its row must join the slot
 /// table so the checker's origin probe finds it; its impls arrive from the same buckets.
 priv fn qt_std_rows<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, label: str, mut w: QtClosure, mut cached: QtStdRow) fails { blood_core.ReadFault } {
+    qt_std_ns_rows(mut v, mut ctx, "std", label, mut w, mut cached)?
+}
+
+/// Same as `qt_std_rows` for a standard definition under namespace `ns` (e.g. `std.math.Vec2`).
+priv fn qt_std_ns_rows<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, ns: str, label: str, mut w: QtClosure, mut cached: QtStdRow) fails { blood_core.ReadFault } {
     let id = match cached {
         .Present(id) => id
         .Absent => return
         .Unread => {
-            let name = blood.store_v2.named("std", "std", label)
+            let name = blood.store_v2.named("std", ns, label)
             let bytes = match qt_input(mut ctx, blood.store_v2.candidate(name))? {
                 .Some(bytes) => bytes
                 .None => {

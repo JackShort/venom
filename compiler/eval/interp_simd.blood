@@ -441,6 +441,46 @@ priv fn eval_lane_op(m: compiler.BirModule, dst: Option<u32>, ty: u32, kind: com
             let out: Vec<Val> = [Val.Bits { bits: (eval_bits(fs[i])? & mask).popcount() & mask } for i in 0..width]
             eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
         }
+        compiler.LaneOpKind.Sqrt => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane sqrt missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar, width } = lane_shape(m, ty)? else { fail Gap { what: "sqrt expects float vector" } }
+            if !(scalar is compiler.BirScalar.F32 || scalar is compiler.BirScalar.F64) { fail Gap { what: "lane sqrt requires f32/f64 vector" } }
+            let sr = lane_arg(args, 0, "lane sqrt")?
+            let sv = eval_reg(f, sr)?
+            lane_reserve_check(clk, f, width)?
+            let fs = lane_fields(sv, width, h)?
+            let out: Vec<Val> = Vec.with_capacity(width)
+            for i in 0..width {
+                let bits: u64 = match scalar {
+                    compiler.BirScalar.F32 => scalar_f32_result(std.f32.sqrt(std.f32.from_bits(eval_bits(fs[i])?.to_u32())))
+                    compiler.BirScalar.F64 => scalar_f64_result(std.f64.sqrt(std.f64.from_bits(eval_bits(fs[i])?)))
+                    _ => fail Gap { what: "lane sqrt requires f32/f64 vector" },
+                }
+                out.push(Val.Bits { bits })
+            }
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+        compiler.LaneOpKind.Abs => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane abs missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar, width } = lane_shape(m, ty)? else { fail Gap { what: "abs expects float vector" } }
+            if !(scalar is compiler.BirScalar.F32 || scalar is compiler.BirScalar.F64) { fail Gap { what: "lane abs requires f32/f64 vector" } }
+            let sr = lane_arg(args, 0, "lane abs")?
+            let sv = eval_reg(f, sr)?
+            lane_reserve_check(clk, f, width)?
+            let fs = lane_fields(sv, width, h)?
+            let out: Vec<Val> = Vec.with_capacity(width)
+            for i in 0..width {
+                let bits: u64 = match scalar {
+                    compiler.BirScalar.F32 => eval_bits(fs[i])? & 0x7fff_ffffu64
+                    compiler.BirScalar.F64 => eval_bits(fs[i])? & 0x7fff_ffff_ffff_ffffu64
+                    _ => fail Gap { what: "lane abs requires f32/f64 vector" },
+                }
+                out.push(Val.Bits { bits })
+            }
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
         compiler.LaneOpKind.UDot | compiler.LaneOpKind.SDot => {
             let Option.Some(d) = dst else { fail Gap { what: "lane dot missing dst" } }
             let di = eval_at(f, d)?

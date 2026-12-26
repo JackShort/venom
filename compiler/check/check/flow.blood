@@ -264,6 +264,11 @@ priv fn flow_let_modes(
         return LetModes { open, reach: .None, value: val_mode, body: body_elab }
     }
     if cur_ctx.elab is .Check { expected, origin } {
+        if p.value.id < env.d.exprs.len() && env.d.exprs[p.value.id] is std.meta.ExprNode.Closure {
+            if !(expected_fn_ty(mut s, cur_ctx.elab)? is Option.Some) {
+                return LetModes { open, reach: .None, value: .Synth, body: cur_ctx.elab }
+            }
+        }
         let reach = flow_tail_is_local(env, p.body, p.name)
         if reach is .None { return LetModes { open, reach, value: .Synth, body: cur_ctx.elab } }
         let val_mode = flow_open_tail_mode(env, mut s, p.value, expected, origin, reach, at)?
@@ -438,6 +443,28 @@ pub fn flow_let_finish(env: Env, mut s: State, ctx: Context, fr: LetFrame, b: u3
 /// `let`'s initializer checked and its binding's local made: `p.value` settled, held to the
 /// annotated type when there is one, and a local of that type bound.
 priv fn flow_let_check(env: Env, mut s: State, r: Request, p: LetParts, val_mode: Mode, pres: Option<u32>) -> LetBound fails { blood.Rejected, blood.Unsupported } {
+    if p.value.id < env.d.exprs.len() && env.d.exprs[p.value.id] is std.meta.ExprNode.Closure { closure } {
+        if !(expected_fn_ty(mut s, val_mode)? is Option.Some) {
+            let expected_closure: Option<blood.TyId> = match Mode.closed(mut s, val_mode)? {
+                Option.Some(want) => {
+                    let wi = blood.Ordinal.index(want)
+                    if wi < s.b.g.types.nodes.len() && s.b.g.types.nodes[wi] is blood.TyNode.Closure {
+                        Option.Some(want)
+                    } else {
+                        Option.None
+                    }
+                }
+                Option.None => Option.None
+            }
+            if val_mode is Mode.Synth || expected_closure is Option.Some {
+                visit_expr(mut s, p.value)?
+                let v = call_closure_local(env, mut s, r, closure, expected_closure)?
+                let v_ty = node_ty(mut s, v)?
+                let id = new_user_view_local_ty(mut s, v_ty, pres)
+                return LetBound { local: id, value: v }
+            }
+        }
+    }
     let v = expr(env, mut s, r)?
     let v_ty = node_ty(mut s, v)?
     let id = match Mode.closed(mut s, val_mode)? {

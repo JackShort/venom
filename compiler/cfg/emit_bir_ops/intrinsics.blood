@@ -70,7 +70,8 @@ priv fn intr_family(row: blood.intrinsics.IntrinsicId) -> IntrFamily {
         | blood.intrinsics.IntrinsicId.SimdStoreSlice | blood.intrinsics.IntrinsicId.SimdUdot
         | blood.intrinsics.IntrinsicId.SimdSdot | blood.intrinsics.IntrinsicId.SimdMadd
         | blood.intrinsics.IntrinsicId.SimdWidenU8 | blood.intrinsics.IntrinsicId.SimdWidenI8
-        | blood.intrinsics.IntrinsicId.SimdUsdot | blood.intrinsics.IntrinsicId.SimdCompress => IntrFamily.Simd
+        | blood.intrinsics.IntrinsicId.SimdUsdot | blood.intrinsics.IntrinsicId.SimdCompress
+        | blood.intrinsics.IntrinsicId.SimdSqrt | blood.intrinsics.IntrinsicId.SimdAbs => IntrFamily.Simd
         blood.intrinsics.IntrinsicId.CellDropAt | blood.intrinsics.IntrinsicId.CellLoadAt | blood.intrinsics.IntrinsicId.CellStoreAt
         | blood.intrinsics.IntrinsicId.ParkU32 | blood.intrinsics.IntrinsicId.RtAlloc
         | blood.intrinsics.IntrinsicId.RtAtomicAddI64 | blood.intrinsics.IntrinsicId.RtAtomicLoadU64
@@ -634,6 +635,12 @@ priv fn write_simd_intrinsic(env: WriteEnv, g: Cfg, dst: u32, row: blood.intrins
         }
         blood.intrinsics.IntrinsicId.SimdCompress => {
             compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.Compress, args: [write_arg(args[0])?, write_arg(args[1])?], place: Option.None, bounds: compiler.Bounds.Proved }
+        }
+        blood.intrinsics.IntrinsicId.SimdSqrt => {
+            compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.Sqrt, args: [write_arg(args[0])?], place: Option.None, bounds: compiler.Bounds.Proved }
+        }
+        blood.intrinsics.IntrinsicId.SimdAbs => {
+            compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.Abs, args: [write_arg(args[0])?], place: Option.None, bounds: compiler.Bounds.Proved }
         }
         blood.intrinsics.IntrinsicId.SimdMadd => {
             compiler.BirOp.LaneOp { dst: Option.Some(dst), ty: dt, kind: compiler.LaneOpKind.Madd, args: [write_arg(args[0])?, write_arg(args[1])?], place: Option.None, bounds: compiler.Bounds.Proved }

@@ -428,6 +428,14 @@ priv fn qt_types_closure<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: Si
         if flags.has_ord { try { qt_std_rows(mut v, mut ctx, "Ord", mut w, mut std_rows.ord)? } catch { fault => record_need(mut ctx, mut pass, fault)? } }
         if flags.has_for { try { qt_std_rows(mut v, mut ctx, "Iter", mut w, mut std_rows.iter)? } catch { fault => record_need(mut ctx, mut pass, fault)? } }
         if flags.has_refine_check { try { qt_std_rows(mut v, mut ctx, "Option", mut w, mut std_rows.option)? } catch { fault => record_need(mut ctx, mut pass, fault)? } }
+        if flags.has_swizzle {
+            try { qt_std_ns_rows(mut v, mut ctx, "std.math", "Vec2", mut w, mut std_rows.math_vec2)? } catch { fault => record_need(mut ctx, mut pass, fault)? }
+            try { qt_std_ns_rows(mut v, mut ctx, "std.math", "Vec3", mut w, mut std_rows.math_vec3)? } catch { fault => record_need(mut ctx, mut pass, fault)? }
+            try { qt_std_ns_rows(mut v, mut ctx, "std.math", "Vec4", mut w, mut std_rows.math_vec4)? } catch { fault => record_need(mut ctx, mut pass, fault)? }
+            try { qt_std_ns_rows(mut v, mut ctx, "std.math", "DVec2", mut w, mut std_rows.math_dvec2)? } catch { fault => record_need(mut ctx, mut pass, fault)? }
+            try { qt_std_ns_rows(mut v, mut ctx, "std.math", "DVec3", mut w, mut std_rows.math_dvec3)? } catch { fault => record_need(mut ctx, mut pass, fault)? }
+            try { qt_std_ns_rows(mut v, mut ctx, "std.math", "DVec4", mut w, mut std_rows.math_dvec4)? } catch { fault => record_need(mut ctx, mut pass, fault)? }
+        }
         if held.len() != 0 {
             try { qt_release_dots(mut v, mut ctx, mut held, mut released, mut w)? } catch { fault => record_need(mut ctx, mut pass, fault)? }
         }

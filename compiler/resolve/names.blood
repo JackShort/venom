@@ -901,7 +901,7 @@ pub fn nominal_spelling(owner: str, member: str) -> bool {
 /// The short name each std item exports with `@prelude`, and the item that states that fact. The
 /// driver fills `Names.prelude` from this one table because the store keeps no `@prelude`
 /// attributes; `prelude_tests` holds it to the std source item for item, so the two cannot drift.
-pub const PRELUDE_ITEMS: [(str, str); 25] = [
+pub const PRELUDE_ITEMS: [(str, str); 36] = [
     ("Box", "std.Box"),
     ("Show", "std.Show"),
     ("Map", "std.Map"),
@@ -927,6 +927,17 @@ pub const PRELUDE_ITEMS: [(str, str); 25] = [
     ("Mutex", "std.sync.Mutex"),
     ("Atomic", "std.sync.Atomic"),
     ("Gen", "std.Gen"),
+    ("Vec2", "std.math.Vec2"),
+    ("Vec3", "std.math.Vec3"),
+    ("Vec3A", "std.math.Vec3A"),
+    ("Vec4", "std.math.Vec4"),
+    ("DVec2", "std.math.DVec2"),
+    ("DVec3", "std.math.DVec3"),
+    ("DVec4", "std.math.DVec4"),
+    ("Quat", "std.math.Quat"),
+    ("Mat3", "std.math.Mat3"),
+    ("Mat4", "std.math.Mat4"),
+    ("Color", "std.math.Color"),
 ]
 
 /// Initial snapshots without std doc records use the @prelude names from blood-std.
