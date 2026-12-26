@@ -51,6 +51,9 @@ blood load --stage-only .
 - **New syntax waits for a release.** `std/` and `compiler/` must build with the older compiler pinned
   in `.github/release/seed.json`, so a feature you add today can't be used there until the next
   release is pinned.
+- **Venom breaks that rule on purpose.** The engine math in `std/` needs operators that only Venom knows.
+  `tools/bootstrap-venom.sh OUT_DIR` leaves those files out of its first stage. If another file of `std/`
+  starts to need Venom, add it to `venom_only` there. Files in `compiler/` still have to load in the pinned Blood.
 - **Compile-time code** runs on the BIR VM (both `const` initializers and `@derive` expansion).
 - **Numbers need context.** Give the compiler version and the machine with every measurement.
 - **Something annoyed you?** File a GitHub issue labelled `pain` before you work around it.
