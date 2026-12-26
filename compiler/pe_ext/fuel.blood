@@ -1,0 +1,145 @@
+/// Venom (`compiler/pe_ext`) deterministic step-metering policy and IR helpers (`--fuel`).
+///
+/// When `--fuel` is enabled:
+/// - Every eligible user function entry AND every loop backedge emits an inline check against
+///   the current thread's fuel counters in `RtTls` (`TLS_FUEL_ACTIVE`, `TLS_FUEL_REMAINING`,
+///   `TLS_FUEL_CONSUMED`), trapping via `@__blood_trap_fuel_exhausted` (or compact wasm32 `_id`)
+///   when `remaining == 0`.
+/// - Standard library (`std.*`), compiler/internal packages, and `signal_safe` functions are
+///   skipped (`FuelMode.SkipSelf`) so charging never recurses and native vs freestanding `wasm32`
+///   consume the exact same step count.
+/// - When `--fuel` is omitted (`FuelMode.Off`, default), zero instructions are emitted and all
+///   cache keys, attributes, and emitted IR stay byte-for-byte identical to unmetered builds.
+namespace compiler;
+
+/// Per-unit fuel metering mode carried into `UnitInput` and `FnCtx`.
+@derive(Copy, Eq, bind.Pack)
+pub enum FuelMode {
+    /// `--fuel` is disabled (default): zero overhead, byte-identical IR and caches.
+    Off,
+    /// `--fuel` build is active, but this unit (`std.*`, `compiler.*`, `signal_safe`) does not
+    /// instrument its own body; callee purity attrs and pure-leaf export shortcuts stay suppressed
+    /// so calls into metered user callbacks are never misoptimized.
+    SkipSelf,
+    /// `--fuel` build is active and this unit instruments its function entry and loop backedges.
+    Instrument,
+}
+
+/// Whether `--fuel` metering is enabled for this build (`SkipSelf` or `Instrument`).
+pub fn FuelMode.is_enabled(mode: FuelMode) -> bool {
+    !(mode is FuelMode.Off)
+}
+
+/// Whether this specific unit instruments its own entry and loop backedges.
+pub fn FuelMode.instruments_self(mode: FuelMode) -> bool {
+    mode is FuelMode.Instrument
+}
+
+/// Stable wire code for build-product cache keys (`0` Off, `1` SkipSelf, `2` Instrument).
+pub fn FuelMode.code(mode: FuelMode) -> u8 {
+    match mode {
+        FuelMode.Off => 0u8,
+        FuelMode.SkipSelf => 1u8,
+        FuelMode.Instrument => 2u8,
+    }
+}
+
+/// Byte offsets of fuel fields in the 512-byte `RtTls` block (matching `std.rt.TLS_FUEL_*`).
+pub const FUEL_TLS_REMAINING_OFF: u64 = 376u64
+pub const FUEL_TLS_CONSUMED_OFF: u64 = 384u64
+pub const FUEL_TLS_ACTIVE_OFF: u64 = 392u64
+pub const FUEL_TLS_JMP_OFF: u64 = 400u64
+
+/// Isolates `--fuel` emitter tool flags from default builds. Returns `base_flags` unchanged when
+/// `fuel == false`, replaces any prior `fuel=...` segment, and is idempotent.
+pub fn pe_ext_fuel_tool_flags(base_flags: str, fuel: bool) -> str {
+    if !fuel { return base_flags.clone() }
+    let kept: Vec<str> = []
+    if base_flags.len() > 0u64 {
+        for part in base_flags.split(";") {
+            if part.len() == 0u64 || part.starts_with("fuel=") { continue }
+            kept.push(part.clone())
+        }
+    }
+    kept.push("fuel=on")
+    std.text.join(kept, ";")
+}
+
+/// Whether a Blood symbol label belongs to the standard library, runtime, or compiler internals
+/// that must NOT be fuel-instrumented (preventing infinite recursion in `std.fuel.*` and keeping
+/// native ARM64 vs freestanding `wasm32` consumed counts bit-identical across differing runtime paths).
+pub fn pe_ext_fuel_label_is_skipped(label: str) -> bool {
+    if label.len() == 0u64 { return false }
+    if label.starts_with("std.")
+        || label.starts_with("compiler.")
+        || label.starts_with("blood.")
+        || label.starts_with("blood_core.")
+        || label.starts_with("bind.")
+        || label.starts_with("verify.")
+        || label.starts_with("diff.")
+        || label.starts_with("binfmt.") {
+        return true
+    }
+    unit_name_is_step_uncounted(label)
+}
+
+/// Secondary source-path filter catching anonymous closures or monomorphizations originating inside
+/// `std/` or `compiler/` even when their symbol label omits the namespace prefix.
+pub fn pe_ext_fuel_source_is_skipped(file: str) -> bool {
+    if file.len() == 0u64 { return false }
+    file.starts_with("std/")
+        || file.contains("/std/")
+        || file.starts_with("compiler/")
+        || file.contains("/compiler/")
+}
+
+/// Whether a unit with `label`, `source_file`, and `signal_safe` should instrument its own
+/// entry and loop backedges under `--fuel`.
+pub fn pe_ext_fuel_should_instrument(fuel: bool, label: str, source_file: str, signal_safe: bool) -> bool {
+    if !fuel || signal_safe { return false }
+    if pe_ext_fuel_label_is_skipped(label) { return false }
+    if pe_ext_fuel_source_is_skipped(source_file) { return false }
+    true
+}
+
+/// Computes the exact [[FuelMode]] for a unit in a build where `fuel` indicates `--fuel`.
+pub fn pe_ext_fuel_mode_for(fuel: bool, label: str, source_file: str, signal_safe: bool) -> FuelMode {
+    if !fuel { return FuelMode.Off }
+    if pe_ext_fuel_should_instrument(true, label, source_file, signal_safe) {
+        FuelMode.Instrument
+    } else {
+        FuelMode.SkipSelf
+    }
+}
+
+/// Renders the standalone inline LLVM IR snippet for a single 1-step fuel charge using
+/// `tls_addr_call` (e.g. `call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)`),
+/// pointer-width index type `idx_ty` (`"i64"` on 64-bit native, `"i32"` on 32-bit `wasm32`),
+/// unique temporary counter `tmp_id`, and pre-rendered `trap_ir_lines` terminating `fl_trap_<n>`.
+pub fn pe_ext_fuel_charge_ir(tls_addr_call: str, idx_ty: str, tmp_id: u64, trap_ir_lines: str) -> str {
+    let n = tmp_id
+    let out: str = ""
+    out.push("  %fl_tls_${n} = ${tls_addr_call}\n")
+    out.push("  %fl_ap_${n} = getelementptr inbounds i8, ptr %fl_tls_${n}, ${idx_ty} ${FUEL_TLS_ACTIVE_OFF}\n")
+    out.push("  %fl_act_${n} = load i64, ptr %fl_ap_${n}, align 8\n")
+    out.push("  %fl_on_${n} = icmp ne i64 %fl_act_${n}, 0\n")
+    out.push("  br i1 %fl_on_${n}, label %fl_chk_${n}, label %fl_done_${n}\n")
+    out.push("fl_chk_${n}:\n")
+    out.push("  %fl_rp_${n} = getelementptr inbounds i8, ptr %fl_tls_${n}, ${idx_ty} ${FUEL_TLS_REMAINING_OFF}\n")
+    out.push("  %fl_rem_${n} = load i64, ptr %fl_rp_${n}, align 8\n")
+    out.push("  %fl_zero_${n} = icmp eq i64 %fl_rem_${n}, 0\n")
+    out.push("  br i1 %fl_zero_${n}, label %fl_trap_${n}, label %fl_dec_${n}, !prof !0\n")
+    out.push("fl_trap_${n}:\n")
+    out.push("  store i64 0, ptr %fl_ap_${n}, align 8\n")
+    out.push(trap_ir_lines)
+    out.push("fl_dec_${n}:\n")
+    out.push("  %fl_rem1_${n} = sub i64 %fl_rem_${n}, 1\n")
+    out.push("  store i64 %fl_rem1_${n}, ptr %fl_rp_${n}, align 8\n")
+    out.push("  %fl_cp_${n} = getelementptr inbounds i8, ptr %fl_tls_${n}, ${idx_ty} ${FUEL_TLS_CONSUMED_OFF}\n")
+    out.push("  %fl_con_${n} = load i64, ptr %fl_cp_${n}, align 8\n")
+    out.push("  %fl_con1_${n} = add i64 %fl_con_${n}, 1\n")
+    out.push("  store i64 %fl_con1_${n}, ptr %fl_cp_${n}, align 8\n")
+    out.push("  br label %fl_done_${n}\n")
+    out.push("fl_done_${n}:\n")
+    out
+}

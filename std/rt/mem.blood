@@ -448,6 +448,15 @@ pub const TLS_SIM_THREADS: u64 = 360u64;
 /// Venom `SimPool` worker index (`0` on the calling thread, `1..15` on persistent pool workers,
 /// word 46).
 pub const TLS_SIM_WORKER_ID: u64 = 368u64;
+/// Venom `--fuel` deterministic step-metering remaining budget in [[RtTls]] (word 47).
+pub const TLS_FUEL_REMAINING: u64 = 376u64;
+/// Venom `--fuel` deterministic step-metering total consumed steps in [[RtTls]] (word 48).
+pub const TLS_FUEL_CONSUMED: u64 = 384u64;
+/// Venom `--fuel` deterministic step-metering active flag in [[RtTls]] (word 49): `0` off, `1` on.
+pub const TLS_FUEL_ACTIVE: u64 = 392u64;
+/// Venom `--fuel` active `setjmp` buffer address for `std.fuel.run_metered` in [[RtTls]] (word 50),
+/// `0` outside `run_metered` or on WebAssembly.
+pub const TLS_FUEL_JMP: u64 = 400u64;
 /// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
 pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;
 /// The id bits of [[TLS_JOB_ID]] (bits 0..62), and so the largest job id.
@@ -1080,6 +1089,7 @@ pub const std.rt.TRAP_USE_AFTER_FREE: u8 = 18;
 pub const std.rt.TRAP_DOUBLE_FREE: u8 = 19;
 pub const std.rt.TRAP_CHANGE_UNDER_VIEW: u8 = 20;
 pub const std.rt.TRAP_DEADLOCK: u8 = 21;
+pub const std.rt.TRAP_FUEL_EXHAUSTED: u8 = 22;
 /// Bit 7 on a `TRAP_*` code marks the trap fatal/non-recoverable: `@__blood_rt_trap`
 /// skips `@__blood_export_jmp` recovery and terminates immediately (`_exit(101)` on POSIX,
 /// Windows UCRT, and WASI; `@llvm.trap()` / `unreachable` on freestanding WASM), used for

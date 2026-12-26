@@ -1,0 +1,148 @@
+/// Venom deterministic step metering (`--fuel`) and hostile-script resource budgets.
+///
+/// When a package or script is compiled with `blood build --fuel`, every user function entry and
+/// every loop backedge in user code checks this thread's active fuel counter (`RtTls` on native
+/// OS threads; linear-memory global with zero host imports on freestanding `wasm32`). Standard
+/// library (`std.*`) and runtime internals are never instrumented, guaranteeing:
+/// - Zero recursion inside `std.fuel.*`
+/// - Bit-identical [[consumed]] step counts across Native ARM64, x86-64, and freestanding `wasm32`
+/// - Zero overhead when `--fuel` is omitted (default off)
+///
+/// All functions in `std.fuel` are deterministic and explicitly permitted inside `@deterministic`
+/// simulation code.
+namespace std.fuel;
+
+/// Error returned by [[run_metered]] when a metered computation exhausts its step budget.
+@derive(Copy, Eq, Show)
+pub struct FuelExhausted {
+    pub budget: u64
+    pub consumed: u64
+}
+
+/// Error returned by [[MemoryBudget.try_reserve]] when a script exceeds its deterministic byte cap.
+@derive(Copy, Eq, Show)
+pub struct MemoryLimitExceeded {
+    pub limit: u64
+    pub used: u64
+    pub requested: u64
+}
+
+/// Deterministic explicit byte-cap tracker for hostile-script memory limits (e.g. procedural mesh,
+/// recipe, or authoring buffer budgets) that behaves identically on native and freestanding `wasm32`.
+@derive(Copy, Eq, Show)
+pub struct MemoryBudget {
+    limit_bytes: u64
+    used_bytes: u64
+}
+
+/// Creates a new deterministic byte budget capped at `limit_bytes`.
+@inline
+pub fn MemoryBudget.new(limit_bytes: u64) -> MemoryBudget {
+    MemoryBudget { limit_bytes, used_bytes: 0u64 }
+}
+
+/// Returns the configured byte limit.
+@inline
+pub fn MemoryBudget.limit(b: MemoryBudget) -> u64 { b.limit_bytes }
+
+/// Returns the bytes currently reserved against `b`.
+@inline
+pub fn MemoryBudget.used(b: MemoryBudget) -> u64 { b.used_bytes }
+
+/// Returns remaining unreserved bytes (`0` if full).
+@inline
+pub fn MemoryBudget.remaining(b: MemoryBudget) -> u64 {
+    if b.used_bytes >= b.limit_bytes { 0u64 } else { b.limit_bytes - b.used_bytes }
+}
+
+/// Attempts to reserve `bytes` from `b`, returning `Err(MemoryLimitExceeded)` without mutating
+/// `b` if the request would overflow or exceed `b.limit()`.
+@inline
+pub fn MemoryBudget.try_reserve(mut b: MemoryBudget, bytes: u64) -> Result<(), MemoryLimitExceeded> {
+    if bytes > b.limit_bytes || b.used_bytes > b.limit_bytes - bytes {
+        return .Err(MemoryLimitExceeded { limit: b.limit_bytes, used: b.used_bytes, requested: bytes })
+    }
+    b.used_bytes = b.used_bytes + bytes
+    .Ok(())
+}
+
+/// Releases `bytes` back to `b` (saturating at 0).
+@inline
+pub fn MemoryBudget.release(mut b: MemoryBudget, bytes: u64) {
+    if bytes >= b.used_bytes { b.used_bytes = 0u64 } else { b.used_bytes = b.used_bytes - bytes }
+}
+
+/// Arms deterministic fuel metering on the current thread with `budget` steps and resets
+/// [[consumed]] to `0`.
+@inline
+pub fn set(budget: u64) {
+    std.rt.fuel_set(budget)
+}
+
+/// Disables deterministic fuel metering on the current thread and resets counters to `0`.
+@inline
+pub fn disable() {
+    std.rt.fuel_disable()
+}
+
+/// Returns the remaining fuel steps on the current thread.
+@inline
+pub fn remaining() -> u64 {
+    std.rt.fuel_remaining()
+}
+
+/// Returns the cumulative fuel steps charged since the most recent [[set]] or [[run_metered]].
+@inline
+pub fn consumed() -> u64 {
+    std.rt.fuel_consumed()
+}
+
+/// Returns `true` if fuel metering is currently active on this thread.
+@inline
+pub fn is_active() -> bool {
+    std.rt.fuel_is_active()
+}
+
+/// Manually charges `cost` fuel steps against the active budget (no-op when inactive or `cost == 0`).
+/// Traps immediately with `"fuel_exhausted"` if fewer than `cost` steps remain.
+@inline
+pub fn charge(cost: u64) {
+    std.rt.fuel_charge(cost)
+}
+
+/// Current thread's cumulative allocated heap bytes tracked by the runtime allocator (`STATE_HEAP_BYTES`).
+@inline
+pub fn heap_bytes() -> u64 {
+    std.rt.fuel_heap_bytes()
+}
+
+/// Runs `body` under a deterministic fuel budget of `budget` steps and catches `"fuel_exhausted"`
+/// traps in-process on native targets, returning `Err(FuelExhausted { budget, consumed })` while
+/// unwinding scratch arena allocations and restoring any enclosing fuel frame.
+///
+/// When no outer fuel frame was active, metering is deactivated on return while leaving
+/// [[consumed]] and [[remaining]] readable for post-run inspection. When nested inside an active
+/// outer fuel frame, the outer frame's active state is restored and the inner `spent` steps are
+/// accounted against the outer budget (saturating at 0 if the inner frame exhausted).
+///
+/// On freestanding `wasm32`, `"fuel_exhausted"` traps out to the WebAssembly host as a
+/// `WebAssembly.RuntimeError` with `@__blood_last_trap.kind == 22` (`TRAP_FUEL_EXHAUSTED`).
+pub fn run_metered<R: std.Storable>(budget: u64, body: || -> R) -> Result<R, FuelExhausted> {
+    let prev_active = std.rt.fuel_active_raw()
+    let prev_rem = std.rt.fuel_remaining()
+    let prev_con = std.rt.fuel_consumed()
+    std.rt.fuel_set(budget)
+    let res = std.rt.fuel_run_try<R>(body)
+    let spent = std.rt.fuel_consumed()
+    if prev_active != 0u64 {
+        let next_rem = if spent >= prev_rem { 0u64 } else { prev_rem - spent }
+        let next_con = if std.u64.MAX - prev_con < spent { std.u64.MAX } else { prev_con + spent }
+        std.rt.fuel_restore(prev_active, next_rem, next_con)
+    } else {
+        std.rt.fuel_deactivate()
+    }
+    match res {
+        Option.Some(v) => .Ok(v)
+        Option.None => .Err(FuelExhausted { budget, consumed: spent })
+    }
+}

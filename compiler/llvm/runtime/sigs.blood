@@ -729,6 +729,7 @@ priv enum RtLoBit {
     TrapHostMemoryLimit,
     TrapHostDepthLimit,
     TrapDeadlock,
+    TrapFuelExhausted,
 }
 
 /// Bit position (`0..RT_LO_COUNT`) of `flag`, derived from its `@derive(std.BitFlags)` mask.
@@ -750,7 +751,7 @@ priv const RT_BIT_HEAP_BYTES: u8 = rt_lo_bit_index(RtLoBit.HeapBytes)
 
 /// Runtime exports in their stable emission order. Bodies and target-specific C imports do
 /// not affect this ABI; only library exports add rows.
-pub const RT_SIGS: [RtSig; 94] = [
+pub const RT_SIGS: [RtSig; 96] = [
     RtSig { sym: "@__blood_buf_empty", shape: RtShape.Global { ty: "[8 x i8]", storage: RtStorage.Global, align: 64 } },
     RtSig { sym: "%ArenaDropNode", shape: RtShape.Type { body: "{ ptr, i64, ptr, i64, ptr }" } },
     RtSig { sym: "@__blood_heap_allocs", shape: RtShape.Global { ty: "i64", storage: RtStorage.Tls, align: 8, state: Option.Some(RtStateCell { slot: std.rt.STATE_HEAP_ALLOCS, owner: StateOwner.Heap, need_bit: RT_BIT_HEAP_ALLOCS }) } },
@@ -821,6 +822,7 @@ pub const RT_SIGS: [RtSig; 94] = [
     RtSig { sym: "@__blood_trap_double_free", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
     RtSig { sym: "@__blood_trap_change_under_view", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
     RtSig { sym: "@__blood_trap_deadlock", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
+    RtSig { sym: "@__blood_trap_fuel_exhausted", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " cold noreturn noinline nounwind" } },
     RtSig { sym: "@__blood_trap_overflow_among", shape: RtShape.Function { ret: "void", params: "ptr, i32", attrs: " cold noreturn noinline nounwind" } },
     RtSig { sym: "@__blood_trap_bounds", shape: RtShape.Function { ret: "void", params: "ptr, i64, i64", attrs: " cold noreturn noinline nounwind" } },
     RtSig { sym: "@__blood_dead_head", shape: RtShape.Global { ty: "ptr", storage: RtStorage.Tls, align: 8 } },
@@ -841,6 +843,7 @@ pub const RT_SIGS: [RtSig; 94] = [
     RtSig { sym: "@__blood_export_enter", shape: RtShape.Function { ret: "void", params: "ptr, ptr, i64", attrs: " nounwind" } },
     RtSig { sym: "@__blood_export_leave", shape: RtShape.Function { ret: "void", params: "ptr", attrs: " nounwind" } },
     RtSig { sym: "@blood_rt_run_job", shape: RtShape.Function { ret: "void", params: "i64, i64", attrs: " nounwind" } },
+    RtSig { sym: "@blood_rt_fuel_try", shape: RtShape.Function { ret: "i32", params: "i64, i64", attrs: " nounwind" } },
     RtSig { sym: "@__blood_trap_code", shape: RtShape.Global { ty: "i32", storage: RtStorage.Tls, align: 4 } },
     RtSig { sym: "@__blood_ctx_restore_head", shape: RtShape.Export { ty: "ptr", storage: RtStorage.Tls, align: 8 } },
     RtSig { sym: "@__blood_stack_cap_head", shape: RtShape.Export { ty: "ptr", storage: RtStorage.Tls, align: 8 } },

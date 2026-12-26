@@ -226,24 +226,72 @@ priv fn exhaustive_enum_switch_default(ctx: TermEmitCtx, abi: AbiMemo, discr: u3
     }
 }
 
+priv fn fuel_backedge_trampoline(mut tramps: Vec<(u32, u64)>, mut fe: FnEmitter, target: u32) -> u64 {
+    for i in 0u64..tramps.len() {
+        if tramps[i].0 == target { return tramps[i].1 }
+    }
+    let id = fresh_tmp(mut fe)
+    tramps.push((target, id))
+    id
+}
+
 priv fn push_term_core(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx: TermEmitCtx, term: BirTerminator, mut ret: RetEmit, mut cm: CoercedMerge) fails { BodyGap } {
+    let fuel_be: bool = fe.fuel.instruments_self() && !fe.signal_safe
+    let cur_id: Option<u32> = match ctx.block {
+        Option.Some(bi) if bi < ctx.c.f.blocks.len() => Option<u32>.Some(ctx.c.f.blocks[bi].id)
+        _ => Option<u32>.None
+    }
     match term {
         BirTerminator.Jump { target } => {
+            if fuel_be && cur_id is Option.Some(cid) && target <= cid {
+                push_fuel_charge(mut out, mut fe, ctx.c, Option<u32>.None)
+            }
             out.push("  br label ")
             push_term_target(mut out, ctx.targets, target)
             out.push(ctx.latch)
             push_inst_end(mut out, fe)
         }
         BirTerminator.Branch { cond, then_bb, else_bb, weights: _ } => {
-            out.push("  br i1 ")
-            out.push(fe.frame.regs[cond.to_u64()])
-            out.push(", label ")
-            push_term_target(mut out, ctx.targets, then_bb)
-            out.push(", label ")
-            push_term_target(mut out, ctx.targets, else_bb)
-            out.push(ctx.prof)
-            out.push(ctx.latch)
-            push_inst_end(mut out, fe)
+            let then_back = fuel_be && (cur_id is Option.Some(cid) && then_bb <= cid)
+            let else_back = fuel_be && (cur_id is Option.Some(cid) && else_bb <= cid)
+            if !then_back && !else_back {
+                out.push("  br i1 ")
+                out.push(fe.frame.regs[cond.to_u64()])
+                out.push(", label ")
+                push_term_target(mut out, ctx.targets, then_bb)
+                out.push(", label ")
+                push_term_target(mut out, ctx.targets, else_bb)
+                out.push(ctx.prof)
+                out.push(ctx.latch)
+                push_inst_end(mut out, fe)
+            } else {
+                let then_tr: u64 = if then_back { fresh_tmp(mut fe) } else { 0u64 }
+                let else_tr: u64 = if else_back { fresh_tmp(mut fe) } else { 0u64 }
+                out.push("  br i1 ")
+                out.push(fe.frame.regs[cond.to_u64()])
+                out.push(", label ")
+                if then_back { out.push("%fl_be_"); out.push_u64(then_tr) } else { push_term_target(mut out, ctx.targets, then_bb) }
+                out.push(", label ")
+                if else_back { out.push("%fl_be_"); out.push_u64(else_tr) } else { push_term_target(mut out, ctx.targets, else_bb) }
+                out.push(ctx.prof)
+                push_inst_end(mut out, fe)
+                if then_back {
+                    push_ir_label_id(mut out, "fl_be_", then_tr)
+                    push_fuel_charge(mut out, mut fe, ctx.c, Option<u32>.None)
+                    out.push("  br label ")
+                    push_term_target(mut out, ctx.targets, then_bb)
+                    out.push(ctx.latch)
+                    push_inst_end(mut out, fe)
+                }
+                if else_back {
+                    push_ir_label_id(mut out, "fl_be_", else_tr)
+                    push_fuel_charge(mut out, mut fe, ctx.c, Option<u32>.None)
+                    out.push("  br label ")
+                    push_term_target(mut out, ctx.targets, else_bb)
+                    out.push(ctx.latch)
+                    push_inst_end(mut out, fe)
+                }
+            }
         }
         BirTerminator.Switch { discr, discr_ty, cases, default_bb } => {
             let unreach_default: Option<u64> = if exhaustive_enum_switch_default(ctx, memo.abi, discr, discr_ty, cases, default_bb) {
@@ -251,23 +299,43 @@ priv fn push_term_core(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx:
             } else {
                 Option<u64>.None
             }
+            let sw_tramps: Vec<(u32, u64)> = []
             let ty = llvm_scalar(discr_ty)
             out.push("  switch "); out.push(ty); out.push(" "); out.push(fe.frame.regs[discr.to_u64()]); out.push(", label ")
             match unreach_default {
                 Option.Some(n) => { out.push("%sw_unr_"); out.push_u64(n) }
-                Option.None => push_term_target(mut out, ctx.targets, default_bb)
+                Option.None => if fuel_be && cur_id is Option.Some(cid) && default_bb <= cid {
+                    let tn = fuel_backedge_trampoline(mut sw_tramps, mut fe, default_bb)
+                    out.push("%fl_be_"); out.push_u64(tn)
+                } else {
+                    push_term_target(mut out, ctx.targets, default_bb)
+                }
             }
             out.push(" [\n")
             for i in 0..cases.len() {
                 let arm = cases[i]
                 out.push("    "); out.push(ty); out.push(" "); push_int_literal(mut out, discr_ty, arm.case); out.push(", label ")
-                push_term_target(mut out, ctx.targets, arm.block)
+                if fuel_be && cur_id is Option.Some(cid) && arm.block <= cid {
+                    let tn = fuel_backedge_trampoline(mut sw_tramps, mut fe, arm.block)
+                    out.push("%fl_be_"); out.push_u64(tn)
+                } else {
+                    push_term_target(mut out, ctx.targets, arm.block)
+                }
                 out.push("\n")
             }
             out.push("  ]"); out.push(ctx.prof); push_inst_end(mut out, fe)
             if unreach_default is Option.Some(n) {
                 push_ir_label_id(mut out, "sw_unr_", n)
                 out.push("  unreachable")
+                push_inst_end(mut out, fe)
+            }
+            for ti in 0u64..sw_tramps.len() {
+                let (tgt, tn) = sw_tramps[ti]
+                push_ir_label_id(mut out, "fl_be_", tn)
+                push_fuel_charge(mut out, mut fe, ctx.c, Option<u32>.None)
+                out.push("  br label ")
+                push_term_target(mut out, ctx.targets, tgt)
+                out.push(ctx.latch)
                 push_inst_end(mut out, fe)
             }
         }

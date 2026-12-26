@@ -341,6 +341,29 @@ priv fn push_wasi_stdio(mut out: str) {
     ])
 }
 
+/// Venom `--fuel` in-process trap-catch boundary `@blood_rt_fuel_try(code, env) -> i32`.
+/// On native targets, arms a per-thread `setjmp` buffer in `RtTls` (`TLS_FUEL_JMP`, word 50)
+/// so `@__blood_trap_fuel_exhausted` jumps cleanly back and returns `1` (restoring the outer
+/// `TLS_FUEL_JMP` and unwinding any scratch arena watermark/drops) while normal return gives `0`.
+/// On WASI, executes the job directly and returns `0` (freestanding `wasm32` uses `freestanding.blood`).
+priv fn push_fuel_try_runtime(mut out: str, link: str, target: LlvmTarget, pal: u64) {
+    if target_is_wasm(target) {
+        out.push("define ${link}i32 @blood_rt_fuel_try(i64 %code, i64 %env) #0 {\nentry:\n  %c32 = trunc i64 %code to i32\n  %e32 = trunc i64 %env to i32\n  %fp = inttoptr i32 %c32 to ptr\n  %ep = inttoptr i32 %e32 to ptr\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret i32 0\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret i32 0\n}\n\n")
+        return
+    }
+    let sj = target_setjmp_abi(target)
+    ensure_rt_decl(mut out, "@${sj.setjmp_sym}", sj.setjmp_decl)
+    if sj.frame_intrinsic_sym is Option.Some(fsym) && sj.frame_intrinsic_decl is Option.Some(fdecl) {
+        ensure_rt_decl(mut out, "@$fsym", fdecl)
+    }
+    let setjmp_ir: str = match sj.frame_call_ir {
+        Option.Some(fc) => "  %f_frame = $fc\n  %sj = call i32 @${sj.setjmp_sym}(ptr %jmp, ptr %f_frame)\n"
+        Option.None => "  %sj = call i32 @${sj.setjmp_sym}(ptr %jmp)\n"
+    }
+    let fuel_word: u64 = std.rt.TLS_FUEL_JMP / 8u64
+    out.push("define ${link}i32 @blood_rt_fuel_try(i64 %code, i64 %env) #0 {\nentry:\n  %jmp = alloca [${sj.jmp_buf_bytes} x i8], align ${sj.jmp_buf_align}\n  %fj_save = alloca i64, align 8\n  %wm_save = alloca i64, align 8\n  %code_save = alloca i64, align 8\n  %env_save = alloca i64, align 8\n  store volatile i64 %code, ptr %code_save, align 8\n  store volatile i64 %env, ptr %env_save, align 8\n  %tls0 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %fjs0 = getelementptr inbounds [64 x i64], ptr %tls0, i64 0, i64 ${fuel_word}\n  %prev_fj = load i64, ptr %fjs0, align 8\n  store volatile i64 %prev_fj, ptr %fj_save, align 8\n  %wmp0 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm0 = load i64, ptr %wmp0, align 8\n  store volatile i64 %wm0, ptr %wm_save, align 8\n${setjmp_ir}  %caught = icmp ne i32 %sj, 0\n  br i1 %caught, label %trapped, label %run\nrun:\n  %jmp_i = ptrtoint ptr %jmp to i64\n  %tls_r = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %fjs_r = getelementptr inbounds [64 x i64], ptr %tls_r, i64 0, i64 ${fuel_word}\n  store i64 %jmp_i, ptr %fjs_r, align 8\n  %c_val = load volatile i64, ptr %code_save, align 8\n  %e_val = load volatile i64, ptr %env_save, align 8\n  %fp = inttoptr i64 %c_val to ptr\n  %ep = inttoptr i64 %e_val to ptr\n  %r = call fastcc i8 %fp(ptr %ep)\n  %tls_ok = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %fjs_ok = getelementptr inbounds [64 x i64], ptr %tls_ok, i64 0, i64 ${fuel_word}\n  %prev_ok = load volatile i64, ptr %fj_save, align 8\n  store i64 %prev_ok, ptr %fjs_ok, align 8\n  %wm_ok = load volatile i64, ptr %wm_save, align 8\n  %dp_ok = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh_ok = load ptr, ptr %dp_ok, align $pal\n  %has_ok = icmp ne ptr %dh_ok, null\n  br i1 %has_ok, label %restore_ok, label %fast_ok\nrestore_ok:\n  call void @__blood_arena_restore(i64 %wm_ok)\n  ret i32 0\nfast_ok:\n  %wmp_ok = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 %wm_ok, ptr %wmp_ok, align 8\n  ret i32 0\ntrapped:\n  %tls_t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %fjs_t = getelementptr inbounds [64 x i64], ptr %tls_t, i64 0, i64 ${fuel_word}\n  %prev_t = load volatile i64, ptr %fj_save, align 8\n  store i64 %prev_t, ptr %fjs_t, align 8\n  %wm_t = load volatile i64, ptr %wm_save, align 8\n  %dp_t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh_t = load ptr, ptr %dp_t, align $pal\n  %has_t = icmp ne ptr %dh_t, null\n  br i1 %has_t, label %restore_t, label %fast_t\nrestore_t:\n  call void @__blood_arena_restore(i64 %wm_t)\n  ret i32 1\nfast_t:\n  %wmp_t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 %wm_t, ptr %wmp_t, align 8\n  ret i32 1\n}\n\n")
+}
+
 /// Exported TLS address accessors emitted into a Darwin `RtMode.HostExport` runtime so Mach-O
 /// `--emit dylib` (`RtMode.Shared`) images read host-owned thread-locals through ordinary
 /// function calls instead of external `TLVP_LOAD` / `TLV` relocations (rejected by `ld64` and
@@ -476,6 +499,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     } else {
         out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
     }
+    push_fuel_try_runtime(mut out, link, target, pal)
     push_crash_unwind_runtime(mut out, link, target, firewall, mode, image)
     if target is LlvmTarget.Wasm32Wasi {
         push_wasi_weak_libc_fallbacks(mut out)

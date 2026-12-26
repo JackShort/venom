@@ -1,0 +1,106 @@
+namespace std.fuel;
+
+test "std.fuel: set, charge, remaining, consumed, and disable lifecycle" {
+    disable()
+    assert !is_active()
+    assert remaining() == 0u64
+    assert consumed() == 0u64
+
+    // Inactive charge is a no-op.
+    charge(50u64)
+    assert !is_active()
+    assert remaining() == 0u64
+    assert consumed() == 0u64
+
+    // Active metering tracks exact remaining and consumed steps.
+    set(100u64)
+    assert is_active()
+    assert remaining() == 100u64
+    assert consumed() == 0u64
+
+    charge(0u64)
+    assert remaining() == 100u64 && consumed() == 0u64
+
+    charge(35u64)
+    assert remaining() == 65u64 && consumed() == 35u64
+
+    charge(65u64)
+    assert remaining() == 0u64 && consumed() == 100u64
+
+    disable()
+    assert !is_active()
+    assert remaining() == 0u64
+    assert consumed() == 0u64
+}
+
+test "std.fuel: run_metered returns Ok and preserves post-run consumed count" {
+    disable()
+    let res = run_metered<u64>(50u64, || -> u64 {
+        charge(12u64)
+        charge(8u64)
+        42u64
+    })
+    assert res is .Ok(42u64)
+    assert !is_active()
+    assert consumed() == 20u64
+    assert remaining() == 30u64
+    disable()
+}
+
+test "std.fuel: run_metered catches fuel_exhausted in-process on native and supports nesting" {
+    if std.perf.steps() != 0u64 { return }
+    disable()
+    let exhausted = run_metered<u64>(10u64, || -> u64 {
+        charge(6u64)
+        charge(4u64)
+        charge(1u64)
+        99u64
+    })
+    match exhausted {
+        .Err(e) => {
+            assert e.budget == 10u64
+            assert e.consumed == 10u64
+        }
+        .Ok(_) => assert false,
+    }
+    assert !is_active()
+    assert consumed() == 10u64
+    assert remaining() == 0u64
+
+    // Nested run_metered catches inner exhaustion and restores outer metering state.
+    let outer = run_metered<u64>(100u64, || -> u64 {
+        charge(5u64)
+        let inner = run_metered<u64>(7u64, || -> u64 {
+            charge(7u64)
+            charge(1u64)
+            0u64
+        })
+        assert inner is .Err(FuelExhausted { budget: 7u64, consumed: 7u64 })
+        assert is_active()
+        assert consumed() == 12u64
+        assert remaining() == 88u64
+        charge(3u64)
+        777u64
+    })
+    assert outer is .Ok(777u64)
+    assert !is_active()
+    assert consumed() == 15u64
+    assert remaining() == 85u64
+    disable()
+}
+
+test "std.fuel: MemoryBudget enforces deterministic byte limits without overflow" {
+    let b = MemoryBudget.new(1024u64)
+    assert b.limit() == 1024u64 && b.used() == 0u64 && b.remaining() == 1024u64
+    assert b.try_reserve(600u64) is .Ok(())
+    assert b.used() == 600u64 && b.remaining() == 424u64
+    assert b.try_reserve(500u64) is .Err(MemoryLimitExceeded { limit: 1024u64, used: 600u64, requested: 500u64 })
+    assert b.used() == 600u64
+    assert b.try_reserve(std.u64.MAX) is .Err(_)
+    assert b.try_reserve(424u64) is .Ok(())
+    assert b.remaining() == 0u64
+    b.release(200u64)
+    assert b.used() == 824u64 && b.remaining() == 200u64
+    b.release(9999u64)
+    assert b.used() == 0u64 && b.remaining() == 1024u64
+}

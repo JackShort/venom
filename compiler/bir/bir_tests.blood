@@ -329,7 +329,8 @@ test "every trap kind's code and name come from one row, and std.rt agrees" {
         assert trap_code(kinds[i]) == i && trap_name(kinds[i]) == TRAPS[i].name
     }
     assert trap_code(BirTrapKind.Deadlock) == 20 && trap_name(BirTrapKind.Deadlock) == "deadlock"
-    let rt: Vec<u8> = [std.rt.TRAP_INTEGER_OVERFLOW, std.rt.TRAP_DIVISION_BY_ZERO, std.rt.TRAP_SHIFT_OUT_OF_BOUNDS, std.rt.TRAP_BOUNDS_CHECK, std.rt.TRAP_REQUIRES_VIOLATION, std.rt.TRAP_ENSURES_VIOLATION, std.rt.TRAP_ARENA_OUT_OF_MEMORY, std.rt.TRAP_STEP_BUDGET_EXCEEDED, std.rt.TRAP_ASSERTION_FAILED, std.rt.TRAP_UTF8_BOUNDARY, std.rt.TRAP_HEAP_BUDGET_EXCEEDED, std.rt.TRAP_CALLBACK_OFF_THREAD, std.rt.TRAP_HOST_MEMORY_LIMIT, std.rt.TRAP_HOST_DEPTH_LIMIT, std.rt.TRAP_BUFFER_COPY_BUDGET_EXCEEDED, std.rt.TRAP_HOST_STEP_LIMIT, std.rt.TRAP_EMPTY_READ, std.rt.TRAP_USE_AFTER_FREE, std.rt.TRAP_DOUBLE_FREE, std.rt.TRAP_CHANGE_UNDER_VIEW, std.rt.TRAP_DEADLOCK]
+    assert trap_code(BirTrapKind.FuelExhausted) == 21 && trap_name(BirTrapKind.FuelExhausted) == "fuel_exhausted"
+    let rt: Vec<u8> = [std.rt.TRAP_INTEGER_OVERFLOW, std.rt.TRAP_DIVISION_BY_ZERO, std.rt.TRAP_SHIFT_OUT_OF_BOUNDS, std.rt.TRAP_BOUNDS_CHECK, std.rt.TRAP_REQUIRES_VIOLATION, std.rt.TRAP_ENSURES_VIOLATION, std.rt.TRAP_ARENA_OUT_OF_MEMORY, std.rt.TRAP_STEP_BUDGET_EXCEEDED, std.rt.TRAP_ASSERTION_FAILED, std.rt.TRAP_UTF8_BOUNDARY, std.rt.TRAP_HEAP_BUDGET_EXCEEDED, std.rt.TRAP_CALLBACK_OFF_THREAD, std.rt.TRAP_HOST_MEMORY_LIMIT, std.rt.TRAP_HOST_DEPTH_LIMIT, std.rt.TRAP_BUFFER_COPY_BUDGET_EXCEEDED, std.rt.TRAP_HOST_STEP_LIMIT, std.rt.TRAP_EMPTY_READ, std.rt.TRAP_USE_AFTER_FREE, std.rt.TRAP_DOUBLE_FREE, std.rt.TRAP_CHANGE_UNDER_VIEW, std.rt.TRAP_DEADLOCK, std.rt.TRAP_FUEL_EXHAUSTED]
     assert rt.len() == trap_names().len()
     for i in 0..rt.len() { assert rt[i].to_u64() == i + 1 }
     assert trap_names()[19] == "change_under_view"

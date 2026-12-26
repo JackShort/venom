@@ -123,6 +123,8 @@ pub struct FnEmitter {
     monotonic_contracts: bool = false
     /// Venom strict IEEE-754 determinism mode (`--fp-strict`).
     fp_strict: FpStrictMode = FpStrictMode.Off
+    /// Venom deterministic step metering mode (`--fuel`).
+    fuel: FuelMode = FuelMode.Off
     /// The prologue saved `__blood_heap_deadline` and `__blood_copy_deadline`, and every return restores them.
     saves_heap: bool = false
     saves_copies: bool = false

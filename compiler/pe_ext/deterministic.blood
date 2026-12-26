@@ -87,8 +87,10 @@ priv fn pe_ext_det_last_segment(name: str) -> str {
 /// Checks a direct function call target `name` inside a `@deterministic` function/closure.
 /// Rejects known non-deterministic `std` / `std.rt` functions that operate without an ambient
 /// capability service (wall/monotonic clocks, process-unique IDs/seeds, OS/thread/heap probes).
+/// Explicitly allows `std.fuel.*` deterministic step-metering helpers.
 pub fn pe_ext_det_check_call(name: str) -> Option<str> {
     if name.len() == 0u64 { return .None }
+    if name.starts_with("std.fuel.") { return .None }
     match name {
         "std.sync.next_unique_id" | "std.sync.latch_process_seed" =>
             return .Some("@deterministic forbids process-global non-deterministic state (`$name`)"),

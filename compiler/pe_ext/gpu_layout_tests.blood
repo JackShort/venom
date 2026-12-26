@@ -77,7 +77,7 @@ test "pe_ext_verify_gpu_layout enforces std140 uniform and std430 storage WGSL r
         PeFieldSpec { name: "weights", ty_name: "[f32; 4]", size: 16u64, align: 4u64, is_array: true, array_stride: 4u64, wgsl_type: "array<f32, 4>" },
     ]
     assert match pe_ext_verify_gpu_layout("BadUbo", true, GpuLayoutRule.Std140, 16u64, bad_arr.view_of()) {
-        .Err(e) => e.field == "weights" && e.reason.contains("multiple of 16 bytes"),
+        .Err(e) => e.field == "weights" && e.reason.contains("multiple of 16 bytes") && e.reason.contains("simd<f32, 4>") && e.reason.contains("simd<u32, 4>"),
         .Ok(_) => false,
     }
     // Same array is valid under std430 storage buffer rules!

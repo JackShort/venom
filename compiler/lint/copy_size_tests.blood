@@ -92,3 +92,22 @@ test "lint LargeCopyStruct: skips generic declarations, avoids contradicting unm
     let silenced = lcs_report("namespace demo; @derive(Copy) struct Big { a: [u64; 9] }", 0u32, true, LintConfig.with_allowed([RuleId.LargeCopyStruct]))?
     assert LintReport.count_rule(silenced, RuleId.LargeCopyStruct) == 0
 }
+
+test "lint LargeCopyStruct: exempts @pod, @derive(std.Pod), and @gpu_layout structs" {
+    // Plain 128-byte @derive(Copy) struct still triggers large_copy_struct.
+    let plain_src = "namespace demo;\n@repr(C) @derive(Copy) struct PlainUniform { a: [u64; 16] }\n"
+    let plain_sub = LintSubject { source: plain_src, ..snippet_subject_as(plain_src, 0u32, SnippetForm.Header { env: true })? }
+    assert LintReport.count_rule(lint(plain_sub, LintConfig.empty()), RuleId.LargeCopyStruct) == 1
+
+    // 128-byte @pod @gpu_layout(std140) struct is exempt from large_copy_struct.
+    let gpu_base = "namespace demo;\n@repr(C) @derive(Copy) struct FrameUniforms { a: [u64; 16] }\n"
+    let gpu_src = "namespace demo;\n@repr(C) @pod @gpu_layout(std140) struct FrameUniforms { a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, e: simd<f32, 4>, f: simd<f32, 4>, g: simd<f32, 4>, h: simd<f32, 4> }\n"
+    let gpu_sub = LintSubject { source: gpu_src, ..snippet_subject_as(gpu_base, 0u32, SnippetForm.Header { env: true })? }
+    assert LintReport.count_rule(lint(gpu_sub, LintConfig.empty()), RuleId.LargeCopyStruct) == 0
+
+    // Item-only source (without `namespace` header, as supplied by K2 lint contexts) also exempts @derive(Copy, std.Pod).
+    let pod_base = "namespace demo;\n@repr(C) @derive(Copy) struct BigPod { a: [u64; 16] }\n"
+    let pod_item = "@repr(C) @derive(Copy, std.Pod) struct BigPod { a: [u64; 16] }"
+    let pod_sub = LintSubject { source: pod_item, ..snippet_subject_as(pod_base, 0u32, SnippetForm.Header { env: true })? }
+    assert LintReport.count_rule(lint(pod_sub, LintConfig.empty()), RuleId.LargeCopyStruct) == 0
+}

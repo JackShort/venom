@@ -187,8 +187,9 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     for i in 0..f.blocks.len() { if prof.get(i).len() == 0 { let w = fallible_edge_prof(e.memo, f.blocks[i]); if w.len() > 0 { prof.set(i, w) } } }
     let dbg: str = if e.md.debug { " !dbg !$sp" } else { "" }
     let has_cont_req: bool = run.cont_req is Option.Some
-    let mem: str = if has_cont_req { "" } else { fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage) }
-    let decl_attrs: str = if !has_cont_req && steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
+    let fuel_on: bool = c.fuel.instruments_self() && !f.signal_safe
+    let mem: str = if has_cont_req || fuel_on { "" } else { fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage) }
+    let decl_attrs: str = if !has_cont_req && !fuel_on && steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
     let allow_noalias_decl = effect_allows_noalias_decl(mem, decl_attrs)
     let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
     let dbg0: u64 = if e.md.debug { debug_location(mut e.md, sp, 0) } else { 0 }
@@ -199,7 +200,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let blame_sym: str = if strip_blame { intern_anon_fn(mut traps, c.target) } else { memo_blame_symbol(m, e.memo, f.def)? }
     let chk_prefix: str = memo_chk_prefix(m, e.memo, f.def)?
     let fe = FnEmitter {
-        steps, monotonic_contracts: c.monotonic_contracts, fp_strict: c.fp_strict, saves_heap, saves_copies,
+        steps, monotonic_contracts: c.monotonic_contracts, fp_strict: c.fp_strict, fuel: c.fuel, saves_heap, saves_copies,
         traps: move traps, glue: take_glue(mut e), states: Vec.new(), moved: Vec.new(),
         frame: ValueFrame { slots: Vec.new(), regs: Vec.new(), next: 0 },
         at: Option<InstPosition>.None, key, bounds: e.bounds,
@@ -278,7 +279,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let nofull_pushes = cscan.nofull_pushes
     if !cont_on { mark_straight_line_nofull_pushes(c, m, ops, mut nofull_pushes) }
     let vec_lits: Vec<VecLitPlan> = if cont_on { [] } else { plan_vec_literals(c, m, mut e.memo, ops, run.state.frame, homes.slots, homes.buf_pushes) }
-    let tri = if !cont_on && !(run.linkage is IrLinkage.AvailableExternally) && (steps is StepCount.Off) && allow_noalias_decl {
+    let tri = if !cont_on && !fuel_on && !(run.linkage is IrLinkage.AvailableExternally) && (steps is StepCount.Off) && allow_noalias_decl {
         plan_triangular_noalias(
             c, m, ops, run.state.frame, homes.slots, blocks,
             mut e.memo.abi, mut e.md,
@@ -287,14 +288,14 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         TriangularNoaliasPlan {}
     }
     let wide_muls: Vec<WideMulSite> = if cont_on { [] } else { plan_wide_muls(f, m, c.ownership, ops, run.state.frame, homes.slots) }
-    // Skip loop idioms and CoW hoists when tracking union fn caps to keep invalidation stores.
+    // Skip loop idioms and CoW hoists when tracking union fn caps or `--fuel` metering.
     let has_union_fn_caps = run.state.union_fn_caps.len() != 0
-    let loop_idioms: Vec<LoopIdiom> = if cont_on || has_union_fn_caps { [] } else { plan_loop_idioms(c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds) }
-    let cow_hoists: Vec<CowHoist> = if cont_on { [] } else { plan_cow_hoists(c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits, steps, e.bounds, loop_idioms, has_union_fn_caps) }
+    let loop_idioms: Vec<LoopIdiom> = if cont_on || has_union_fn_caps || fuel_on { [] } else { plan_loop_idioms(c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds) }
+    let cow_hoists: Vec<CowHoist> = if cont_on || fuel_on { [] } else { plan_cow_hoists(c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits, steps, e.bounds, loop_idioms, has_union_fn_caps) }
     if cont_on { homes.lifetimes = [] }
     let has_loop_pre = loop_idioms.len() != 0u64 || cow_hoists.len() != 0u64
     let tre_gates = TreGates {
-        steps,
+        steps: if fuel_on { StepCount.Shared } else { steps },
         saves_heap: run.state.saves_heap,
         saves_copies: run.state.saves_copies,
         has_lifetimes: cont_on || homes.lifetimes.len() != 0u64,
@@ -308,6 +309,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let scopes: Vec<u64> = if e.md.mode is .Lines && run.source is .Some(src) {
         dwarf_variables(mut e, m, c, run.state.frame.slots, homes.slots, src, sp)
     } else { [] }
+    if fuel_on { push_fuel_charge(mut e.out, mut run.state, c, Option<u32>.None) }
     inst_push(mut e.out, run.state, "  br label %bb_0")
     if homes.lifetimes.len() > 0 {
         push_lifetime_decls(mut run.state.traps.sites)
@@ -454,8 +456,9 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     let has_loop_pre = run.flow.loop_idioms.len() != 0u64 || run.flow.cow_hoists.len() != 0u64
     let has_tri = !run.flow.tri_preheaders.is_empty()
     let cont_on = run.cont_plan is Option.Some
+    let fuel_on = run.state.fuel.instruments_self() && !run.ctx.f.signal_safe
     let tre_gates = TreGates {
-        steps: run.state.steps,
+        steps: if fuel_on { StepCount.Shared } else { run.state.steps },
         saves_heap: run.state.saves_heap,
         saves_copies: run.state.saves_copies,
         has_lifetimes: cont_on || run.flow.lifetimes.len() != 0u64,
@@ -471,9 +474,9 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     let batch_steps = steps_on && run.state.monotonic_contracts
     let tail_fail = plan_tail_fail_calls(
         m, mut e.memo.abi, run.ctx, run.ops, ret, run.flow.buf_pushes, run.flow.vec_lits,
-        if cont_on || tre.active || has_loop_pre || steps_on || has_tri { .Off } else { .Enabled },
+        if cont_on || tre.active || has_loop_pre || steps_on || has_tri || fuel_on { .Off } else { .Enabled },
     )
-    let jt_gate = if cont_on || tre.active || has_loop_pre || steps_on || batch_steps || tail_fail.active || has_tri { JtGate.Off } else { JtGate.Enabled }
+    let jt_gate = if cont_on || tre.active || has_loop_pre || steps_on || batch_steps || tail_fail.active || has_tri || fuel_on { JtGate.Off } else { JtGate.Enabled }
     let jt = plan_jump_thread(m, mut e.memo.abi, run.ctx, run.ops, run.state.frame, run.flow.lifetimes, run.flow.buf_pushes, run.flow.vec_lits, run.flow.latch, jt_gate)
     if run.state.cow_active.len() > 0u64 { run.state.cow_active.clear() }
     let cow_local_ok = run.ctx.hoist_buf_grow && !steps_on && (e.bounds is BoundsPolicy.Checked)

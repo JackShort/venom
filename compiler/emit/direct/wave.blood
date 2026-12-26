@@ -29,6 +29,7 @@ priv struct DirectWaveSpecs {
     sanitizer: compiler.Sanitizer
     opt_mode: DirectOptimizationMode
     fp_strict: compiler.FpStrictMode = compiler.FpStrictMode.Off
+    fuel: bool = false
 }
 
 /// Where a wave reads input `at` from: a caller's job list, folded `FnShard` specs whose members
@@ -424,6 +425,7 @@ priv fn emit_direct_wave_spec_bucket(
     sanitizer: compiler.Sanitizer,
     opt_mode: DirectOptimizationMode,
     fp_strict: compiler.FpStrictMode = compiler.FpStrictMode.Off,
+    fuel: bool = false,
 ) -> DirectBuiltShard fails { EmitFault } {
     let ShardKind.FnShard { bucket } = spec.kind else {
         fail EmitFault.BodyGap { item: "shards", reason: "a function wave names a non-function shard" }
@@ -474,7 +476,7 @@ priv fn emit_direct_wave_spec_bucket(
     }
     let job = DirectBucketJob {
         bucket, spec_digest: spec.spec_digest, units, leaf_units: [], leaf_idxs: [], private_units,
-        locate, sanitizer, fp_strict, optimized: !(opt_mode is .Unoptimized),
+        locate, sanitizer, fp_strict, fuel, optimized: !(opt_mode is .Unoptimized),
         clmul_mode: if opt_mode is .Speed { .Enabled } else { .Disabled },
         buf_facts_global, ext_clean, ext_never_static, const_mirrors,
     }
@@ -506,7 +508,7 @@ priv fn emit_direct_wave_lane(
                     let no_decs: Vec<Option<blood.link.DecodedClosed>> = []
                     emit_direct_wave_spec_bucket(
                         ctx, common.leaves, spec, move take, move no_decs,
-                        common.release_leaves, common.locate, common.sanitizer, common.opt_mode, common.fp_strict,
+                        common.release_leaves, common.locate, common.sanitizer, common.opt_mode, common.fp_strict, common.fuel,
                     )?
                 }
                 DirectWaveLaneFeed.Owned { common } => {
@@ -514,7 +516,7 @@ priv fn emit_direct_wave_lane(
                     let decs = emit_direct_wave_take_decs(owned_decs, take.decs_start, take.decs_len)
                     emit_direct_wave_spec_bucket(
                         ctx, common.leaves, common.specs[common.fn_idxs[at]], move take, move decs,
-                        common.release_leaves, common.locate, common.sanitizer, common.opt_mode, common.fp_strict,
+                        common.release_leaves, common.locate, common.sanitizer, common.opt_mode, common.fp_strict, common.fuel,
                     )?
                 }
             }

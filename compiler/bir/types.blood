@@ -599,11 +599,13 @@ pub enum BirTrapKind {
     HeapBudgetExceeded, CallbackOffThread, HostMemoryLimit, HostDepthLimit,
     /// Every VM fiber is parked or joining and none sleeps (`blood.eval.fiber_deadlock`).
     Deadlock,
+    /// Venom deterministic `--fuel` step-metering budget reached zero.
+    FuelExhausted,
 }
 
 pub struct TrapRow { name: str, kind: Option<BirTrapKind> }
 
-pub const TRAPS: [TrapRow; 21] = [
+pub const TRAPS: [TrapRow; 22] = [
     TrapRow { name: "integer_overflow", kind: Option.Some(BirTrapKind.IntegerOverflow) },
     TrapRow { name: "division_by_zero", kind: Option.Some(BirTrapKind.DivisionByZero) },
     TrapRow { name: "shift_out_of_bounds", kind: Option.Some(BirTrapKind.ShiftOutOfBounds) },
@@ -625,6 +627,7 @@ pub const TRAPS: [TrapRow; 21] = [
     TrapRow { name: "double_free", kind: Option.None },
     TrapRow { name: "change_under_view", kind: Option.None },
     TrapRow { name: "deadlock", kind: Option.Some(BirTrapKind.Deadlock) },
+    TrapRow { name: "fuel_exhausted", kind: Option.Some(BirTrapKind.FuelExhausted) },
 ]
 
 @inline
@@ -645,6 +648,7 @@ pub fn trap_code(kind: BirTrapKind) -> u64 {
         BirTrapKind.HostMemoryLimit => 12,
         BirTrapKind.HostDepthLimit => 13,
         BirTrapKind.Deadlock => 20,
+        BirTrapKind.FuelExhausted => 21,
     }
 }
 

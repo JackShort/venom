@@ -412,6 +412,7 @@ priv fn emit_clmul_twin_copy(
             target_attrs: bc.target_attrs.clone(),
             monotonic_contracts: bc.monotonic_contracts,
             fp_strict: bc.fp_strict,
+            fuel: bc.fuel,
             hoist_buf_grow: bc.hoist_buf_grow,
             with_cap_defs: bc.with_cap_defs.clone(),
             switch_inline_defs: bc.switch_inline_defs.clone(),

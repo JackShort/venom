@@ -624,11 +624,20 @@ priv fn ensure_trap_common_helper(mut out: str, link: str, mode: TrapBodyMode, t
 pub fn push_trap_handler_for(mut out: str, link: str, name: str, d: u64, library: bool, target: LlvmTarget) {
     let mode = trap_mode_for(library)
     ensure_trap_common_helper(mut out, link, mode, target)
+    let fuel_catch: bool = name == "fuel_exhausted" && !target_is_wasm(target)
+    let fuel_lj: str = if fuel_catch { longjmp_sym_for(mut out, target) } else { "" }
+    let fuel_word: u64 = std.rt.TLS_FUEL_JMP / 8u64
+    let fuel_check_ir: str = if fuel_catch {
+        "  %fj_tls = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %fj_slot = getelementptr inbounds [64 x i64], ptr %fj_tls, i64 0, i64 ${fuel_word}\n  %fj_raw = load i64, ptr %fj_slot, align 8\n  %fj_has = icmp ne i64 %fj_raw, 0\n  br i1 %fj_has, label %fuel_jump, label %fuel_die\nfuel_jump:\n  store i64 0, ptr %fj_slot, align 8\n  %fj_ptr = inttoptr i64 %fj_raw to ptr\n  call void ${fuel_lj}(ptr %fj_ptr, i32 1)\n  unreachable\nfuel_die:\n"
+    } else { "" }
     if mode is TrapBodyMode.Library {
         out.push("define ${link}void @__blood_trap_$name(ptr %site) cold noreturn noinline #0 {\nentry:\n  call void @__blood_trap_${name}_impl(ptr %site, i1 false)\n  unreachable\n}\n\n")
-        out.push("define private void @__blood_trap_${name}_impl(ptr %site, i1 %fatal) cold noreturn noinline #0 {\nentry:\n  %fp = call ptr @llvm.frameaddress.p0(i32 0)\n  %fpi = ptrtoint ptr %fp to i64\n  call void @__blood_trap_common_lib(ptr %site, ptr nonnull @.trap_str_$d, i32 $d, i1 %fatal, i64 %fpi)\n  unreachable\n}\n\n")
+        let lib_fuel_ir: str = if fuel_catch {
+            "  br i1 %fatal, label %fuel_die, label %fuel_chk\nfuel_chk:\n${fuel_check_ir}"
+        } else { "" }
+        out.push("define private void @__blood_trap_${name}_impl(ptr %site, i1 %fatal) cold noreturn noinline #0 {\nentry:\n${lib_fuel_ir}  %fp = call ptr @llvm.frameaddress.p0(i32 0)\n  %fpi = ptrtoint ptr %fp to i64\n  call void @__blood_trap_common_lib(ptr %site, ptr nonnull @.trap_str_$d, i32 $d, i1 %fatal, i64 %fpi)\n  unreachable\n}\n\n")
     } else {
-        out.push("define ${link}void @__blood_trap_$name(ptr %site) cold noreturn noinline #0 {\nentry:\n  %fp = call ptr @llvm.frameaddress.p0(i32 0)\n  %fpi = ptrtoint ptr %fp to i64\n  call void @__blood_trap_common(ptr %site, ptr nonnull @.trap_str_$d, i64 %fpi)\n  unreachable\n}\n\n")
+        out.push("define ${link}void @__blood_trap_$name(ptr %site) cold noreturn noinline #0 {\nentry:\n${fuel_check_ir}  %fp = call ptr @llvm.frameaddress.p0(i32 0)\n  %fpi = ptrtoint ptr %fp to i64\n  call void @__blood_trap_common(ptr %site, ptr nonnull @.trap_str_$d, i64 %fpi)\n  unreachable\n}\n\n")
     }
 }
 

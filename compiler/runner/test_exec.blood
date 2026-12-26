@@ -1905,7 +1905,7 @@ pub const TEST_SEED_RING: u64 = blood.query.TEST_SEED_RING_LEN
 /// step budget or VM limit is the VM's own, and the VM charges allocations native code does not.
 /// A false `requires` or `ensures` stops native code exactly as it stops the VM.
 priv fn vm_trap_final(kind: compiler.BirTrapKind) -> bool {
-    kind is compiler.BirTrapKind.AssertionFailed | compiler.BirTrapKind.BoundsCheck | compiler.BirTrapKind.IntegerOverflow | compiler.BirTrapKind.DivisionByZero | compiler.BirTrapKind.ShiftOutOfBounds | compiler.BirTrapKind.Utf8Boundary | compiler.BirTrapKind.Deadlock | compiler.BirTrapKind.RequiresViolation | compiler.BirTrapKind.EnsuresViolation
+    kind is compiler.BirTrapKind.AssertionFailed | compiler.BirTrapKind.BoundsCheck | compiler.BirTrapKind.IntegerOverflow | compiler.BirTrapKind.DivisionByZero | compiler.BirTrapKind.ShiftOutOfBounds | compiler.BirTrapKind.Utf8Boundary | compiler.BirTrapKind.Deadlock | compiler.BirTrapKind.FuelExhausted | compiler.BirTrapKind.RequiresViolation | compiler.BirTrapKind.EnsuresViolation
 }
 
 /// By case, whether the test reaches a function the VM link left as a gap (`vt.gaps`): a VM run that

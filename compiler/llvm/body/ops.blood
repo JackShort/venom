@@ -116,6 +116,53 @@ pub fn inst_trap(mut out: str, mut fe: FnEmitter, kind: str) {
     push_emitter_trap(mut out, mut fe, kind, origin)
 }
 
+priv fn push_fuel_site_dedup(mut sites: Vec<EmitRow>, row: EmitRow) {
+    for i in 0u64..sites.len() {
+        if sites[i].key == row.key { return }
+    }
+    sites.push(row.clone())
+}
+
+/// Emits one inline deterministic `--fuel` step charge against `@__blood_rt_tls` (`TLS_FUEL_*`).
+/// No-op when `fe.fuel` is not `FuelMode.Instrument` or `fe.signal_safe` is true.
+pub fn push_fuel_charge(mut out: str, mut fe: FnEmitter, c: FnCtx, origin: Option<u32>) {
+    if !fe.fuel.instruments_self() || fe.signal_safe { return }
+    let rc = rt_singleton(RtSingleton.Tls)
+    push_fuel_site_dedup(mut fe.traps.sites, rt_cell_row(c.rt_mode, c.target, RtSingleton.Tls))
+    if !fe_compacts_wasm_traps(fe) {
+        let vis = rt_visibility(c.rt_mode)
+        push_fuel_site_dedup(
+            mut fe.traps.sites,
+            decl_row("@__blood_trap_fuel_exhausted", "declare ${vis}void @__blood_trap_fuel_exhausted(ptr) cold noreturn noinline nounwind"),
+        )
+    }
+    let n = fresh_tmp(mut fe)
+    let ity = ptr_idx_ty(fe.ptr_width)
+    let tls_call = rt_tls_addr_call(c.rt_mode, c.target, rc.sym)
+    inst_push(mut out, fe, "  %fl_tls_${n} = ${tls_call}")
+    inst_push(mut out, fe, "  %fl_ap_${n} = getelementptr inbounds i8, ptr %fl_tls_${n}, ${ity} ${FUEL_TLS_ACTIVE_OFF}")
+    inst_push(mut out, fe, "  %fl_act_${n} = load i64, ptr %fl_ap_${n}, align 8")
+    inst_push(mut out, fe, "  %fl_on_${n} = icmp ne i64 %fl_act_${n}, 0")
+    inst_push(mut out, fe, "  br i1 %fl_on_${n}, label %fl_chk_${n}, label %fl_done_${n}")
+    out.push("fl_chk_${n}:\n")
+    inst_push(mut out, fe, "  %fl_rp_${n} = getelementptr inbounds i8, ptr %fl_tls_${n}, ${ity} ${FUEL_TLS_REMAINING_OFF}")
+    inst_push(mut out, fe, "  %fl_rem_${n} = load i64, ptr %fl_rp_${n}, align 8")
+    inst_push(mut out, fe, "  %fl_zero_${n} = icmp eq i64 %fl_rem_${n}, 0")
+    inst_push(mut out, fe, "  br i1 %fl_zero_${n}, label %fl_trap_${n}, label %fl_dec_${n}, !prof !0")
+    out.push("fl_trap_${n}:\n")
+    inst_push(mut out, fe, "  store i64 0, ptr %fl_ap_${n}, align 8")
+    push_body_trap(mut out, mut fe, origin, BirTrapKind.FuelExhausted)
+    out.push("fl_dec_${n}:\n")
+    inst_push(mut out, fe, "  %fl_rem1_${n} = sub i64 %fl_rem_${n}, 1")
+    inst_push(mut out, fe, "  store i64 %fl_rem1_${n}, ptr %fl_rp_${n}, align 8")
+    inst_push(mut out, fe, "  %fl_cp_${n} = getelementptr inbounds i8, ptr %fl_tls_${n}, ${ity} ${FUEL_TLS_CONSUMED_OFF}")
+    inst_push(mut out, fe, "  %fl_con_${n} = load i64, ptr %fl_cp_${n}, align 8")
+    inst_push(mut out, fe, "  %fl_con1_${n} = add i64 %fl_con_${n}, 1")
+    inst_push(mut out, fe, "  store i64 %fl_con1_${n}, ptr %fl_cp_${n}, align 8")
+    inst_push(mut out, fe, "  br label %fl_done_${n}")
+    out.push("fl_done_${n}:\n")
+}
+
 /// A checked op's guard edges: branch on the condition, trap on the bad label, land on the ok.
 pub struct TrapGuard { cond: str, bad: str, ok: str }
 

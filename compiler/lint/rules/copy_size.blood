@@ -35,11 +35,104 @@ pub fn struct_layout_bytes(sig: blood.Sig, env: blood.Sigs) -> Option<u64> {
     }
 }
 
-/// Rule: `LargeCopyStruct` — flag a concrete `@derive(Copy)` struct larger than 64 bytes.
+priv fn lcs_last_segment(name: str) -> str {
+    let i = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == 46u8 {
+            return name[(i + 1u64)..name.len()].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn lcs_is_pod_or_gpu_path(path: str) -> bool {
+    match path {
+        "pod" | "Pod" | "std.Pod"
+        | "gpu_layout" | "GpuLayout" | "std.GpuLayout"
+        | "abi.Wgsl" | "abi.Metal" | "abi.Hlsl" | "abi.C" => true,
+        _ => false,
+    }
+}
+
+priv fn lcs_expr_path(surf: blood.Surface, eid: blood.SurfaceExprId) -> str {
+    let idx = eid.index()
+    if idx >= surf.exprs.len() { return "" }
+    match surf.exprs[idx].kind {
+        blood.SurfaceExprKind.Path { name } => name.clone(),
+        blood.SurfaceExprKind.Field { base, name } => {
+            let p = lcs_expr_path(surf, base)
+            if p.len() == 0u64 { name.clone() } else { "${p}.${name}" }
+        }
+        _ => "",
+    }
+}
+
+priv fn lcs_def_is_pod_or_gpu_struct(subject: LintSubject) -> bool {
+    let blood.DefKind.Struct { attrs, .. } = subject.def.kind else { return false }
+    for attr in attrs {
+        let rid = attr.owner.id
+        if rid >= subject.def.refs.len() { continue }
+        let blood.DefRef.External { slot } = subject.def.refs[rid] else { continue }
+        let si = slot.to_u64()
+        if si < subject.env.slot.len() {
+            let row = subject.env.slot[si].to_u64()
+            if row < subject.env.names.len() && lcs_is_pod_or_gpu_path(subject.env.names[row]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn lcs_parse_surface(source: str) -> Option<blood.Surface> {
+    if source.len() == 0u64 { return Option<blood.Surface>.None }
+    let direct: Option<blood.Surface> = try {
+        Option<blood.Surface>.Some(blood.parse(source)?)
+    } catch {
+        blood.Rejected { .. } => Option<blood.Surface>.None
+    }
+    if direct is Option.Some { return direct }
+    try {
+        Option<blood.Surface>.Some(blood.parse("namespace _;\n${source}")?)
+    } catch {
+        blood.Rejected { .. } => Option<blood.Surface>.None
+    }
+}
+
+/// Whether `subject` carries `@pod` / `@derive(std.Pod)` / `@gpu_layout(...)` /
+/// `@derive(std.GpuLayout)` (GPU/FFI value-layout structs that are intentionally `Copy` for
+/// zero-copy uniform/storage buffer uploads and must not trigger `large_copy_struct` advice).
+priv fn struct_is_pod_or_gpu_layout(subject: LintSubject) -> bool {
+    if lcs_def_is_pod_or_gpu_struct(subject) { return true }
+    let Option.Some(surf) = lcs_parse_surface(subject.source) else { return false }
+    let want_short = lcs_last_segment(subject.label())
+    let want_full = subject.label()
+    for item in surf.items {
+        if !(item.kind is blood.SurfaceItemKind.Struct) { continue }
+        let item_short = lcs_last_segment(item.name)
+        if item.name != want_full && item_short != want_short { continue }
+        for attr in item.attrs {
+            if lcs_is_pod_or_gpu_path(attr.path) { return true }
+            if attr.path == "derive" {
+                for arg in attr.args {
+                    if lcs_is_pod_or_gpu_path(lcs_expr_path(surf, arg.value)) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Rule: `LargeCopyStruct` — flag a concrete `@derive(Copy)` struct larger than 64 bytes,
+/// exempting `@pod` / `@derive(std.Pod)` and `@gpu_layout` / `@derive(std.GpuLayout)` structs.
 pub fn check_large_copy_struct(subject: LintSubject, sig: blood.Sig, mut out: LintReport) {
     if sig.generics.len() != 0 { return }
     let blood.SigNode.Struct { ownership, .. } = sig.node else { return }
     if !(ownership is blood.DeclOwnership.Copy) { return }
+    if struct_is_pod_or_gpu_layout(subject) { return }
     let .Some(bytes) = struct_layout_bytes(sig, subject.env) else { return }
     if bytes <= LARGE_COPY_STRUCT_MAX_BYTES { return }
     let limit = LARGE_COPY_STRUCT_MAX_BYTES

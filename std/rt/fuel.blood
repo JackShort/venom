@@ -1,0 +1,149 @@
+/// Venom `--fuel` per-thread deterministic step-metering runtime primitives (`std.rt`).
+///
+/// Fuel state lives in four reserved 64-bit slots of the 512-byte [[RtTls]] block:
+/// - [[TLS_FUEL_REMAINING]] (word 47, offset 376): remaining step budget
+/// - [[TLS_FUEL_CONSUMED]] (word 48, offset 384): cumulative steps charged since [[fuel_set]]
+/// - [[TLS_FUEL_ACTIVE]] (word 49, offset 392): `0` inactive, `1` active
+/// - [[TLS_FUEL_JMP]] (word 50, offset 400): native `setjmp` recovery buffer pointer for
+///   [[fuel_try]] (`0` outside `run_metered` and on WebAssembly)
+///
+/// On native targets `@__blood_rt_tls` is OS thread-local storage (isolated per thread, safe with
+/// `SimPool` and `PoolTasks`). On freestanding `wasm32-unknown-unknown`, `@__blood_rt_tls` is a
+/// single linear-memory global requiring zero host imports.
+namespace std.rt;
+
+/// `@blood_rt_fuel_try(code, env) -> i32` runs a closure packet inside a `fuel_exhausted`
+/// recovery boundary on native targets (returning `1` if `fuel_exhausted` trapped, `0` on normal
+/// return), and directly on WebAssembly (where the host catches `WebAssembly.RuntimeError` and
+/// inspects `@__blood_last_trap.kind == TRAP_FUEL_EXHAUSTED`).
+priv shareable extern service FuelTrySys {
+    fn run(code: u64, env: u64) -> i32 = "blood_rt_fuel_try";
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fuel_tls_get(off: u64) -> u64 {
+    if std.perf.steps() != 0u64 { task_tls_read(off) } else { tls_get(off) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fuel_tls_set(off: u64, val: u64) {
+    if std.perf.steps() != 0u64 { task_tls_write(off, val) } else { tls_set(off, val) }
+}
+
+/// Arms fuel metering on the current thread with `budget` remaining steps and resets `consumed` to 0.
+@inline
+@overflow(wrap)
+pub fn fuel_set(budget: u64) {
+    fuel_tls_set(TLS_FUEL_REMAINING, budget)
+    fuel_tls_set(TLS_FUEL_CONSUMED, 0u64)
+    fuel_tls_set(TLS_FUEL_ACTIVE, 1u64)
+}
+
+/// Disables fuel metering on the current thread and zeroes `remaining` and `consumed`.
+@inline
+@overflow(wrap)
+pub fn fuel_disable() {
+    fuel_tls_set(TLS_FUEL_ACTIVE, 0u64)
+    fuel_tls_set(TLS_FUEL_REMAINING, 0u64)
+    fuel_tls_set(TLS_FUEL_CONSUMED, 0u64)
+}
+
+/// Deactivates fuel metering while leaving `remaining` and `consumed` readable for post-run inspection.
+@inline
+@overflow(wrap)
+pub fn fuel_deactivate() {
+    fuel_tls_set(TLS_FUEL_ACTIVE, 0u64)
+}
+
+/// Restores a previously saved `(active, remaining, consumed)` fuel frame.
+@inline
+@overflow(wrap)
+pub fn fuel_restore(active: u64, remaining: u64, consumed: u64) {
+    fuel_tls_set(TLS_FUEL_ACTIVE, 0u64)
+    fuel_tls_set(TLS_FUEL_REMAINING, remaining)
+    fuel_tls_set(TLS_FUEL_CONSUMED, consumed)
+    fuel_tls_set(TLS_FUEL_ACTIVE, active)
+}
+
+/// Returns the remaining fuel steps on the current thread.
+@inline(always)
+@overflow(wrap)
+pub fn fuel_remaining() -> u64 {
+    fuel_tls_get(TLS_FUEL_REMAINING)
+}
+
+/// Returns the cumulative fuel steps charged since the most recent [[fuel_set]].
+@inline(always)
+@overflow(wrap)
+pub fn fuel_consumed() -> u64 {
+    fuel_tls_get(TLS_FUEL_CONSUMED)
+}
+
+/// Returns the raw active word (`0` inactive, non-zero active).
+@inline(always)
+@overflow(wrap)
+pub fn fuel_active_raw() -> u64 {
+    fuel_tls_get(TLS_FUEL_ACTIVE)
+}
+
+/// Returns `true` when fuel metering is active on the current thread.
+@inline(always)
+@overflow(wrap)
+pub fn fuel_is_active() -> bool {
+    fuel_tls_get(TLS_FUEL_ACTIVE) != 0u64
+}
+
+/// Charges `cost` fuel steps against the current thread's active budget.
+/// No-op when fuel metering is inactive or `cost == 0`. Traps immediately with
+/// `"fuel_exhausted"` ([[TRAP_FUEL_EXHAUSTED]]) if `remaining < cost`.
+@inline
+@overflow(wrap)
+pub fn fuel_charge(cost: u64) {
+    if cost == 0u64 { return }
+    if fuel_tls_get(TLS_FUEL_ACTIVE) == 0u64 { return }
+    let rem = fuel_tls_get(TLS_FUEL_REMAINING)
+    if rem < cost {
+        fuel_tls_set(TLS_FUEL_ACTIVE, 0u64)
+        fuel_tls_set(TLS_FUEL_REMAINING, 0u64)
+        rt_trap(TRAP_FUEL_EXHAUSTED, 0u64)
+    }
+    fuel_tls_set(TLS_FUEL_REMAINING, rem - cost)
+    let con = fuel_tls_get(TLS_FUEL_CONSUMED)
+    let next_con = if std.u64.MAX - con < cost { std.u64.MAX } else { con + cost }
+    fuel_tls_set(TLS_FUEL_CONSUMED, next_con)
+}
+
+/// Runs `body` inside the native `fuel_exhausted` recovery boundary (`@blood_rt_fuel_try`).
+/// Returns `Option.Some(value)` on normal return, or `Option.None` when `fuel_exhausted` trapped
+/// in-process. Under the BIR VM (`std.perf.steps() != 0`), executes `body` directly without `setjmp`.
+pub fn fuel_run_try<R: std.Storable>(body: || -> R) -> Option<R> {
+    if std.perf.steps() != 0u64 {
+        return Option.Some(body())
+    }
+    let slot: [Option<R>; 1] = [Option<R>.None]
+    let pin = SlicePin<Option<R>> { slice: slot }
+    let pin_addr = slice_pin_addr<Option<R>>(pin)
+    let parts: (u64, u64, u64) = rt_job_parts_fn(|| -> () {
+        let dst: [Option<R>] = rt_slice_mut_at<Option<R>>(pin_addr)
+        dst[0u64] = Option.Some(body())
+    })
+    let at: u64 = if parts.2 == 0u64 { 0u64 } else { parts.1 }
+    let trapped: bool = provide { FuelTrySys } { FuelTrySys.run(parts.0, at) } != 0i32
+    let _ = pin.slice.len
+    let _ = std.u64.black_box(parts.1)
+    if trapped {
+        Option<R>.None
+    } else {
+        std.mem.replace<Option<R>>(mut slot[0u64], Option<R>.None)
+    }
+}
+
+/// Current thread's cumulative allocated heap bytes (`STATE_HEAP_BYTES`), usable on native and
+/// freestanding `wasm32` without host imports.
+@inline
+@overflow(wrap)
+pub fn fuel_heap_bytes() -> u64 {
+    rt_state_get(STATE_HEAP_BYTES)
+}

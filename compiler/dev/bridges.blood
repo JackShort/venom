@@ -55,6 +55,7 @@ priv fn rt_bridge_name(sym: str) -> str fails { BackendFault } {
     let raw = compiler.sym_ident(sym)
     if raw.starts_with("__blood_") { return "blood_dev_${raw[8..raw.len]}" }
     if raw == "blood_rt_run_job" { return "blood_dev_rt_run_job" }
+    if raw == "blood_rt_fuel_try" { return "blood_dev_rt_fuel_try" }
     fail invalid("unrecognized runtime symbol $sym")
 }
 

@@ -1362,3 +1362,21 @@ test "push_fail_report flushes stdio and terminates via _exit(1) without @exit" 
     assert rep_ir.contains("exit:\n%fl = call i32 @fflush(ptr null)\ncall void @_exit(i32 1)\nunreachable\n")
     assert !rep_ir.contains("@exit(")
 }
+
+test "Venom --fuel runtime emits @blood_rt_fuel_try and fuel_exhausted trap handler on native and freestanding wasm32" {
+    let nat = test_rt_input()
+    nat.target = "aarch64-apple-darwin"
+    let nat_ir = unit_rt_ir(nat)?
+    assert nat_ir.contains("define hidden i32 @blood_rt_fuel_try(i64 %code, i64 %env) #0")
+    assert nat_ir.contains("define hidden void @__blood_trap_fuel_exhausted(ptr %site) cold noreturn noinline #0")
+    assert nat_ir.contains("getelementptr inbounds [64 x i64], ptr %fj_tls, i64 0, i64 50")
+    assert nat_ir.contains("call void @_longjmp(ptr %fj_ptr, i32 1)")
+
+    let wasm = test_rt_input()
+    wasm.target = "wasm32-unknown-unknown"
+    let wasm_ir = unit_rt_ir(wasm)?
+    assert wasm_ir.contains("define hidden i32 @blood_rt_fuel_try(i64 %code, i64 %env) #0")
+    assert wasm_ir.contains("define hidden void @__blood_trap_fuel_exhausted(ptr %site) cold noreturn noinline #0")
+    assert wasm_ir.contains("define hidden void @__blood_trap_fuel_exhausted_id(i32 %fn_id, i32 %expr_id) cold noreturn noinline #0")
+    assert !wasm_ir.contains("@_setjmp") && !wasm_ir.contains("@_longjmp")
+}

@@ -111,6 +111,7 @@ priv fn std_archive_gates_ok(
     if !(inp.locate is compiler.LocateMode.Off) { return false }
     if inp.sanitizer.is_enabled() { return false }
     if inp.fp_strict.is_strict() { return false }
+    if inp.fuel { return false }
     if inp.cold_oracle || emit_receipt_oracle(inp.cold_oracle) { return false }
     if rt_prefix != "" { return false }
     if inp.remarks { return false }

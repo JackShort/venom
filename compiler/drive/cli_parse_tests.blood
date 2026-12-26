@@ -3469,3 +3469,14 @@ test "cli_parse: blood test --trace help documents TEST|TOKEN and switch require
         _ => assert false
     }
 }
+
+test "cli_parse: build --fuel flag defaults false and parses cleanly alongside --fp-strict" {
+    match pa(["build", "app.main", "-o", "app"])?.cmd {
+        .Build { fuel, fp_strict, .. } => assert !fuel && (fp_strict is compiler.FpStrictMode.Off)
+        _ => assert false
+    }
+    match pa(["build", "--release", "--fp-strict", "--fuel", "app.main", "-o", "app"])?.cmd {
+        .Build { fuel, fp_strict, dev, .. } => assert fuel && !dev && (fp_strict is compiler.FpStrictMode.Strict)
+        _ => assert false
+    }
+}

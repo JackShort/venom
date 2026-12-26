@@ -299,6 +299,7 @@ priv fn trace_trap_keeps_frames(kind: compiler.BirTrapKind) -> bool {
         | .ShiftOutOfBounds
         | .Utf8Boundary
         | .Deadlock
+        | .FuelExhausted
         | .RequiresViolation
         | .EnsuresViolation
         | .HostDepthLimit => true

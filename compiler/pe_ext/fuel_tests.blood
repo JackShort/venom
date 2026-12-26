@@ -1,0 +1,66 @@
+namespace compiler;
+
+test "pe_ext fuel: FuelMode predicates, wire codes, and TLS offset agreement with std.rt" {
+    assert !FuelMode.Off.is_enabled() && !FuelMode.Off.instruments_self() && FuelMode.Off.code() == 0u8
+    assert FuelMode.SkipSelf.is_enabled() && !FuelMode.SkipSelf.instruments_self() && FuelMode.SkipSelf.code() == 1u8
+    assert FuelMode.Instrument.is_enabled() && FuelMode.Instrument.instruments_self() && FuelMode.Instrument.code() == 2u8
+    assert FUEL_TLS_REMAINING_OFF == std.rt.TLS_FUEL_REMAINING
+    assert FUEL_TLS_CONSUMED_OFF == std.rt.TLS_FUEL_CONSUMED
+    assert FUEL_TLS_ACTIVE_OFF == std.rt.TLS_FUEL_ACTIVE
+    assert FUEL_TLS_JMP_OFF == std.rt.TLS_FUEL_JMP
+}
+
+test "pe_ext fuel: tool_flags isolation is idempotent and leaves default builds untouched" {
+    assert pe_ext_fuel_tool_flags("-O2", false) == "-O2"
+    assert pe_ext_fuel_tool_flags("", false) == ""
+    assert pe_ext_fuel_tool_flags("", true) == "fuel=on"
+    let tagged = pe_ext_fuel_tool_flags("-O2;fp=strict", true)
+    assert tagged == "-O2;fp=strict;fuel=on"
+    assert pe_ext_fuel_tool_flags(tagged, true) == tagged
+}
+
+test "pe_ext fuel: eligibility skips std/compiler/signal_safe and instruments user units" {
+    assert pe_ext_fuel_mode_for(false, "game.step", "src/game.blood", false) is FuelMode.Off
+    assert pe_ext_fuel_mode_for(true, "game.step", "src/game.blood", false) is FuelMode.Instrument
+    assert pe_ext_fuel_mode_for(true, "game.step", "src/game.blood", true) is FuelMode.SkipSelf
+    assert pe_ext_fuel_mode_for(true, "std.fuel.charge", "std/fuel.blood", false) is FuelMode.SkipSelf
+    assert pe_ext_fuel_mode_for(true, "std.rt.fuel_set", "std/rt/fuel.blood", false) is FuelMode.SkipSelf
+    assert pe_ext_fuel_mode_for(true, "std.math.sin", "std/math.blood", false) is FuelMode.SkipSelf
+    assert pe_ext_fuel_mode_for(true, "compiler.emit_unit", "compiler/llvm/llvm_unit.blood", false) is FuelMode.SkipSelf
+    assert pe_ext_fuel_mode_for(true, "anon_closure_0", "std/fuel.blood", false) is FuelMode.SkipSelf
+    assert pe_ext_fuel_mode_for(true, "anon_closure_0", "src/script.blood", false) is FuelMode.Instrument
+}
+
+test "pe_ext fuel: charge IR renders valid 64-bit native and 32-bit wasm32 sequences" {
+    let ir64 = pe_ext_fuel_charge_ir(
+        "call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+        "i64",
+        7u64,
+        "  call void @__blood_trap_fuel_exhausted(ptr @.site_0) #1\n  unreachable\n",
+    )
+    assert ir64.contains("getelementptr inbounds i8, ptr %fl_tls_7, i64 392")
+    assert ir64.contains("getelementptr inbounds i8, ptr %fl_tls_7, i64 376")
+    assert ir64.contains("getelementptr inbounds i8, ptr %fl_tls_7, i64 384")
+    assert ir64.contains("call void @__blood_trap_fuel_exhausted(ptr @.site_0) #1")
+    assert ir64.contains("fl_done_7:\n")
+
+    let ir32 = pe_ext_fuel_charge_ir(
+        "call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+        "i32",
+        3u64,
+        "  call void @__blood_trap_fuel_exhausted_id(i32 1, i32 -1) #1\n  unreachable\n",
+    )
+    assert ir32.contains("getelementptr inbounds i8, ptr %fl_tls_3, i32 392")
+    assert ir32.contains("getelementptr inbounds i8, ptr %fl_tls_3, i32 376")
+    assert ir32.contains("getelementptr inbounds i8, ptr %fl_tls_3, i32 384")
+    assert ir32.contains("call void @__blood_trap_fuel_exhausted_id(i32 1, i32 -1) #1")
+    assert !ir32.contains(", i64 392")
+}
+
+test "pe_ext deterministic: allows std.fuel.* calls inside @deterministic" {
+    assert pe_ext_det_check_call("std.fuel.set") is Option.None
+    assert pe_ext_det_check_call("std.fuel.consumed") is Option.None
+    assert pe_ext_det_check_call("std.fuel.remaining") is Option.None
+    assert pe_ext_det_check_call("std.fuel.charge") is Option.None
+    assert pe_ext_det_check_call("std.fuel.run_metered") is Option.None
+}

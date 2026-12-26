@@ -250,7 +250,7 @@ priv fn pod_measure_ty(
             if gpu && std140 && (stride % 16u64) != 0u64 {
                 fail std.meta.Refused {
                     field: field.clone(),
-                    reason: "@gpu_layout(std140) requires array element stride to be a multiple of 16 bytes (got ${stride}); use `simd<f32, 4>` or a 16-byte struct",
+                    reason: "@gpu_layout(std140) requires array element stride to be a multiple of 16 bytes (got ${stride}); use `simd<f32, 4>`, `simd<u32, 4>`, or a 16-byte-aligned struct instead of fixed scalar arrays like `[f32; 4]`",
                 }
             }
             let wgsl_s = if gpu { "array<${inner.wgsl}, ${len}>" } else { "" }

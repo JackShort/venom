@@ -72,8 +72,8 @@ priv const RT_LO_BUF_MASK: std.Flags<RtLoBit> = std.Flags.of(RtLoBit.BufEmpty).w
 priv const RT_LO_TYPES_ALL: std.Flags<RtLoBit> = RT_LO_ENUM_CELL_MASK.union(RT_LO_BUF_MASK)
 priv const RT_LO_BOUNDS_MASK: std.Flags<RtLoBit> = std.Flags.of(RtLoBit.TrapBoundsCheck).with(RtLoBit.TrapBounds)
 
-priv fn build_rt_lo_bits() -> [RtLoBit; 51] {
-    let out: [RtLoBit; 51] = [RtLoBit.StepsLeft; 51]
+priv fn build_rt_lo_bits() -> [RtLoBit; 52] {
+    let out: [RtLoBit; 52] = [RtLoBit.StepsLeft; 52]
     let n: u64 = std.Variants.count<RtLoBit>()
     assert n == out.len()
     for i in 0..n {
@@ -86,7 +86,7 @@ priv fn build_rt_lo_bits() -> [RtLoBit; 51] {
 
 /// Canonical `RtLoBit` table indexed by declaration ordinal (`0..RT_LO_COUNT`), derived from
 /// `RtLoBit`'s `@derive(std.Variants)` order so it cannot drift from [[rt_lo_bit_index]].
-priv const RT_LO_BITS: [RtLoBit; 51] = build_rt_lo_bits()
+priv const RT_LO_BITS: [RtLoBit; 52] = build_rt_lo_bits()
 /// Bit count of `RtLoBit` / length of [[RT_LO_BITS]], derived from `RT_LO_BITS.len()`.
 priv const RT_LO_COUNT: u64 = RT_LO_BITS.len()
 
@@ -143,6 +143,7 @@ priv fn rt_lo_sym(flag: RtLoBit) -> str {
         RtLoBit.TrapHostMemoryLimit => "@__blood_trap_host_memory_limit"
         RtLoBit.TrapHostDepthLimit => "@__blood_trap_host_depth_limit"
         RtLoBit.TrapDeadlock => "@__blood_trap_deadlock"
+        RtLoBit.TrapFuelExhausted => "@__blood_trap_fuel_exhausted"
     }
 }
 
@@ -169,6 +170,7 @@ priv fn rt_trap_lo_mask(kind: BirTrapKind) -> std.Flags<RtLoBit> {
         BirTrapKind.HostMemoryLimit => std.Flags.of(RtLoBit.TrapHostMemoryLimit)
         BirTrapKind.HostDepthLimit => std.Flags.of(RtLoBit.TrapHostDepthLimit)
         BirTrapKind.Deadlock => std.Flags.of(RtLoBit.TrapDeadlock)
+        BirTrapKind.FuelExhausted => std.Flags.of(RtLoBit.TrapFuelExhausted)
     }
 }
 

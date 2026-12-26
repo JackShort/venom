@@ -22,6 +22,7 @@ pub struct DirectBucketJob {
     locate: compiler.LocateMode = compiler.LocateMode.Off
     sanitizer: compiler.Sanitizer = compiler.Sanitizer.None
     fp_strict: compiler.FpStrictMode = compiler.FpStrictMode.Off
+    fuel: bool = false
     optimized: bool = true
     /// Whether `PCLMULQDQ` twin specialization runs on this bucket (`.Disabled` for `-Os`/`-Oz`).
     pub clmul_mode: ClmulOptimizationMode = .Enabled
@@ -354,8 +355,9 @@ priv fn emit_direct_run_bucket_core(
     let locate = job.locate
     let sanitizer = job.sanitizer
     let fp_strict = job.fp_strict
+    let fuel = job.fuel
     let optimized = job.optimized
-    let clmul_opt: ClmulOptimizationMode = if optimized { job.clmul_mode } else { .Disabled }
+    let clmul_opt: ClmulOptimizationMode = if optimized && !fuel { job.clmul_mode } else { .Disabled }
     let sname = "shard_${job.bucket.label()}"
     let assembly = compiler.ShardAssembly {}
     let shared_seen = Map.new<str, str>()
@@ -482,10 +484,30 @@ priv fn emit_direct_run_bucket_core(
                 if unit_sources.remove(idx) is Option.Some(src) {
                     uin.source = Option.Some(src)
                 }
+                if fuel {
+                    let self_lbl: str = ctx.env.label_by_id.get_cloned(ids[idx]) ?? sym.clone()
+                    let self_src: str = match uin.source {
+                        Option.Some(s) => s.file
+                        Option.None => ""
+                    }
+                    uin.fuel = compiler.pe_ext_fuel_mode_for(true, self_lbl, self_src, uin.function.signal_safe)
+                }
                 for li in 0..uin.leaves.len() {
                     if li < attached.len() {
                         let k = leaf_idx.get_cloned(attached[li]) ?? fail compiler.BodyGap { reason: "an attached leaf is not in its shard's leaf table" }
                         uin.leaves[li].source = pool.sources[kept[k]].clone()
+                    }
+                    if fuel {
+                        let leaf_lbl: str = if li < attached.len() {
+                            ctx.env.label_by_id.get_cloned(attached[li]) ?? uin.leaves[li].sym.clone()
+                        } else {
+                            uin.leaves[li].sym.clone()
+                        }
+                        let leaf_src: str = match uin.leaves[li].source {
+                            Option.Some(s) => s.file
+                            Option.None => ""
+                        }
+                        uin.leaves[li].fuel = compiler.pe_ext_fuel_mode_for(true, leaf_lbl, leaf_src, uin.leaves[li].function.signal_safe)
                     }
                 }
                 if private_ids.contains(ids[idx]) { self_sym = uin.self_sym.fn_sym.raw.clone() }

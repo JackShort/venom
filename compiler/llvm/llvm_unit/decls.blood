@@ -559,7 +559,7 @@ priv fn push_tracked_rt_decl_rows(mut rows: Vec<EmitRow>, rt_rows: Vec<UnitRtDec
     }
 }
 
-priv fn push_unit_callee_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, callees: Vec<u32>, self_def: u32, leaf_defs: Vec<u32>) fails { BodyGap } {
+priv fn push_unit_callee_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, callees: Vec<u32>, self_def: u32, leaf_defs: Vec<u32>, fuel_enabled: bool = false) fails { BodyGap } {
     let probes = callees.len() + m.runtime.len()
     if probes == 0u64 { return }
     let all: Vec<u32> = if probes <= 1u64 || probes + leaf_defs.len() <= DEDUP_SET_THRESHOLD {
@@ -582,8 +582,14 @@ priv fn push_unit_callee_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, mut mem
         let sym = memo_fn_symbol(m, memo, k)?
         // A callee's stub carries its `@cold` (`callee_stub_fn`) and the module its proved effect
         // summary (`m.callee_effects`), so the declaration states both as the definition does.
-        let effect = m.callee_effects.lookup(k) ?? FnEffect {}
-        let attrs = render_effect_attrs(effect)
+        // Under `--fuel`, suppress purity/willreturn callee attributes because metered callees
+        // write `@__blood_rt_tls` fuel counters and may trap with `fuel_exhausted`.
+        let attrs = if fuel_enabled {
+            ""
+        } else {
+            let effect = m.callee_effects.lookup(k) ?? FnEffect {}
+            render_effect_attrs(effect)
+        }
         let callee_ret = render_ret_signature(m, m.functions[row].function.return_type, abi.ret)
         rows.push(decl_row(sym, ir_fn_decl(IrFnDef { ret: callee_ret, cold: m.functions[row].function.cold, decl_attrs: attrs, ..ir_fn_head(abi, llvm_sret_ty(m, mut memo, abi.ret), sym, IrLinkage.Hidden, "", "") })))
     }
