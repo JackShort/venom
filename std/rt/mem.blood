@@ -376,7 +376,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the 512-byte `RtTls` (words 31..43; words 44..63 are free):
+/// Reserved slots in the 512-byte `RtTls` (words 31..52; words 53..63 are free):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
@@ -390,6 +390,15 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// - word 41 (`328u64`): [[TLS_BOX_DEPTH_16]]
 /// - word 42 (`336u64`): [[TLS_CONT_END]]
 /// - word 43 (`344u64`): [[TLS_PREEMPT_PTR]]
+/// - word 44 (`352`): [[TLS_STEPS_RESERVE]]
+/// - word 45 (`360`): [[TLS_CONTRACT_STEPS]]
+/// - word 46 (`368u64`): [[TLS_SIM_WORKER_ID]]
+/// - word 47 (`376u64`): [[TLS_FUEL_REMAINING]]
+/// - word 48 (`384u64`): [[TLS_FUEL_CONSUMED]]
+/// - word 49 (`392u64`): [[TLS_FUEL_ACTIVE]]
+/// - word 50 (`400u64`): [[TLS_FUEL_JMP]]
+/// - word 51 (`408u64`): [[TLS_SIM_IN_SCOPE]]
+/// - word 52 (`416u64`): [[TLS_SIM_THREADS]]
 pub const TLS_LOCKDEP: u64 = 240u64;
 /// Address of this thread's [[DetTlsSlot]] while it runs as a deterministic worker (word 32,
 /// `std/rt/det/runtime.blood`), else `0`. Read it through [[det_sched_slot]].
@@ -439,12 +448,14 @@ pub const TLS_CONT_END: u64 = 336u64;
 /// (`ST_PREEMPT`) on the global root pool page (word 43), or `0` when not attached to a global
 /// pool slot.
 pub const TLS_PREEMPT_PTR: u64 = 344u64;
-/// Venom `SimPool` re-entrancy guard in [[RtTls]] (word 44): `1` while executing inside a
-/// `SimPool` scope or on a `SimPool` worker thread, else `0`.
-pub const TLS_SIM_IN_SCOPE: u64 = 352u64;
-/// Venom `SimPool` scoped thread-count override set by `SimPool.with_threads` (word 45): `0` when
-/// unset, else `1..=16`.
-pub const TLS_SIM_THREADS: u64 = 360u64;
+/// Steps held back by active nested `@budget(max_steps: ...)` frames in export-unwinding modes
+/// (`Library`, `HostExport`, `Shared`; word 44), saved in export-frame slot 7 so trap unwind
+/// restores unspent outer steps without refunding steps consumed inside the trapped frame.
+pub const TLS_STEPS_RESERVE: u64 = 352
+/// Bitwise-inverted pre-contract `@__blood_steps_left` for the outermost active non-monotonic
+/// contract suspension inside the current export frame (word 45; `0` means unarmed, so zero-init
+/// and `u64::MAX` both encode unarmed). Saved in export-frame slot 9 and cleared on export entry.
+pub const TLS_CONTRACT_STEPS: u64 = 360
 /// Venom `SimPool` worker index (`0` on the calling thread, `1..15` on persistent pool workers,
 /// word 46).
 pub const TLS_SIM_WORKER_ID: u64 = 368u64;
@@ -457,6 +468,12 @@ pub const TLS_FUEL_ACTIVE: u64 = 392u64;
 /// Venom `--fuel` active `setjmp` buffer address for `std.fuel.run_metered` in [[RtTls]] (word 50),
 /// `0` outside `run_metered` or on WebAssembly.
 pub const TLS_FUEL_JMP: u64 = 400u64;
+/// Venom `SimPool` re-entrancy guard in [[RtTls]] (word 51): `1` while executing inside a
+/// `SimPool` scope or on a `SimPool` worker thread, else `0`.
+pub const TLS_SIM_IN_SCOPE: u64 = 408u64;
+/// Venom `SimPool` scoped thread-count override set by `SimPool.with_threads` (word 52): `0` when
+/// unset, else `1..=16`.
+pub const TLS_SIM_THREADS: u64 = 416u64;
 /// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
 pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;
 /// The id bits of [[TLS_JOB_ID]] (bits 0..62), and so the largest job id.
@@ -1169,15 +1186,16 @@ pub fn std.rt.host_cpu_word() -> u64 { tls_get(TLS_HOST_CPU) }
 @overflow(trap)
 pub fn std.rt.set_host_cpu_word(word: u64) { tls_set(TLS_HOST_CPU, word) }
 
-/// Raises trap `kind` (a `TRAP_*` code) at `site`.
-@overflow(trap)
 /// Copies `n` bytes from `src + src_off` to `dst + dst_off` (non-overlapping), exported within
 /// `std` for aligned buffer growth (`std.SoA`) and unaligned `std.Pod` decode.
 @inline
+@overflow(trap)
 pub fn rt_copy_bytes(dst: u64, dst_off: u64, src: u64, src_off: u64, n: u64) {
     rt_memcpy(dst, dst_off, src, src_off, n)
 }
 
+/// Raises trap `kind` (a `TRAP_*` code) at `site`.
+@overflow(trap)
 priv fn rt_trap(kind: u8, site: u64) = @intrinsic("rt_trap");
 
 @overflow(trap)

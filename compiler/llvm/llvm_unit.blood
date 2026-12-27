@@ -797,7 +797,7 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
     } else { base_unit_c_decls_for(target) }
     // Every trap a `signal_safe` body or entry raises is [[SIGNAL_TRAP_IR]].
     if input.function.signal_safe { c_decls.push(c_decl("llvm.trap", DECL_TRAP)); sort_and_dedup(mut c_decls)? }
-    let external_decls = input.hot_swap || (input.rt_mode is RtMode.Shared)
+    let external_decls = input.hot_swap || input.hot_patch
     push_unit_callee_decl_rows(mut c_decls, m, mut e.memo, parts.refs.callees, input.function.def, parts.leaf_defs, input.fuel.is_enabled(), external_decls)?
     if parts.refs.consts.len() > 0u64 {
         let use_idx = m.consts.len() > DEDUP_SET_THRESHOLD
@@ -878,6 +878,7 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
 /// `LocateMode.Strip` (local anonymous blame strings), and appends `@pe_hot_patch_entries`.
 pub fn emit_fn_unit_for_hot_patch(move input: UnitInput, fqn: str) -> (str, u64) fails { Malformed, BodyGap } {
     input.hot_swap = false
+    input.hot_patch = true
     input.hot_swap_name = ""
     input.rt_mode = RtMode.Shared
     input.locate = LocateMode.Strip
