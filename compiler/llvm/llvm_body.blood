@@ -191,7 +191,7 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
             if mn.len() > 0 {
                 let round_f16 = needs_wasm_f16_round(fe, sc, inst)
                 let canon_op = if inst is (BirBinOp.FloatDiv | BirBinOp.FloatRem) { FpCanonOp.Origin } else { FpCanonOp.Arith }
-                if pe_ext_should_canon_nan_op(fe.monotonic_contracts, fe.fp_strict, canon_op) && is_float(sc) && is_float_arith_binop(inst) {
+                if pe_ext_should_canon_nan_op(fe.monotonic_contracts, fe.fp_strict, canon_op) && !fe.fp_skip_canon.contains(dst) && is_float(sc) && is_float_arith_binop(inst) {
                     let raw = "%fnan_r_${fresh_tmp(mut fe)}"
                     if round_f16 {
                         emit_wasm_f16_binop(mut e.out, mut fe, inst, reg_ssa(fe, lhs), reg_ssa(fe, rhs), raw)
@@ -212,7 +212,7 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
         }
         BirOp.MathUnary { dst, scalar, op: inst, src } => {
             let ty = llvm_scalar(scalar)
-            let canon = pe_ext_should_canon_nan_op(fe.monotonic_contracts, fe.fp_strict, FpCanonOp.Origin) && !(inst is BirMathOp.Abs)
+            let canon = pe_ext_should_canon_nan_op(fe.monotonic_contracts, fe.fp_strict, FpCanonOp.Origin) && !fe.fp_skip_canon.contains(dst) && !(inst is BirMathOp.Abs)
             if inst is BirMathOp.Round && target_is_wasm(c.target) {
                 // WebAssembly has no native tie-away-from-zero instruction (`@llvm.round.*` would
                 // emit external `roundf`/`round` imports). Lower inline via `f32/f64.trunc` +
@@ -249,7 +249,7 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
             let src_sc = body_scalar(m, src_ty)
             let dst_sc = body_scalar(m, dst_ty)
             let wasm_f16_src = wasm_f16_trunc_src(fe, kind, src_sc, dst_sc)
-            if pe_ext_should_canon_nan_op(fe.monotonic_contracts, fe.fp_strict, FpCanonOp.Origin) && (kind is .FloatExtend | .FloatTrunc) && is_float(dst_sc) {
+            if pe_ext_should_canon_nan_op(fe.monotonic_contracts, fe.fp_strict, FpCanonOp.Origin) && !fe.fp_skip_canon.contains(dst) && (kind is .FloatExtend | .FloatTrunc) && is_float(dst_sc) {
                 let raw = "%fnan_r_${fresh_tmp(mut fe)}"
                 if wasm_f16_src is .Some(wsrc) {
                     emit_wasm_f16_trunc(mut e.out, mut fe, wsrc, reg_ssa(fe, src), raw)

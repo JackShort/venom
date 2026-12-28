@@ -108,6 +108,292 @@ pub fn pe_ext_should_canon_nan(monotonic_contracts: bool, mode: FpStrictMode) ->
     pe_ext_should_canon_nan_op(monotonic_contracts, mode, FpCanonOp.Origin)
 }
 
+priv fn pe_ext_value_use_reg(v: BirValueUse) -> u32 {
+    match v {
+        BirValueUse.Inspect { reg } | BirValueUse.Consume { reg } | BirValueUse.Acquire { reg } => reg
+    }
+}
+
+priv fn pe_ext_is_float_type_node(m: BirModule, ty: u32) -> bool {
+    let i = ty.to_u64()
+    if i >= m.types.len() { return false }
+    match m.types[i] {
+        BirTypeNode.Scalar { scalar } => is_float(scalar)
+        BirTypeNode.Simd { lane, .. } => is_float(lane)
+        _ => false
+    }
+}
+
+/// If `op` is a strict NaN-propagating floating-point instruction (every NaN input maps to a NaN
+/// output regardless of sign/payload or the other operand, and non-NaN inputs are unaffected by
+/// upstream NaN canonicalization), returns `.Some((dst, canon_op))` for its canonicalization tier.
+priv fn pe_ext_strict_nan_canon_op(op: BirOp, m: BirModule) -> Option<(u32, FpCanonOp)> {
+    match op {
+        BirOp.Binary { dst, operand_ty, op: bin, .. } => {
+            let ti = operand_ty.to_u64()
+            if ti >= m.types.len() { return .None }
+            if !(m.types[ti] is BirTypeNode.Scalar { scalar } && is_float(scalar)) { return .None }
+            match bin {
+                BirBinOp.FloatDiv | BirBinOp.FloatRem => .Some((dst, FpCanonOp.Origin))
+                BirBinOp.FloatAdd | BirBinOp.FloatSub | BirBinOp.FloatMul => .Some((dst, FpCanonOp.Arith))
+                _ => .None
+            }
+        }
+        BirOp.MathUnary { dst, scalar, op: mop, .. } => {
+            if !is_float(scalar) { return .None }
+            match mop {
+                BirMathOp.Sqrt | BirMathOp.Floor | BirMathOp.Ceil | BirMathOp.Trunc
+                    | BirMathOp.Round | BirMathOp.RoundEven => .Some((dst, FpCanonOp.Origin))
+                BirMathOp.Abs => .None
+            }
+        }
+        BirOp.Cast { dst, dst_ty, kind, .. } => {
+            if !(kind is (BirCastKind.FloatExtend | BirCastKind.FloatTrunc)) { return .None }
+            let ti = dst_ty.to_u64()
+            if ti >= m.types.len() { return .None }
+            if m.types[ti] is BirTypeNode.Scalar { scalar } && is_float(scalar) {
+                .Some((dst, FpCanonOp.Origin))
+            } else {
+                .None
+            }
+        }
+        BirOp.LaneBinary { dst, ty, op: bin, .. } => {
+            let ti = ty.to_u64()
+            if ti >= m.types.len() { return .None }
+            if !(m.types[ti] is BirTypeNode.Simd { lane, .. } && is_float(lane)) { return .None }
+            match bin {
+                BirBinOp.FloatDiv | BirBinOp.FloatRem => .Some((dst, FpCanonOp.Origin))
+                BirBinOp.FloatAdd | BirBinOp.FloatSub | BirBinOp.FloatMul => .Some((dst, FpCanonOp.Arith))
+                _ => .None
+            }
+        }
+        BirOp.LaneOp { dst: .Some(d), ty, kind: LaneOpKind.Sqrt, .. } => {
+            let ti = ty.to_u64()
+            if ti >= m.types.len() { return .None }
+            if m.types[ti] is BirTypeNode.Simd { lane, .. } && is_float(lane) {
+                .Some((d, FpCanonOp.Origin))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Computes the set of BIR register IDs whose NaN canonicalization can be safely folded into a
+/// downstream strict NaN-canonicalizing consumer (such as `1.0 / sqrt(x)` -> canonicalize once at
+/// `fdiv`), preserving bit-exact IEEE-754 deterministic NaN output.
+///
+/// Traces through single-use SSA registers (including `BirOp.Copy`) and through a single-write,
+/// single-read, non-escaped `Local`/`Temp` floating-point slot whose plain `StorePlace` strictly
+/// precedes its plain `LoadPlace` in the same basic block. Returns an empty set immediately when
+/// neither `monotonic_contracts` nor `mode.is_strict()` is active.
+pub fn pe_ext_fp_strict_skip_canon_regs(
+    f: BirFunction,
+    m: BirModule,
+    monotonic_contracts: bool,
+    mode: FpStrictMode,
+) -> Set<u32> {
+    if !monotonic_contracts && !mode.is_strict() { return Set.new() }
+    let n_regs = f.reg_types.len()
+    if n_regs == 0u64 { return Set.new() }
+
+    let slot_cap = f.slots.len()
+    for i in 0u64..f.slots.len() {
+        let sid = f.slots[i].id.to_u64()
+        if sid + 1u64 > slot_cap { slot_cap = sid + 1u64 }
+    }
+    let slot_eligible: Vec<bool> = Vec.with_capacity(slot_cap)
+    let slot_touches: Vec<u32> = Vec.with_capacity(slot_cap)
+    let slot_store_cnt: Vec<u32> = Vec.with_capacity(slot_cap)
+    let slot_store_blk: Vec<u32> = Vec.with_capacity(slot_cap)
+    let slot_store_idx: Vec<u32> = Vec.with_capacity(slot_cap)
+    let slot_load_cnt: Vec<u32> = Vec.with_capacity(slot_cap)
+    let slot_load_blk: Vec<u32> = Vec.with_capacity(slot_cap)
+    let slot_load_idx: Vec<u32> = Vec.with_capacity(slot_cap)
+    let slot_load_dst: Vec<u32> = Vec.with_capacity(slot_cap)
+    for _ in 0u64..slot_cap {
+        slot_eligible.push(false)
+        slot_touches.push(0u32)
+        slot_store_cnt.push(0u32)
+        slot_store_blk.push(0u32)
+        slot_store_idx.push(0u32)
+        slot_load_cnt.push(0u32)
+        slot_load_blk.push(0u32)
+        slot_load_idx.push(0u32)
+        slot_load_dst.push(0u32)
+    }
+    for i in 0u64..f.slots.len() {
+        let s = f.slots[i]
+        let sid = s.id.to_u64()
+        if sid < slot_cap
+            && (s.kind is (BirSlotKind.Local | BirSlotKind.Temp))
+            && pe_ext_is_float_type_node(m, s.ty)
+        {
+            slot_eligible[sid] = true
+        }
+    }
+
+    let reg_uses: Vec<u32> = Vec.with_capacity(n_regs)
+    let reg_use_blk: Vec<u32> = Vec.with_capacity(n_regs)
+    let reg_use_inst: Vec<u32> = Vec.with_capacity(n_regs)
+    let prod_regs: Vec<u32> = Vec.new()
+    for _ in 0u64..n_regs {
+        reg_uses.push(0u32)
+        reg_use_blk.push(0u32)
+        reg_use_inst.push(0xffff_ffffu32)
+    }
+
+    let loc = LocalOperands {
+        defs: Vec.new(),
+        reads: Vec.new(),
+        slots: Vec.new(),
+        writes: Vec.new(),
+        places: Vec.new(),
+        capture: LocalOperands.Capture.IdsOnly,
+    }
+    let extra_reads: Vec<u32> = Vec.new()
+
+    for bi in 0u64..f.blocks.len() {
+        let blk = f.blocks[bi]
+        for ii in 0u64..blk.insts.len() {
+            let inst = blk.insts[ii]
+            if pe_ext_strict_nan_canon_op(inst.op, m) is .Some((dst, cls))
+                && pe_ext_should_canon_nan_op(monotonic_contracts, mode, cls)
+                && dst.to_u64() < n_regs
+            {
+                prod_regs.push(dst)
+            }
+            loc.defs.clear()
+            loc.reads.clear()
+            loc.slots.clear()
+            BirIds.push_locals(inst.op, mut loc)
+            for k in 0u64..loc.reads.len() {
+                let r = loc.reads[k].to_u64()
+                if r < n_regs {
+                    if reg_uses[r] == 0u32 {
+                        reg_use_blk[r] = bi.to_u32()
+                        reg_use_inst[r] = ii.to_u32()
+                    }
+                    reg_uses[r] = reg_uses[r] + 1u32
+                }
+            }
+            for k in 0u64..loc.slots.len() {
+                let s = loc.slots[k].to_u64()
+                if s < slot_cap {
+                    slot_touches[s] = slot_touches[s] + 1u32
+                }
+            }
+            match inst.op {
+                BirOp.StorePlace { place, .. } if place.projections.len() == 0u64 => {
+                    let s = place.root.to_u64()
+                    if s < slot_cap {
+                        slot_store_cnt[s] = slot_store_cnt[s] + 1u32
+                        slot_store_blk[s] = bi.to_u32()
+                        slot_store_idx[s] = ii.to_u32()
+                    }
+                }
+                BirOp.LoadPlace { dst, place } if place.projections.len() == 0u64 => {
+                    let s = place.root.to_u64()
+                    if s < slot_cap {
+                        slot_load_cnt[s] = slot_load_cnt[s] + 1u32
+                        slot_load_blk[s] = bi.to_u32()
+                        slot_load_idx[s] = ii.to_u32()
+                        slot_load_dst[s] = dst
+                    }
+                }
+                _ => ()
+            }
+            let mirror_own = match (inst.op, inst.ownership) {
+                (BirOp.LoadPlace { dst, .. }, .Some(OwnershipOp.Copy { dst: od, .. })) => od == dst
+                (BirOp.LoadPlace { dst, .. }, .Some(OwnershipOp.Read { dst: od, .. })) => od == dst
+                (BirOp.LoadPlace { dst, .. }, .Some(OwnershipOp.Take { dst: od, .. })) => od == dst
+                (BirOp.Copy { dst, src }, .Some(OwnershipOp.CopyReg { dst: od, src: ov })) => od == dst && pe_ext_value_use_reg(ov) == src
+                (BirOp.StorePlace { src, .. }, .Some(OwnershipOp.Fill { src: ov, .. })) => pe_ext_value_use_reg(ov) == src
+                (BirOp.StorePlace { src, .. }, .Some(OwnershipOp.Replace { src: ov, .. })) => pe_ext_value_use_reg(ov) == src
+                _ => false
+            }
+            if !mirror_own {
+                extra_reads.clear()
+                BirIds.push_reads(inst.ownership, mut extra_reads)
+                for k in 0u64..extra_reads.len() {
+                    let r = extra_reads[k].to_u64()
+                    if r < n_regs {
+                        reg_uses[r] = reg_uses[r] + 1u32
+                        reg_use_inst[r] = 0xffff_ffffu32
+                    }
+                }
+                loc.defs.clear()
+                loc.reads.clear()
+                loc.slots.clear()
+                BirIds.push_locals(inst.ownership, mut loc)
+                for k in 0u64..loc.slots.len() {
+                    let s = loc.slots[k].to_u64()
+                    if s < slot_cap {
+                        slot_touches[s] = slot_touches[s] + 1u32
+                    }
+                }
+            }
+        }
+        extra_reads.clear()
+        BirIds.push_reads(blk.term, mut extra_reads)
+        for k in 0u64..extra_reads.len() {
+            let r = extra_reads[k].to_u64()
+            if r < n_regs {
+                reg_uses[r] = reg_uses[r] + 1u32
+                reg_use_inst[r] = 0xffff_ffffu32
+            }
+        }
+    }
+
+    let skip: Set<u32> = Set.new()
+    if prod_regs.len() == 0u64 { return skip }
+
+    for pi in 0u64..prod_regs.len() {
+        let start_r = prod_regs[pi]
+        let cur = start_r
+        for _hop in 0u32..8u32 {
+            let ci = cur.to_u64()
+            if ci >= n_regs || reg_uses[ci] != 1u32 { break }
+            let ui = reg_use_inst[ci]
+            if ui == 0xffff_ffffu32 { break }
+            let ub = reg_use_blk[ci]
+            let use_op = f.blocks[ub.to_u64()].insts[ui.to_u64()].op
+            match use_op {
+                BirOp.Copy { dst: next_r, src } if src == cur => {
+                    cur = next_r
+                }
+                BirOp.StorePlace { place, src } if src == cur && place.projections.len() == 0u64 => {
+                    let s = place.root.to_u64()
+                    if s < slot_cap
+                        && slot_eligible[s]
+                        && slot_touches[s] == 2u32
+                        && slot_store_cnt[s] == 1u32
+                        && slot_load_cnt[s] == 1u32
+                        && slot_store_blk[s] == ub
+                        && slot_store_idx[s] == ui
+                        && slot_load_blk[s] == ub
+                        && slot_store_idx[s] < slot_load_idx[s]
+                    {
+                        cur = slot_load_dst[s]
+                    } else {
+                        break
+                    }
+                }
+                _ => {
+                    if pe_ext_strict_nan_canon_op(use_op, m) is .Some((_, sink_cls))
+                        && pe_ext_should_canon_nan_op(monotonic_contracts, mode, sink_cls)
+                    {
+                        let _ = skip.insert(start_r)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    skip
+}
+
 /// Fold `mode` into a `;`-delimited `UnitEmitterId.tool_flags` string. Returns `base_flags`
 /// unchanged for `FpStrictMode.Off`, replaces any prior `fp=...` segment, and is idempotent.
 pub fn pe_ext_fp_strict_tool_flags(base_flags: str, mode: FpStrictMode) -> str {

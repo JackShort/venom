@@ -123,6 +123,9 @@ pub struct FnEmitter {
     monotonic_contracts: bool = false
     /// Venom strict IEEE-754 determinism mode (`--fp-strict`).
     fp_strict: FpStrictMode = FpStrictMode.Off
+    /// BIR register IDs whose NaN canonicalization is folded into a downstream strict
+    /// NaN-canonicalizing consumer (`pe_ext_fp_strict_skip_canon_regs`).
+    fp_skip_canon: Set<u32> = Set.new()
     /// Venom deterministic step metering mode (`--fuel`).
     fuel: FuelMode = FuelMode.Off
     /// The prologue saved `__blood_heap_deadline` and `__blood_copy_deadline`, and every return restores them.

@@ -180,3 +180,233 @@ test "CLI parse accepts --fp-strict, --fp-strict=strict, --fp-strict=full-nan, -
     }
     assert rejected
 }
+
+priv fn fp_test_count_sub(hay: str, needle: str) -> u64 {
+    let n = 0u64
+    let cur = 0u64
+    while cur < hay.len() {
+        let .Some(hit) = std.text.find_sub_in(hay, cur, hay.len(), needle) else { break }
+        n += 1u64
+        cur = hit + needle.len()
+    }
+    n
+}
+
+priv fn fp_test_wire(f: BirFunction, types: Vec<BirTypeNode>) -> BirWire {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0x101u64), tcallee(0x202u64)]
+    m.types = types.clone()
+    m.names = [BirName { def: 1u32, name: "test.fp_chain" }]
+    m.functions = [BirFunctionEntry { def: f.def, function: f.clone() }]
+    BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 0u64, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+priv fn fp_test_emit_strict(w: BirWire) -> str fails { Malformed, BodyGap } {
+    let u = UnitInput { fp_strict: FpStrictMode.Strict, ..fixture_unit_input(w, 1u32, StepCount.Off, false)? }
+    emit_fn_unit(u)?
+}
+
+priv fn fp_test_inst(op: BirOp) -> BirInst {
+    let own: Option<OwnershipOp> = match op {
+        BirOp.LoadPlace { dst, place } => .Some(OwnershipOp.Copy { dst, access: BirMem.Root(place.clone()) })
+        BirOp.StorePlace { place, src } => .Some(OwnershipOp.Fill { access: BirMem.Root(place.clone()), src: BirValueUse.Consume { reg: src } })
+        _ => Option<OwnershipOp>.None
+    }
+    BirInst { ownership: own, origin: Option<u32>.None, op: op.clone(), body_start: 0u64, body_len: 0u64 }
+}
+
+priv fn fp_test_fn(
+    params: Vec<BirParam>,
+    return_type: u32,
+    slots: Vec<BirSlot>,
+    reg_types: Vec<u32>,
+    insts: Vec<BirInst>,
+    ret_reg: u32,
+) -> BirFunction {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let reg_rc: Vec<RcFlags> = Vec.with_capacity(reg_types.len())
+    for _ in 0u64..reg_types.len() { reg_rc.push(no_rc) }
+    let slot_rc: Vec<RcFlags> = Vec.with_capacity(slots.len())
+    let entry: Vec<SlotState> = Vec.with_capacity(slots.len())
+    let cur: Vec<SlotState> = Vec.with_capacity(slots.len())
+    for i in 0u64..slots.len() {
+        slot_rc.push(no_rc)
+        let st: SlotState = if slots[i].kind is (BirSlotKind.Local | BirSlotKind.Temp) { SlotState.Uninit } else { SlotState.Init }
+        entry.push(st)
+        cur.push(st)
+    }
+    let inst_owns: Vec<InstOwnership> = Vec.with_capacity(insts.len())
+    for ii in 0u64..insts.len() {
+        let changes: Vec<SlotChange> = []
+        if insts[ii].op is BirOp.StorePlace { place, .. } && place.projections.is_empty() {
+            let ru = place.root.to_u64()
+            if !(cur[ru] is SlotState.Init) {
+                cur[ru] = SlotState.Init
+                changes.push(SlotChange { slot: place.root, state: SlotState.Init })
+            }
+        }
+        inst_owns.push(InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes })
+    }
+    BirFunction {
+        def: 1u32,
+        always_inline: false,
+        budget: Option<BirBudget>.None,
+        overflow: Option<Overflow>.None,
+        params: params.clone(),
+        return_type,
+        slots: slots.clone(),
+        reg_types: reg_types.clone(),
+        blocks: [BirBlock {
+            id: 0u32,
+            label: "bb_0",
+            insts: insts.clone(),
+            term: BirTerminator.Return { value: ret_reg, origin: Option<u32>.None },
+            loop_origin: Option<u32>.None,
+        }],
+        uses_arena: false,
+        fails: Option<BirEnumDef>.None,
+        wired: [],
+        needs: [],
+        call_caps: [],
+        counted: Option<FnOwnership>.Some(FnOwnership {
+            regs: reg_rc,
+            slots: slot_rc,
+            blocks: [BlockOwnership { dead_on_entry: [], entry, insts: inst_owns }],
+        }),
+    }
+}
+
+test "pe_ext_fp_strict_skip_canon_regs folds chained NaN-origin ops and preserves soundness" {
+    // types: 0 = f32, 1 = f64
+    let types: Vec<BirTypeNode> = [ty_scalar(BirScalar.F32), ty_scalar(BirScalar.F64)]
+
+    // Case 1: Direct SSA chain `1.0f32 / sqrt(x)` -> sqrt (r2) skipped, fdiv (r3) kept.
+    let f_direct = fp_test_fn(
+        [BirParam { name: "x", ty: 0u32, slot: 0u32, convention: ParamConvention.Read }],
+        0u32,
+        [BirSlot { id: 0u32, name: "x", ty: 0u32, kind: BirSlotKind.ParamValue }],
+        [0u32, 0u32, 0u32, 0u32],
+        [
+            fp_test_inst(BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }),
+            fp_test_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.F32, bits: 1065353216u64 } }),
+            fp_test_inst(BirOp.MathUnary { dst: 2u32, scalar: BirScalar.F32, op: BirMathOp.Sqrt, src: 0u32 }),
+            fp_test_inst(BirOp.Binary { dst: 3u32, operand_ty: 0u32, op: BirBinOp.FloatDiv, lhs: 1u32, rhs: 2u32 }),
+        ],
+        3u32,
+    )
+    let w_direct = fp_test_wire(f_direct.clone(), types.clone())
+    assert pe_ext_fp_strict_skip_canon_regs(f_direct, w_direct.module, false, FpStrictMode.Off).len() == 0u64
+    let s_direct = pe_ext_fp_strict_skip_canon_regs(f_direct, w_direct.module, false, FpStrictMode.Strict)
+    assert s_direct.contains(2u32)
+    assert !s_direct.contains(3u32)
+    let ir_direct = fp_test_emit_strict(w_direct)?
+    assert ir_direct.contains("@llvm.sqrt.f32")
+    assert ir_direct.contains("fdiv float")
+    assert fp_test_count_sub(ir_direct, "fcmp uno") == 1u64
+    assert pe_ext_audit_fp_strict_ir("direct_rsqrt", ir_direct).len() == 0u64
+
+    // Case 2: Slot-forwarded `let len = sqrt(x); 1.0f32 / len` (same-block Local slot).
+    let f_slot = fp_test_fn(
+        [BirParam { name: "x", ty: 0u32, slot: 0u32, convention: ParamConvention.Read }],
+        0u32,
+        [
+            BirSlot { id: 0u32, name: "x", ty: 0u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "len", ty: 0u32, kind: BirSlotKind.Local },
+        ],
+        [0u32, 0u32, 0u32, 0u32, 0u32],
+        [
+            fp_test_inst(BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }),
+            fp_test_inst(BirOp.MathUnary { dst: 1u32, scalar: BirScalar.F32, op: BirMathOp.Sqrt, src: 0u32 }),
+            fp_test_inst(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 1u32 }),
+            fp_test_inst(BirOp.Const { dst: 2u32, value: BirLiteral.Scalar { scalar: BirScalar.F32, bits: 1065353216u64 } }),
+            fp_test_inst(BirOp.LoadPlace { dst: 3u32, place: BirPlace { root: 1u32, projections: [] } }),
+            fp_test_inst(BirOp.Binary { dst: 4u32, operand_ty: 0u32, op: BirBinOp.FloatDiv, lhs: 2u32, rhs: 3u32 }),
+        ],
+        4u32,
+    )
+    let w_slot = fp_test_wire(f_slot.clone(), types.clone())
+    let s_slot = pe_ext_fp_strict_skip_canon_regs(f_slot, w_slot.module, false, FpStrictMode.Strict)
+    assert s_slot.contains(1u32)
+    assert !s_slot.contains(4u32)
+    let ir_slot = fp_test_emit_strict(w_slot)?
+    assert fp_test_count_sub(ir_slot, "fcmp uno") == 1u64
+    assert pe_ext_audit_fp_strict_ir("slot_rsqrt", ir_slot).len() == 0u64
+
+    // Case 3: Multi-hop `1.0f64 / fpext(sqrt(x))` -> both sqrt (r1) and fpext (r2) skipped; fdiv (r4) kept.
+    let f_multi = fp_test_fn(
+        [BirParam { name: "x", ty: 0u32, slot: 0u32, convention: ParamConvention.Read }],
+        1u32,
+        [BirSlot { id: 0u32, name: "x", ty: 0u32, kind: BirSlotKind.ParamValue }],
+        [0u32, 0u32, 1u32, 1u32, 1u32],
+        [
+            fp_test_inst(BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }),
+            fp_test_inst(BirOp.MathUnary { dst: 1u32, scalar: BirScalar.F32, op: BirMathOp.Sqrt, src: 0u32 }),
+            fp_test_inst(BirOp.Cast { dst: 2u32, src_ty: 0u32, dst_ty: 1u32, kind: BirCastKind.FloatExtend, src: 1u32 }),
+            fp_test_inst(BirOp.Const { dst: 3u32, value: BirLiteral.Scalar { scalar: BirScalar.F64, bits: 4607182418800017408u64 } }),
+            fp_test_inst(BirOp.Binary { dst: 4u32, operand_ty: 1u32, op: BirBinOp.FloatDiv, lhs: 3u32, rhs: 2u32 }),
+        ],
+        4u32,
+    )
+    let w_multi = fp_test_wire(f_multi.clone(), types.clone())
+    let s_multi = pe_ext_fp_strict_skip_canon_regs(f_multi, w_multi.module, false, FpStrictMode.Strict)
+    assert s_multi.contains(1u32)
+    assert s_multi.contains(2u32)
+    assert !s_multi.contains(4u32)
+    let ir_multi = fp_test_emit_strict(w_multi)?
+    assert fp_test_count_sub(ir_multi, "fcmp uno") == 1u64
+
+    // Case 4 (Soundness - multi-use): `let s = sqrt(x); (1.0f32 / s) + s` -> CANNOT skip sqrt!
+    let f_two_use = fp_test_fn(
+        [BirParam { name: "x", ty: 0u32, slot: 0u32, convention: ParamConvention.Read }],
+        0u32,
+        [BirSlot { id: 0u32, name: "x", ty: 0u32, kind: BirSlotKind.ParamValue }],
+        [0u32, 0u32, 0u32, 0u32, 0u32],
+        [
+            fp_test_inst(BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }),
+            fp_test_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.F32, bits: 1065353216u64 } }),
+            fp_test_inst(BirOp.MathUnary { dst: 2u32, scalar: BirScalar.F32, op: BirMathOp.Sqrt, src: 0u32 }),
+            fp_test_inst(BirOp.Binary { dst: 3u32, operand_ty: 0u32, op: BirBinOp.FloatDiv, lhs: 1u32, rhs: 2u32 }),
+            fp_test_inst(BirOp.Binary { dst: 4u32, operand_ty: 0u32, op: BirBinOp.FloatAdd, lhs: 3u32, rhs: 2u32 }),
+        ],
+        4u32,
+    )
+    let w_two_use = fp_test_wire(f_two_use.clone(), types.clone())
+    assert !pe_ext_fp_strict_skip_canon_regs(f_two_use, w_two_use.module, false, FpStrictMode.Strict).contains(2u32)
+    let ir_two_use = fp_test_emit_strict(w_two_use)?
+    assert fp_test_count_sub(ir_two_use, "fcmp uno") == 2u64
+
+    // Case 5 (Soundness - Strict vs FullNan): `sqrt(x) + 1.0f32` -> NOT skipped under Strict
+    // (fadd does not canonicalize under Strict), skipped under FullNan (fadd canonicalizes).
+    let f_add = fp_test_fn(
+        [BirParam { name: "x", ty: 0u32, slot: 0u32, convention: ParamConvention.Read }],
+        0u32,
+        [BirSlot { id: 0u32, name: "x", ty: 0u32, kind: BirSlotKind.ParamValue }],
+        [0u32, 0u32, 0u32, 0u32],
+        [
+            fp_test_inst(BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }),
+            fp_test_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.F32, bits: 1065353216u64 } }),
+            fp_test_inst(BirOp.MathUnary { dst: 2u32, scalar: BirScalar.F32, op: BirMathOp.Sqrt, src: 0u32 }),
+            fp_test_inst(BirOp.Binary { dst: 3u32, operand_ty: 0u32, op: BirBinOp.FloatAdd, lhs: 2u32, rhs: 1u32 }),
+        ],
+        3u32,
+    )
+    let w_add = fp_test_wire(f_add.clone(), types.clone())
+    assert !pe_ext_fp_strict_skip_canon_regs(f_add, w_add.module, false, FpStrictMode.Strict).contains(2u32)
+    assert pe_ext_fp_strict_skip_canon_regs(f_add, w_add.module, false, FpStrictMode.FullNan).contains(2u32)
+
+    // Case 6 (Soundness - Abs sink): `abs(sqrt(x))` -> NOT skipped under Strict (Abs does not canonicalize).
+    let f_abs = fp_test_fn(
+        [BirParam { name: "x", ty: 0u32, slot: 0u32, convention: ParamConvention.Read }],
+        0u32,
+        [BirSlot { id: 0u32, name: "x", ty: 0u32, kind: BirSlotKind.ParamValue }],
+        [0u32, 0u32, 0u32],
+        [
+            fp_test_inst(BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }),
+            fp_test_inst(BirOp.MathUnary { dst: 1u32, scalar: BirScalar.F32, op: BirMathOp.Sqrt, src: 0u32 }),
+            fp_test_inst(BirOp.MathUnary { dst: 2u32, scalar: BirScalar.F32, op: BirMathOp.Abs, src: 1u32 }),
+        ],
+        2u32,
+    )
+    let w_abs = fp_test_wire(f_abs.clone(), types.clone())
+    assert !pe_ext_fp_strict_skip_canon_regs(f_abs, w_abs.module, false, FpStrictMode.Strict).contains(1u32)
+}
