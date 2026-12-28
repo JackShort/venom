@@ -1363,6 +1363,21 @@ test "fork verifier: token layout, ReadToken binding, external stubs, and lazy m
         .None
     } catch { e => .Some(e) }
     ft_rule(gb, .ForkProtocol)
+
+    // Bodyless placeholder const headers from `push_unit_const_headers` (def=0, blocks=[]) must
+    // not block `Worker`/`Cleanup`/`Helper` units sharing `def == 0` in direct-unit verification.
+    let mp = m.clone()
+    let ph_init = compiler.BirFunction {
+        counted: .None, def: w_rtok.def, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 0, slots: [], reg_types: [], blocks: [],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    mp.consts.push(compiler.BirConstDef {
+        def: FT_F_ORD_U64, ty: FT_T_UNIT, init_fn: ph_init,
+        value: .None, blob: .None, baked: .None,
+    })
+    let vmp = VerifiedModule.new(mp)?
+    vmp.check_unit(w_rtok)?
 }
 
 test "fork verifier: Result accepts refined Ok and Err field ranges on CellDrop and Fork" {

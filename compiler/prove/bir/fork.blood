@@ -245,6 +245,10 @@ priv fn fk_build_mod_refs(m: compiler.BirModule, abi: compiler.AbiMemo) -> ForkR
         let _ = blocked.insert(imp)
     }
     for c in m.consts {
+        // Direct-unit const headers (`push_unit_const_headers`) carry a bodyless placeholder
+        // `init_fn` with `def: 0`; never treat that placeholder as a real const initializer
+        // colliding with `self_def == 0` on `Worker`/`Cleanup`/`Helper` units.
+        if c.init_fn.blocks.len() == 0 { continue }
         let _ = blocked.insert(c.init_fn.def)
         vb_collect_cb_targets(c.init_fn, mut blocked)
     }
