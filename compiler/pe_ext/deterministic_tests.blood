@@ -39,36 +39,36 @@ priv fn det_parse_resolve_check(
     let own = try { blood.check.sig_of_mut(draft.def, mut sigs)? } catch {
         _ => return .Err("sig failed")
     }
-    let _ = try {
-        blood.check.check_subject_with_sig(
-            move draft,
-            move sigs,
-            .None,
-            own,
-            "det_test.subject",
-            "det_test.blood",
-            .Some(blood.PackageTrust.User),
-            .None,
-            .None,
-            [],
-            [],
-            .Some("det_test"),
-            [],
-            blood.Vis.Public,
-        )?
-    } catch {
-        blood.Rejected { diags } => {
+    let outcome = blood.check.check_subject_with_sig(
+        move draft,
+        move sigs,
+        .None,
+        own,
+        "det_test.subject",
+        "det_test.blood",
+        .Some(blood.PackageTrust.User),
+        .None,
+        .None,
+        [],
+        [],
+        .Some("det_test"),
+        [],
+        blood.Vis.Public,
+        [],
+    )
+    match outcome {
+        .Checked { .. } => .Ok(())
+        .Rejected { diags, .. } => {
             let msg: str = ""
             for d in diags {
                 for a in d.args {
                     if a is blood.DiagArg.Word { text } { msg.push(text); msg.push("\n") }
                 }
             }
-            return .Err(msg)
+            .Err(msg)
         }
-        blood.Unsupported { .. } => return .Err("unsupported")
+        .Unsupported { .. } | .NeedsImpls | .Rerun => .Err("unsupported")
     }
-    .Ok(())
 }
 
 priv fn det_service_sig(origin: blood.NominalOrigin, foreign: bool, op_name: str) -> blood.Sig {

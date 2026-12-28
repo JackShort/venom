@@ -28,7 +28,7 @@ pub fn callback_formal(name: str, captures: u64, params: u64) -> Option<u64> {
 
 pub fn callback_invoke(env: Env, mut s: State, r: Request, name: str, args: Vec<std.meta.CallArg>) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
-    if env.own.node is blood.SigNode.Const || env.own.node is blood.SigNode.Refined {
+    if in_const_or_refined(env) {
         fail reject(at, blood.Code.InvalidConstExpression, [])
     }
     let params: Vec<blood.SigParam> = match env.own.node {
@@ -112,7 +112,17 @@ pub fn callback_invoke(env: Env, mut s: State, r: Request, name: str, args: Vec<
                 let blood.TyNode.Fn { params: fs, .. } = pat_node(tree.types, tree.root, at)? else { fail missing(at, blood.Construct.Malformed) }
                 (blood.Sig { types: tree.types, ..env.own.clone() }, fs, rty, false)
             }
-            _ => fail gap(at, blood.Feature.Closure)
+            _ => {
+                let got_closed = known_local_ty(mut s, i.to_u32(), at)?
+                fail reject(
+                    at,
+                    .TypeMismatch,
+                    [
+                        .Word { text: "expected a callable `fn` value" },
+                        scalar_arg(s.b.g.types, got_closed),
+                    ],
+                )
+            }
         }
     }
     let inf: Infer = Infer { binds: [], self_ty: Option.None, self_mode: MatchSelf.Closed }

@@ -614,8 +614,8 @@ priv fn cow_lane_op_trap_free(kind: LaneOpKind, bounds: Bounds) -> bool {
         LaneOpKind.Movemask | LaneOpKind.Select | LaneOpKind.Swizzle | LaneOpKind.Fma
         | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.ReduceAdd | LaneOpKind.PopCount
         | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8
-        | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress | LaneOpKind.Sqrt
-        | LaneOpKind.Abs => true,
+        | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress | LaneOpKind.FromBitmask
+        | LaneOpKind.Bitcast | LaneOpKind.Sqrt | LaneOpKind.Abs => true,
     }
 }
 
