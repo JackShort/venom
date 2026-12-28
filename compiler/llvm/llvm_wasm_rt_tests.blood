@@ -1863,3 +1863,86 @@ test "wasm32 i128 division, remainder, and arithmetic shift libcalls match BigIn
         }
     }
 }
+
+test "freestanding wasm32 allocator protects large free blocks from small-request fragmentation and uses best-fit in large bins" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ld = wasm_find_ld()
+        if std.os.linux() { assert ld != "" }
+        if ld == "" { return () }
+        let dir = std.os.temp_dir("/tmp", "blood-wasm-alloc-frag")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let rt_ir = wasm_rt_input(RtMode.HostExport).emit_wasm_rt_ir()?
+        shard_test_write("$dir/rt.ll", rt_ir)?
+        wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O3", "-msimd128", "-Werror", "-Wno-override-module", "-c", "$dir/rt.ll", "-o", "$dir/rt_o3.o"])?
+        wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O0", "-Werror", "-Wno-override-module", "-c", "$dir/rt.ll", "-o", "$dir/rt_o0.o"])?
+        wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--export-memory", "$dir/rt_o3.o", "-o", "$dir/alloc_o3.wasm"])?
+        wasm_run_checked(ld, ["--no-entry", "--gc-sections", "--export-memory", "$dir/rt_o0.o", "-o", "$dir/alloc_o0.wasm"])?
+        let js = wasm_find_js_runner()
+        if js != "" {
+            let script = "const fs = require('node:fs');\n"
+            script.push("for (const p of process.argv.slice(2)) {\n")
+            script.push("  const mod = new WebAssembly.Module(fs.readFileSync(p));\n")
+            // 1. e3 pattern: 4 MiB alloc -> 64B retained -> free 4 MiB -> 208B retained (x32).
+            script.push("  {\n")
+            script.push("    const inst = new WebAssembly.Instance(mod);\n")
+            script.push("    const { blood_alloc: alloc, blood_free: free, memory } = inst.exports;\n")
+            script.push("    const basePgs = memory.buffer.byteLength >>> 16;\n")
+            script.push("    const kept = []; let firstBig = 0;\n")
+            script.push("    for (let r = 0; r < 32; r++) {\n")
+            script.push("      const big = alloc(4 * 1024 * 1024, 16);\n")
+            script.push("      if (!big) throw new Error('e3 big oom');\n")
+            script.push("      if (r === 0) firstBig = big;\n")
+            script.push("      const sm = alloc(64, 16);\n")
+            script.push("      kept.push(sm);\n")
+            script.push("      free(big, 4 * 1024 * 1024);\n")
+            script.push("      const meta = alloc(208, 16);\n")
+            script.push("      kept.push(meta);\n")
+            script.push("    }\n")
+            script.push("    const deltaPgs = (memory.buffer.byteLength >>> 16) - basePgs;\n")
+            script.push("    if (deltaPgs > 66) throw new Error('e3 fragmented: deltaPgs=' + deltaPgs);\n")
+            script.push("    const bigAgain = alloc(4 * 1024 * 1024, 16);\n")
+            script.push("    if (bigAgain !== firstBig) throw new Error('e3 big block not reused');\n")
+            script.push("    free(bigAgain, 4 * 1024 * 1024);\n")
+            script.push("    for (const k of kept) free(k, 0);\n")
+            script.push("  }\n")
+            // 2. e4 pattern: alloc 4 MiB -> free 4 MiB (top_free) -> alloc 64B retained (x32), then free all to verify PREV_USED coalescing.
+            script.push("  {\n")
+            script.push("    const inst = new WebAssembly.Instance(mod);\n")
+            script.push("    const { blood_alloc: alloc, blood_free: free, memory } = inst.exports;\n")
+            script.push("    const basePgs = memory.buffer.byteLength >>> 16;\n")
+            script.push("    const kept = []; let firstBig = 0;\n")
+            script.push("    for (let r = 0; r < 32; r++) {\n")
+            script.push("      const big = alloc(4 * 1024 * 1024, 16);\n")
+            script.push("      if (r === 0) firstBig = big;\n")
+            script.push("      free(big, 4 * 1024 * 1024);\n")
+            script.push("      const sm = alloc(64, 16);\n")
+            script.push("      kept.push(sm);\n")
+            script.push("    }\n")
+            script.push("    const deltaPgs = (memory.buffer.byteLength >>> 16) - basePgs;\n")
+            script.push("    if (deltaPgs > 66) throw new Error('e4 fragmented: deltaPgs=' + deltaPgs);\n")
+            script.push("    for (const k of kept) free(k, 0);\n")
+            script.push("    const huge = alloc(4 * 1024 * 1024 + 2048, 16);\n")
+            script.push("    if (huge !== firstBig) throw new Error('e4 recoalesce failed: huge=' + huge + ' firstBig=' + firstBig);\n")
+            script.push("  }\n")
+            // 3. Best-fit within large bin 32: 2.5 MiB sits at LIFO head ahead of 2.0 MiB; 2.0 MiB request must pick 2.0 MiB.
+            script.push("  {\n")
+            script.push("    const inst = new WebAssembly.Instance(mod);\n")
+            script.push("    const { blood_alloc: alloc, blood_free: free } = inst.exports;\n")
+            script.push("    const b25 = alloc(2560 * 1024, 16);\n")
+            script.push("    const g1 = alloc(64, 16);\n")
+            script.push("    const b20 = alloc(2048 * 1024, 16);\n")
+            script.push("    const g2 = alloc(64, 16);\n")
+            script.push("    free(b20, 0);\n")
+            script.push("    free(b25, 0);\n")
+            script.push("    const got = alloc(2048 * 1024, 16);\n")
+            script.push("    if (got !== b20) throw new Error('large bin did not pick best-fit: got=' + got + ' want=' + b20);\n")
+            script.push("    free(got, 0); free(g1, 0); free(g2, 0);\n")
+            script.push("  }\n")
+            script.push("}\n")
+            shard_test_write("$dir/check_frag.cjs", script)?
+            wasm_run_checked(js, ["$dir/check_frag.cjs", "$dir/alloc_o3.wasm", "$dir/alloc_o0.wasm"])?
+        }
+    }
+}
