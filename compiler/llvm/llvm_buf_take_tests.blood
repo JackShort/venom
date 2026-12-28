@@ -83,7 +83,8 @@ priv fn btk_emit_get(spec: BtkGetSpec, source: BirBufRead) -> (str, bool) fails 
         .Unproved => ()
         .NeverStatic => c.never_static = [0]
         .CowActive => if source is .Place { place } {
-            let .Some(k) = cow_key_from_place(place, place.projections.len()) else {
+            let no_lead: Vec<CowLeadIdx> = []
+            let .Some(k) = cow_key_from_place(place, place.projections.len(), no_lead) else {
                 fail BodyGap { reason: "expected cow key" }
             }
             fe.cow_active = [k]

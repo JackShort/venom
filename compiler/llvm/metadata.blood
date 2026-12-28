@@ -561,3 +561,52 @@ priv fn mint_noalias_scope_pair(mut md: ModuleMetadata) -> (u64, u64) {
     md.nodes.push("!{!$second}")
     (list_first, list_second)
 }
+
+/// Mints a fresh per-loop scoped-noalias domain with `n_writers` distinct writer scopes plus one
+/// shared read/handle scope (`rh`), returning `(list_w, noalias_w, list_rh, noalias_rh)` where
+/// each `list_w[k] = !{!w_k}`, `list_rh = !{!rh}`, `noalias_w[k]` lists `rh` and every other
+/// writer `w_j (j != k)`, and `noalias_rh` lists all `n_writers` writers.
+priv fn mint_noalias_scope_group(mut md: ModuleMetadata, n_writers: u64) -> (Vec<u64>, Vec<u64>, u64, u64) {
+    let dom = next_node(md)
+    md.nodes.push("distinct !{!$dom, !\"blood.loop.dom\"}")
+    let w_scopes: Vec<u64> = Vec.with_capacity(n_writers)
+    for k in 0u64..n_writers {
+        let sc = next_node(md)
+        md.nodes.push("distinct !{!$sc, !$dom, !\"blood.loop.w$k\"}")
+        w_scopes.push(sc)
+    }
+    let rh_scope = next_node(md)
+    md.nodes.push("distinct !{!$rh_scope, !$dom, !\"blood.loop.rh\"}")
+    let list_w: Vec<u64> = Vec.with_capacity(n_writers)
+    for k in 0u64..n_writers {
+        let li = next_node(md)
+        md.nodes.push("!{!${w_scopes[k]}}")
+        list_w.push(li)
+    }
+    let list_rh = next_node(md)
+    md.nodes.push("!{!$rh_scope}")
+    let noalias_w: Vec<u64> = Vec.with_capacity(n_writers)
+    for k in 0u64..n_writers {
+        let li = next_node(md)
+        let body: str = "!{!$rh_scope"
+        for j in 0u64..n_writers {
+            if j != k {
+                body.push(", !")
+                body.push_u64(w_scopes[j])
+            }
+        }
+        body.push("}")
+        md.nodes.push(move body)
+        noalias_w.push(li)
+    }
+    let noalias_rh = next_node(md)
+    let rh_body: str = "!{"
+    for k in 0u64..n_writers {
+        if k > 0u64 { rh_body.push(", ") }
+        rh_body.push("!")
+        rh_body.push_u64(w_scopes[k])
+    }
+    rh_body.push("}")
+    md.nodes.push(move rh_body)
+    (list_w, noalias_w, list_rh, noalias_rh)
+}

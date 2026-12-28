@@ -7,12 +7,24 @@ priv const COW_MAX_HOIST_BUFS: u64 = 8u64
 priv const COW_MAX_CFG_KEYS: u64 = 16u64
 priv const COW_MAX_CFG_ITERS: u64 = 12u64
 priv const COW_MAX_FIELDS: u64 = 4u64
+priv const COW_FAST_MAX_BLOCKS: u64 = 16u64
+priv const COW_FAST_MAX_OPS: u64 = 192u64
 priv const COW_REG_NONE: u32 = 0xFFFFFFFFu32
 priv const COW_REG_MULTI: u32 = 0xFFFFFFFEu32
+
+/// Optional loop-invariant leading `BirProj.Index` at projection 0 (e.g. `sl[0u64].field` or
+/// `sl[k].field` on a slice, array, or never-static buffer).
+@derive(Copy, Eq)
+priv enum CowLeadIdx {
+    None,
+    Const { value: u64 },
+    Slot { slot: u32 },
+}
 
 @derive(Copy)
 priv struct CowBufKey {
     root: u32,
+    lead_idx: CowLeadIdx = CowLeadIdx.None,
     depth: u8,
     f0: u32,
     f1: u32,
@@ -29,18 +41,157 @@ priv fn cow_key_field(k: CowBufKey, i: u64) -> u32 {
     }
 }
 
-priv fn cow_key_eq(a: CowBufKey, b: CowBufKey) -> bool {
-    a.root == b.root && a.depth == b.depth && a.f0 == b.f0 && a.f1 == b.f1 && a.f2 == b.f2 && a.f3 == b.f3
+priv fn cow_key_proj_len(k: CowBufKey) -> u64 {
+    k.depth.to_u64() + (if k.lead_idx is CowLeadIdx.None { 0u64 } else { 1u64 })
 }
 
-priv fn cow_key_from_place(place: BirPlace, upto: u64) -> Option<CowBufKey> {
-    if upto > COW_MAX_FIELDS || upto > place.projections.len() { return Option<CowBufKey>.None }
+priv fn cow_key_eq(a: CowBufKey, b: CowBufKey) -> bool {
+    a.root == b.root && a.lead_idx == b.lead_idx && a.depth == b.depth
+        && a.f0 == b.f0 && a.f1 == b.f1 && a.f2 == b.f2 && a.f3 == b.f3
+}
+
+priv fn cow_lookup_lead_idx(lead_table: view Vec<CowLeadIdx>, reg: u32) -> CowLeadIdx {
+    let ru = reg.to_u64()
+    if ru < lead_table.len() { lead_table[ru] } else { CowLeadIdx.None }
+}
+
+/// Resolves single-definition BIR registers to constant `u64` literals or plain `u64` slot loads
+/// so leading loop-invariant `BirProj.Index` projections normalize across instructions.
+priv fn cow_build_lead_idx_table(f: BirFunction, m: BirModule, ops: Vec<BirOp>, start: buf<u64>) -> Vec<CowLeadIdx> {
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    let nb = f.blocks.len()
+    let out: Vec<CowLeadIdx> = Vec.filled(nr, CowLeadIdx.None)
+    if nr == 0u64 || nb == 0u64 { return out }
+    let def_cnt = std.buf.filled<u32>(nr, 0u32)
+    let def_blk = std.buf.filled<u32>(nr, 0u32)
+    let def_j = std.buf.filled<u32>(nr, 0u32)
+    for b in 0u64..nb {
+        let base = start.get(b)
+        let insts = f.blocks[b].insts
+        for j in 0u64..insts.len() {
+            let inst = insts[j]
+            let op = ops[base + j]
+            let (d0, d1) = op_defs(op)
+            let (od0, od1) = BirIds.local_defs(inst.ownership)
+            let single: Option<u32> = match (inst.ownership is .Some, d0, d1, od0, od1) {
+                (false, .Some(r), .None, _, _) => .Some(r)
+                (true, .Some(r), .None, .Some(od), .None) if r == od => .Some(r)
+                (true, _, _, .Some(od), .None) => .Some(od)
+                _ => .None
+            }
+            if single is .Some(r) {
+                let ru = r.to_u64()
+                if ru < nr {
+                    let c0 = def_cnt.get(ru)
+                    if c0 == 0u32 {
+                        def_cnt.set(ru, 1u32)
+                        def_blk.set(ru, b.to_u32())
+                        def_j.set(ru, j.to_u32())
+                    } else {
+                        def_cnt.set(ru, 2u32)
+                    }
+                }
+            } else {
+                if d0 is .Some(r) && r.to_u64() < nr { def_cnt.set(r.to_u64(), 2u32) }
+                if d1 is .Some(r) && r.to_u64() < nr { def_cnt.set(r.to_u64(), 2u32) }
+                if od0 is .Some(r) && r.to_u64() < nr { def_cnt.set(r.to_u64(), 2u32) }
+                if od1 is .Some(r) && r.to_u64() < nr { def_cnt.set(r.to_u64(), 2u32) }
+            }
+        }
+    }
+    for r in 0u64..nr {
+        let cur = r
+        let resolved = CowLeadIdx.None
+        for _hop in 0u64..4u64 {
+            if cur >= nr || def_cnt.get(cur) != 1u32 { break }
+            let b = def_blk.get(cur).to_u64()
+            let j = def_j.get(cur).to_u64()
+            let inst = f.blocks[b].insts[j]
+            let op = ops[start.get(b) + j]
+            match inst.ownership {
+                .Some(.CopyReg { src, .. }) => { cur = operand_reg(src).to_u64() }
+                .Some(.Read { access: .Root(at), .. }) | .Some(.Copy { access: .Root(at), .. }) => {
+                    let su = at.root.to_u64()
+                    if at.projections.is_empty() && su < ns && cow_slot_eligible(f, at.root) {
+                        let st = f.slots[su].ty.to_u64()
+                        if st < m.types.len() && m.types[st] is BirTypeNode.Scalar { scalar: BirScalar.U64 } {
+                            resolved = CowLeadIdx.Slot { slot: at.root }
+                        }
+                    }
+                    break
+                }
+                .Some(_) => break
+                .None => match op {
+                    .Copy { src, .. } => { cur = src.to_u64() }
+                    .Const { value: .Scalar { scalar: .U64, bits }, .. } => {
+                        resolved = CowLeadIdx.Const { value: bits }
+                        break
+                    }
+                    .LoadPlace { place, .. } => {
+                        let su = place.root.to_u64()
+                        if place.projections.is_empty() && su < ns && cow_slot_eligible(f, place.root) {
+                            let st = f.slots[su].ty.to_u64()
+                            if st < m.types.len() && m.types[st] is BirTypeNode.Scalar { scalar: BirScalar.U64 } {
+                                resolved = CowLeadIdx.Slot { slot: place.root }
+                            }
+                        }
+                        break
+                    }
+                    _ => break
+                }
+            }
+        }
+        out[r] = resolved
+    }
+    out
+}
+
+priv fn cow_has_leading_index_op(f: BirFunction, ops: Vec<BirOp>) -> bool {
+    for op in ops {
+        match op {
+            BirOp.BufSet { place, .. } | BirOp.StorePlace { place, .. } | BirOp.BufPush { place, .. } => {
+                if place.projections.len() > 0u64 && place.projections[0] is BirProj.Index { .. } { return true }
+            }
+            BirOp.SwapPlaces { a, b } => {
+                if (a.projections.len() > 0u64 && a.projections[0] is BirProj.Index { .. })
+                    || (b.projections.len() > 0u64 && b.projections[0] is BirProj.Index { .. }) {
+                    return true
+                }
+            }
+            _ => ()
+        }
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.ownership {
+                .Some(.Fill { access: .Root(at), .. }) | .Some(.Replace { access: .Root(at), .. }) => {
+                    if at.projections.len() > 0u64 && at.projections[0] is BirProj.Index { .. } { return true }
+                }
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn cow_key_from_place(place: BirPlace, upto: u64, lead_table: view Vec<CowLeadIdx>) -> Option<CowBufKey> {
+    if upto > place.projections.len() { return Option<CowBufKey>.None }
+    let lead = CowLeadIdx.None
+    let start_i: u64 = 0u64
+    if upto > 0u64 && place.projections[0] is BirProj.Index { index, .. } {
+        lead = cow_lookup_lead_idx(lead_table, index)
+        if lead is CowLeadIdx.None { return Option<CowBufKey>.None }
+        start_i = 1u64
+    }
+    let fdepth = upto - start_i
+    if fdepth > COW_MAX_FIELDS { return Option<CowBufKey>.None }
     let f0: u32 = 0u32
     let f1: u32 = 0u32
     let f2: u32 = 0u32
     let f3: u32 = 0u32
-    for i in 0..upto {
-        match place.projections[i] {
+    for i in 0..fdepth {
+        match place.projections[start_i + i] {
             BirProj.Field { field_idx, .. } => {
                 if field_idx > 4294967295u64 { return Option<CowBufKey>.None }
                 let fv = field_idx.to_u32()
@@ -54,13 +205,22 @@ priv fn cow_key_from_place(place: BirPlace, upto: u64) -> Option<CowBufKey> {
             _ => return Option<CowBufKey>.None,
         }
     }
-    Option<CowBufKey>.Some(CowBufKey { root: place.root, depth: upto.to_u8(), f0, f1, f2, f3 })
+    Option<CowBufKey>.Some(CowBufKey { root: place.root, lead_idx: lead, depth: fdepth.to_u8(), f0, f1, f2, f3 })
 }
 
-priv fn cow_place_matches_key(place: BirPlace, upto: u64, k: CowBufKey) -> bool {
-    if place.root != k.root || upto != k.depth.to_u64() || upto > place.projections.len() { return false }
-    for i in 0..upto {
-        match place.projections[i] {
+priv fn cow_place_matches_key(place: BirPlace, upto: u64, k: CowBufKey, lead_table: view Vec<CowLeadIdx>) -> bool {
+    let want_len = cow_key_proj_len(k)
+    if place.root != k.root || upto != want_len || upto > place.projections.len() { return false }
+    let start_i: u64 = 0u64
+    if !(k.lead_idx is CowLeadIdx.None) {
+        match place.projections[0] {
+            BirProj.Index { index, .. } => if cow_lookup_lead_idx(lead_table, index) != k.lead_idx { return false },
+            _ => return false,
+        }
+        start_i = 1u64
+    }
+    for i in 0..k.depth.to_u64() {
+        match place.projections[start_i + i] {
             BirProj.Field { field_idx, .. } => if field_idx != cow_key_field(k, i).to_u64() { return false },
             _ => return false,
         }
@@ -68,31 +228,71 @@ priv fn cow_place_matches_key(place: BirPlace, upto: u64, k: CowBufKey) -> bool 
     true
 }
 
-priv fn cow_buf_is_active(active: Vec<CowBufKey>, place: BirPlace, upto: u64) -> bool {
+priv fn cow_buf_is_active(active: Vec<CowBufKey>, place: BirPlace, upto: u64, lead_table: view Vec<CowLeadIdx>) -> bool {
     for a in active {
-        if cow_place_matches_key(place, upto, a) { return true }
+        if cow_place_matches_key(place, upto, a, lead_table) { return true }
     }
     false
 }
 
-priv fn cow_place_indexes_into(place: BirPlace, k: CowBufKey) -> bool {
-    let d = k.depth.to_u64()
-    place.projections.len() > d && cow_place_matches_key(place, d, k) && (place.projections[d] is BirProj.Index { .. })
+priv fn cow_place_indexes_into(place: BirPlace, k: CowBufKey, lead_table: view Vec<CowLeadIdx>) -> bool {
+    let d = cow_key_proj_len(k)
+    place.projections.len() > d && cow_place_matches_key(place, d, k, lead_table) && (place.projections[d] is BirProj.Index { .. })
 }
 
-priv fn cow_place_disjoint_field(place: BirPlace, k: CowBufKey) -> bool {
+priv fn cow_place_disjoint_field(place: BirPlace, k: CowBufKey, lead_table: view Vec<CowLeadIdx>) -> bool {
     if place.root != k.root { return true }
     let n = place.projections.len()
+    let start_i: u64 = 0u64
+    if !(k.lead_idx is CowLeadIdx.None) {
+        if n == 0u64 { return false }
+        match place.projections[0] {
+            BirProj.Index { index, .. } => {
+                if k.lead_idx is CowLeadIdx.Const { value: kv } {
+                    if cow_lookup_lead_idx(lead_table, index) is CowLeadIdx.Const { value: pv } && pv != kv {
+                        return true
+                    }
+                }
+            }
+            _ => return false,
+        }
+        start_i = 1u64
+    }
     let lim = k.depth.to_u64()
     let i: u64 = 0u64
-    while i < n && i < lim {
-        match place.projections[i] {
+    while start_i + i < n && i < lim {
+        match place.projections[start_i + i] {
             BirProj.Field { field_idx, .. } => if field_idx != cow_key_field(k, i).to_u64() { return true },
             _ => return false,
         }
         i += 1u64
     }
     false
+}
+
+@derive(Copy)
+priv enum CowFastLoopLim {
+    Slot { slot: u32 },
+    Const { value: u64 },
+    BufLen { key: CowBufKey, buf_ty: u32 },
+}
+
+@derive(Copy)
+priv struct CowFastAccess {
+    flat: u64,
+    key_idx: u64,
+    is_write: bool,
+}
+
+priv struct CowFastLoop {
+    iv_slot: u32,
+    lim: CowFastLoopLim,
+    checked_bufs: Vec<CowHoistBuf>,
+    written_bufs: Vec<CowHoistBuf>,
+    all_keys: Vec<CowBufKey>,
+    written_count: u64,
+    accesses: Vec<CowFastAccess>,
+    alias_ok: bool,
 }
 
 @derive(Copy)
@@ -112,6 +312,44 @@ priv struct CowHoist {
     body: Vec<u32>,
     buf: CowHoistBuf,
     extra_bufs: Vec<CowHoistBuf> = [],
+    fast_loop: Option<CowFastLoop> = Option.None,
+}
+
+priv fn cow_hoists_need_lead_table(hoists: Vec<CowHoist>) -> bool {
+    for h in hoists {
+        if !(h.buf.key.lead_idx is CowLeadIdx.None) { return true }
+        for eb in h.extra_bufs {
+            if !(eb.key.lead_idx is CowLeadIdx.None) { return true }
+        }
+        if h.fast_loop is .Some(fl) {
+            for cb in fl.checked_bufs { if !(cb.key.lead_idx is CowLeadIdx.None) { return true } }
+            for wb in fl.written_bufs { if !(wb.key.lead_idx is CowLeadIdx.None) { return true } }
+        }
+    }
+    false
+}
+
+priv fn cow_block_in_needs_lead_table(block_in: Vec<Vec<CowBufKey>>) -> bool {
+    for ks in block_in {
+        for k in ks {
+            if !(k.lead_idx is CowLeadIdx.None) { return true }
+        }
+    }
+    false
+}
+
+priv fn cow_hoists_has_fast_loop(hoists: Vec<CowHoist>) -> bool {
+    for h in hoists {
+        if h.fast_loop is .Some { return true }
+    }
+    false
+}
+
+priv fn cow_hoists_has_fast_alias(hoists: Vec<CowHoist>) -> bool {
+    for h in hoists {
+        if h.fast_loop is .Some(fl) && fl.alias_ok && fl.written_count > 0u64 { return true }
+    }
+    false
 }
 
 priv fn cow_hoist_has_key(h: CowHoist, key: CowBufKey) -> bool {
@@ -144,6 +382,7 @@ priv fn cow_push_active(mut active: Vec<CowBufKey>, key: CowBufKey) {
 priv fn refresh_cow_active(mut active: Vec<CowBufKey>, hoists: Vec<CowHoist>, block_id: u32) {
     active.clear()
     for h in hoists {
+        if h.fast_loop is .Some { continue }
         if h.header != block_id && h.body.contains(block_id) {
             cow_hoist_push_keys(mut active, h)
         }
@@ -219,27 +458,58 @@ priv fn cow_slot_eligible(f: BirFunction, root: u32) -> bool {
     slot.ownership is BirSlotOwn.Ordinary
 }
 
-priv fn cow_plain_ptr_field_ty(c: FnCtx, m: BirModule, abi: AbiMemo, frame: ValueFrame, h: u64, place: BirPlace, upto: u64) -> Option<u32> {
+priv fn cow_plain_ptr_field_ty(c: FnCtx, m: BirModule, abi: AbiMemo, frame: ValueFrame, h: u64, place: BirPlace, upto: u64, lead_table: view Vec<CowLeadIdx>) -> Option<u32> {
     if h >= c.ownership.blocks.len() { return Option<u32>.None }
-    cow_plain_ptr_field_ty_at(c, m, abi, frame, c.ownership.blocks[h].entry, place, upto)
+    cow_plain_ptr_field_ty_at(c, m, abi, frame, c.ownership.blocks[h].entry, place, upto, lead_table)
 }
 
-priv fn cow_plain_ptr_field_ty_at(c: FnCtx, m: BirModule, abi: AbiMemo, frame: ValueFrame, states: view Vec<SlotState>, place: BirPlace, upto: u64) -> Option<u32> {
+priv fn cow_plain_ptr_field_ty_at(c: FnCtx, m: BirModule, abi: AbiMemo, frame: ValueFrame, states: view Vec<SlotState>, place: BirPlace, upto: u64, lead_table: view Vec<CowLeadIdx>) -> Option<u32> {
     let f = c.f
-    if upto > COW_MAX_FIELDS || upto > place.projections.len() { return Option<u32>.None }
+    if upto > place.projections.len() { return Option<u32>.None }
     let root = place.root.to_u64()
     if root >= f.slots.len() || root >= frame.slots.len() { return Option<u32>.None }
     if staged_def(c, place.root) is Option.Some { return Option<u32>.None }
     if f.slots[root].guarded { return Option<u32>.None }
-    match frame.slots[root] {
-        SlotStorage.Ptr { .. } => (),
-        _ => return Option<u32>.None,
-    }
     if root >= states.len() || !(states[root] is SlotState.Init) { return Option<u32>.None }
     let cur = f.slots[root].ty
     if cur.to_u64() >= m.types.len() { return Option<u32>.None }
     if m.types[cur.to_u64()] is BirTypeNode.View { .. } { return Option<u32>.None }
-    for i in 0..upto {
+    let start_i: u64 = 0u64
+    if upto > 0u64 && place.projections[0] is BirProj.Index { index, elem_ty, .. } {
+        let lead = cow_lookup_lead_idx(lead_table, index)
+        match lead {
+            CowLeadIdx.None => return Option<u32>.None,
+            CowLeadIdx.Const { .. } => (),
+            CowLeadIdx.Slot { slot: ks } => {
+                let ksu = ks.to_u64()
+                if ksu >= f.slots.len() || ksu >= frame.slots.len() || ksu >= states.len() { return Option<u32>.None }
+                if staged_def(c, ks) is Option.Some || f.slots[ksu].guarded { return Option<u32>.None }
+                if !(states[ksu] is SlotState.Init) || !(frame.slots[ksu] is SlotStorage.Ptr { .. }) { return Option<u32>.None }
+                let kt = f.slots[ksu].ty.to_u64()
+                if kt >= m.types.len() || !(m.types[kt] is BirTypeNode.Scalar { scalar: BirScalar.U64 }) { return Option<u32>.None }
+            }
+        }
+        let is_ptr = frame.slots[root] is SlotStorage.Ptr { .. }
+        let is_ssa_sl = frame.slots[root] is SlotStorage.SsaSlice { .. }
+        if !is_ptr && !is_ssa_sl { return Option<u32>.None }
+        let ok_outer = match m.types[cur.to_u64()] {
+            BirTypeNode.Slice { elem } => elem == elem_ty,
+            BirTypeNode.Array { elem, .. } => is_ptr && elem == elem_ty,
+            BirTypeNode.Buf { elem } => is_ptr && elem == elem_ty && buf_never_static_at(c, place, 0u64),
+            _ => false,
+        }
+        if !ok_outer || elem_ty.to_u64() >= m.types.len() { return Option<u32>.None }
+        if m.types[elem_ty.to_u64()] is BirTypeNode.View { .. } { return Option<u32>.None }
+        cur = elem_ty
+        start_i = 1u64
+    } else {
+        match frame.slots[root] {
+            SlotStorage.Ptr { .. } => (),
+            _ => return Option<u32>.None,
+        }
+    }
+    if upto - start_i > COW_MAX_FIELDS { return Option<u32>.None }
+    for i in start_i..upto {
         match place.projections[i] {
             BirProj.Field { field_idx, field_ty } => {
                 match m.types[cur.to_u64()] {
@@ -681,7 +951,70 @@ priv fn cow_inst_trap_and_effect_free(m: BirModule, mut abi: AbiMemo, c: FnCtx, 
 /// `Index` follows a pure-`Field` prefix (including when a non-`Field` projection intervenes;
 /// `cow_key_from_place` subsequently rejects non-`Field` steps).
 priv fn cow_buf_prefix_len(place: BirPlace) -> u64 {
-    cow_first_index(place) ?? place.projections.len()
+    cow_target_buf_index(place, false) ?? place.projections.len()
+}
+
+/// Finds the projection index that indexes the target `buf<T>` element, supporting both pure
+/// `Field* -> Index` paths (`s.v[i]`) and leading-index `Index -> Field* -> Index` paths
+/// (`sl[0].v[i]`). When `proved_only` is true, requires both the target `Index` and any leading
+/// `Index` to carry `Bounds.Proved`.
+priv fn cow_target_buf_index(place: BirPlace, proved_only: bool) -> Option<u64> {
+    let np = place.projections.len()
+    if np == 0u64 { return Option<u64>.None }
+    match place.projections[0] {
+        BirProj.Index { bounds: b0, .. } => {
+            if proved_only && !(b0 is Bounds.Proved) { return Option<u64>.None }
+            let idx: u64 = 1u64
+            while idx < np {
+                match place.projections[idx] {
+                    BirProj.Field { .. } => (),
+                    BirProj.Index { bounds, .. } => {
+                        return if !proved_only || (bounds is Bounds.Proved) {
+                            Option<u64>.Some(idx)
+                        } else {
+                            Option<u64>.None
+                        }
+                    }
+                    _ => return Option<u64>.None,
+                }
+                idx += 1u64
+            }
+            Option<u64>.Some(0u64)
+        }
+        _ => if proved_only { cow_first_proved_index(place) } else { cow_first_index(place) },
+    }
+}
+
+/// Whether `slot` is an unexposed plain non-owning `Local`/`Temp` scalar/bool/unit slot whose
+/// direct mutation cannot alias memory pointed to by a slice-rooted `CowBufKey`.
+priv fn cow_slot_is_plain_scalar_local(f: BirFunction, m: BirModule, exposed: buf<bool>, slot: u32) -> bool {
+    let su = slot.to_u64()
+    if su >= f.slots.len() || su >= exposed.len() || exposed.get(su) { return false }
+    let s = f.slots[su]
+    if !(s.kind is BirSlotKind.Local | BirSlotKind.Temp) { return false }
+    let tu = s.ty.to_u64()
+    if tu >= m.types.len() { return false }
+    m.types[tu] is BirTypeNode.Scalar { .. } | BirTypeNode.Bool | BirTypeNode.Unit
+}
+
+/// Whether `key` is rooted in a `Slice` through a leading index (so its buffer handle lives behind
+/// a slice pointer rather than directly inside a stack slot).
+priv fn cow_key_is_slice_lead(f: BirFunction, m: BirModule, key: CowBufKey) -> bool {
+    if key.lead_idx is CowLeadIdx.None { return false }
+    let ru = key.root.to_u64()
+    if ru >= f.slots.len() { return false }
+    let tu = f.slots[ru].ty.to_u64()
+    tu < m.types.len() && (m.types[tu] is BirTypeNode.Slice { .. })
+}
+
+/// Whether `slot` is distinct from both `key.root` and any `CowLeadIdx.Slot` of `key` under
+/// [[cow_same_storage]].
+priv fn cow_slot_disjoint_from_key(frame: ValueFrame, slot: u32, key: CowBufKey) -> bool {
+    if cow_same_storage(frame, slot, key.root) { return false }
+    match key.lead_idx {
+        CowLeadIdx.Slot { slot: ks } => !cow_same_storage(frame, slot, ks),
+        _ => true,
+    }
 }
 
 /// Whether slots `a` and `b` may share backing storage: same slot id, matching non-empty
@@ -700,12 +1033,20 @@ priv fn cow_same_storage(frame: ValueFrame, a: u32, b: u32) -> bool {
     }
 }
 
-/// Whether mutating `place` leaves `key`'s buffer header untouched: no deref, and either a
-/// distinct non-joined root slot, an element inside `key`, or a disjoint sibling field.
-priv fn cow_place_preserves_key(frame: ValueFrame, place: BirPlace, key: CowBufKey) -> bool {
+/// Whether mutating `place` leaves `key`'s buffer header (and any leading-index slot) untouched.
+priv fn cow_place_preserves_key(f: BirFunction, m: BirModule, frame: ValueFrame, exposed: buf<bool>, place: BirPlace, key: CowBufKey, lead_table: view Vec<CowLeadIdx>) -> bool {
     if cow_place_has_deref(place) { return false }
-    if place.root != key.root { return !cow_same_storage(frame, place.root, key.root) }
-    cow_place_indexes_into(place, key) || cow_place_disjoint_field(place, key)
+    if key.lead_idx is CowLeadIdx.Slot { slot: ks } {
+        if cow_same_storage(frame, place.root, ks) { return false }
+    }
+    if place.root != key.root {
+        if cow_same_storage(frame, place.root, key.root) { return false }
+        if cow_key_is_slice_lead(f, m, key) {
+            return place.projections.is_empty() && cow_slot_is_plain_scalar_local(f, m, exposed, place.root)
+        }
+        return true
+    }
+    cow_place_indexes_into(place, key, lead_table) || cow_place_disjoint_field(place, key, lead_table)
 }
 
 /// Whether writing or directly moving `reg`'s homed cell cannot touch `root`'s backing storage.
@@ -732,8 +1073,10 @@ priv fn cow_call_preserves_key(
     dst: u32,
     args: Vec<BirCallArg>,
     key: CowBufKey,
+    lead_table: view Vec<CowLeadIdx>,
     mut seen: Vec<u32>,
 ) -> bool {
+    if !(key.lead_idx is CowLeadIdx.None) { return false }
     if f.wired.len() != 0u64 || f.call_caps.len() != 0u64 { return false }
     if cow_is_call_exposed(exposed, f.slots.len(), key.root) { return false }
     if !cow_home_preserves_root(frame, dst, key.root) { return false }
@@ -748,7 +1091,7 @@ priv fn cow_call_preserves_key(
             }
             .ByPlace { place, convention } => {
                 if cow_place_has_deref(place) || place.root.to_u64() >= f.slots.len() { return false }
-                if !(convention is .Read) && !cow_place_preserves_key(frame, place, key) { return false }
+                if !(convention is .Read) && !cow_place_preserves_key(f, m, frame, exposed, place, key, lead_table) { return false }
                 seen.clear()
                 if ty_read_may_write(m, abi, place_type(f, place), mut seen) { return false }
             }
@@ -769,6 +1112,7 @@ priv fn cow_inst_preserves_key(
     inst: BirInst,
     op: BirOp,
     key: CowBufKey,
+    lead_table: view Vec<CowLeadIdx>,
     mut defs: Vec<u32>,
     mut reads: Vec<u32>,
     mut slots: Vec<u32>,
@@ -779,54 +1123,84 @@ priv fn cow_inst_preserves_key(
             | OwnershipOp.DropValue { .. } | OwnershipOp.LendValue { .. } | OwnershipOp.End { .. } => true,
             OwnershipOp.Lend { kind, access, .. } => {
                 let ap = access_place(access)
-                !(kind is BirLoanKind.Mut && (ap.root == key.root || cow_mem_has_deref(access)))
+                if kind is BirLoanKind.Mut {
+                    if !cow_slot_disjoint_from_key(frame, ap.root, key) || cow_mem_has_deref(access) { return false }
+                    if cow_key_is_slice_lead(f, m, key) { return false }
+                }
+                true
             }
             OwnershipOp.Fill { access, .. } | OwnershipOp.Replace { access, .. } => {
                 if cow_mem_has_deref(access) { return false }
                 match access {
-                    BirMem.Root { at } => cow_place_preserves_key(frame, at, key),
-                    BirMem.Through { at, .. } => at.root != key.root,
+                    BirMem.Root { at } => cow_place_preserves_key(f, m, frame, exposed, at, key, lead_table),
+                    BirMem.Through { at, .. } => !cow_key_is_slice_lead(f, m, key) && cow_slot_disjoint_from_key(frame, at.root, key),
                 }
             }
-            OwnershipOp.ScopeEnd { slots: ends } => !ends.contains(key.root),
+            OwnershipOp.ScopeEnd { slots: ends } => {
+                if ends.contains(key.root) { return false }
+                match key.lead_idx {
+                    CowLeadIdx.Slot { slot: ks } => !ends.contains(ks),
+                    _ => true,
+                }
+            }
             OwnershipOp.Take { access, .. } | OwnershipOp.Drop { access, .. }
             | OwnershipOp.BeginEdit { access, .. } | OwnershipOp.CommitEdit { access, .. } => {
                 let ap = access_place(access)
-                ap.root != key.root && !cow_mem_has_deref(access)
+                !cow_mem_has_deref(access) && cow_slot_disjoint_from_key(frame, ap.root, key)
+                    && !cow_key_is_slice_lead(f, m, key)
             }
         },
         Option.None => match op {
-            BirOp.BufSet { place, taken, .. } => {
+            BirOp.BufSet { place, elem, taken, .. } => {
                 if cow_place_has_deref(place) { return false }
-                if place.root != key.root { !cow_same_storage(frame, place.root, key.root) }
-                else { !taken && (cow_place_matches_key(place, place.projections.len(), key)
-                    || cow_place_indexes_into(place, key) || cow_place_disjoint_field(place, key)) }
+                if key.lead_idx is CowLeadIdx.Slot { slot: ks } {
+                    if cow_same_storage(frame, place.root, ks) { return false }
+                }
+                if place.root != key.root {
+                    if cow_same_storage(frame, place.root, key.root) { return false }
+                    if cow_key_is_slice_lead(f, m, key) {
+                        let eu = elem.to_u64()
+                        if eu >= f.reg_types.len() { return false }
+                        let et = f.reg_types[eu].to_u64()
+                        let plain_elem = et < m.types.len() && (m.types[et] is BirTypeNode.Scalar { .. } | BirTypeNode.Bool | BirTypeNode.Unit)
+                        return plain_elem && place.root.to_u64() < exposed.len() && !exposed.get(place.root.to_u64())
+                    }
+                    true
+                } else {
+                    !taken && (cow_place_matches_key(place, place.projections.len(), key, lead_table)
+                        || cow_place_indexes_into(place, key, lead_table) || cow_place_disjoint_field(place, key, lead_table))
+                }
             }
             BirOp.BufPush { place, .. } => {
                 // `push_buf_reserve` traps on overflow/OOM and otherwise leaves `cap >= 1`
                 // (`buf_grow_val` always allocates `cap >= 4`, including zero-sized elements).
-                cow_place_preserves_key(frame, place, key)
-                    || (!cow_place_has_deref(place) && cow_place_matches_key(place, place.projections.len(), key))
+                cow_place_preserves_key(f, m, frame, exposed, place, key, lead_table)
+                    || (!cow_place_has_deref(place) && cow_place_matches_key(place, place.projections.len(), key, lead_table))
             }
-            BirOp.StorePlace { place, .. } => cow_place_preserves_key(frame, place, key),
-            BirOp.SwapPlaces { a, b } => cow_place_preserves_key(frame, a, key) && cow_place_preserves_key(frame, b, key),
-            BirOp.Call { dst, args, .. } => cow_call_preserves_key(f, m, abi, frame, exposed, dst, args, key, mut reads),
+            BirOp.StorePlace { place, .. } => cow_place_preserves_key(f, m, frame, exposed, place, key, lead_table),
+            BirOp.SwapPlaces { a, b } => cow_place_preserves_key(f, m, frame, exposed, a, key, lead_table) && cow_place_preserves_key(f, m, frame, exposed, b, key, lead_table),
+            BirOp.Call { dst, args, .. } => cow_call_preserves_key(f, m, abi, frame, exposed, dst, args, key, lead_table, mut reads),
             BirOp.BufGet { take, source, .. } => {
                 if !take { return true }
                 match source {
-                    BirBufRead.Place { place } => place.root != key.root && !cow_place_has_deref(place),
+                    BirBufRead.Place { place } => !cow_key_is_slice_lead(f, m, key) && cow_slot_disjoint_from_key(frame, place.root, key) && !cow_place_has_deref(place),
                     BirBufRead.Const { .. } => true,
                 }
             }
-            BirOp.BufSlice { place, writable, .. } => !(writable && (place.root == key.root || cow_place_has_deref(place))),
+            BirOp.BufSlice { place, writable, .. } => !(writable && (!cow_slot_disjoint_from_key(frame, place.root, key) || cow_place_has_deref(place) || cow_key_is_slice_lead(f, m, key))),
             BirOp.DropSlot { .. } | BirOp.TakeSlot { .. } | BirOp.TakeRec { .. } | BirOp.StrPush { .. } | BirOp.StoreLe { .. }
             | BirOp.VolatileZero { .. } | BirOp.BufPushWithinCap { .. }
             | BirOp.BufPop { .. } | BirOp.BufTruncate { .. } | BirOp.BufDropFrom { .. } | BirOp.BufCopyBytes { .. }
             | BirOp.BufGrowU8 { .. } => {
                 if !cow_named_write_places_clean(op) { return false }
+                if cow_key_is_slice_lead(f, m, key) { return false }
                 defs.clear(); reads.clear(); slots.clear()
                 home_push_operands(op, mut defs, mut reads, mut slots)
-                !slots.contains(key.root)
+                if slots.contains(key.root) { return false }
+                match key.lead_idx {
+                    CowLeadIdx.Slot { slot: ks } => !slots.contains(ks),
+                    _ => true,
+                }
             }
             BirOp.LendPlace { place, .. } => !cow_place_has_deref(place),
             _ => cow_op_no_write(op),
@@ -834,9 +1208,13 @@ priv fn cow_inst_preserves_key(
     }
 }
 
-priv fn cow_buf_invariant_in_loop(c: FnCtx, m: BirModule, abi: AbiMemo, frame: ValueFrame, f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, body_list: Vec<u64>, key: CowBufKey, exposed: buf<bool>) -> bool {
+priv fn cow_buf_invariant_in_loop(c: FnCtx, m: BirModule, abi: AbiMemo, frame: ValueFrame, f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, body_list: Vec<u64>, key: CowBufKey, exposed: buf<bool>, lead_table: view Vec<CowLeadIdx>) -> bool {
     if key.root.to_u64() >= c.f.slots.len() { return false }
     if exposed.get(key.root.to_u64()) { return false }
+    if key.lead_idx is CowLeadIdx.Slot { slot: ks } {
+        let ksu = ks.to_u64()
+        if ksu >= c.f.slots.len() || ksu >= exposed.len() || exposed.get(ksu) { return false }
+    }
     let defs: Vec<u32> = Vec.new()
     let reads: Vec<u32> = Vec.new()
     let slots: Vec<u32> = Vec.new()
@@ -846,7 +1224,7 @@ priv fn cow_buf_invariant_in_loop(c: FnCtx, m: BirModule, abi: AbiMemo, frame: V
         let base = start.get(bu)
         let insts = f.blocks[bu].insts
         for j in 0..insts.len() {
-            if !cow_inst_preserves_key(f, m, abi, frame, exposed, insts[j], ops[base + j], key, mut defs, mut reads, mut slots) { return false }
+            if !cow_inst_preserves_key(f, m, abi, frame, exposed, insts[j], ops[base + j], key, lead_table, mut defs, mut reads, mut slots) { return false }
         }
     }
     true
@@ -905,6 +1283,7 @@ priv fn cow_try_record_place(
     op: BirOp,
     place: BirPlace,
     upto: u64,
+    lead_table: view Vec<CowLeadIdx>,
     mut exposed: buf<bool>,
     mut exposed_ready: bool,
     mut defs: Vec<u32>,
@@ -912,8 +1291,8 @@ priv fn cow_try_record_place(
     mut slots: Vec<u32>,
     mut active: Vec<CowBufKey>,
 ) {
-    let .Some(key) = cow_guarded_key_for_place(c, m, abi, frame, states, ops, place, upto, active, mut exposed, mut exposed_ready) else { return }
-    if cow_inst_preserves_key(c.f, m, abi, frame, exposed, inst, op, key, mut defs, mut reads, mut slots) {
+    let .Some(key) = cow_guarded_key_for_place(c, m, abi, frame, states, ops, place, upto, active, lead_table, mut exposed, mut exposed_ready) else { return }
+    if cow_inst_preserves_key(c.f, m, abi, frame, exposed, inst, op, key, lead_table, mut defs, mut reads, mut slots) {
         cow_push_active(mut active, key)
     }
 }
@@ -931,6 +1310,7 @@ priv fn cow_step_block_active(
     inst: BirInst,
     op: BirOp,
     local_ok: bool,
+    lead_table: view Vec<CowLeadIdx>,
     mut exposed: buf<bool>,
     mut exposed_ready: bool,
     mut defs: Vec<u32>,
@@ -944,8 +1324,11 @@ priv fn cow_step_block_active(
         for i in 0..active.len() {
             let k = active[i]
             let ru = k.root.to_u64()
-            let init_ok = ru < states.len() && (states[ru] is SlotState.Init)
-            if init_ok && cow_inst_preserves_key(c.f, m, abi, frame, exposed, inst, op, k, mut defs, mut reads, mut slots) {
+            let init_ok = ru < states.len() && (states[ru] is SlotState.Init) && match k.lead_idx {
+                CowLeadIdx.Slot { slot: ks } => ks.to_u64() < states.len() && (states[ks.to_u64()] is SlotState.Init),
+                _ => true,
+            }
+            if init_ok && cow_inst_preserves_key(c.f, m, abi, frame, exposed, inst, op, k, lead_table, mut defs, mut reads, mut slots) {
                 if keep != i { active[keep] = k }
                 keep += 1u64
             }
@@ -956,25 +1339,25 @@ priv fn cow_step_block_active(
     match inst.ownership {
         Option.Some(OwnershipOp.Fill { access: BirMem.Root { at }, .. })
         | Option.Some(OwnershipOp.Replace { access: BirMem.Root { at }, .. }) => {
-            if cow_first_index(at) is .Some(idx) {
-                cow_try_record_place(c, m, abi, frame, states, ops, inst, op, at, idx, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
+            if cow_target_buf_index(at, false) is .Some(idx) {
+                cow_try_record_place(c, m, abi, frame, states, ops, inst, op, at, idx, lead_table, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
             }
         }
         Option.None => match op {
             BirOp.StorePlace { place, .. } => {
-                if cow_first_index(place) is .Some(idx) {
-                    cow_try_record_place(c, m, abi, frame, states, ops, inst, op, place, idx, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
+                if cow_target_buf_index(place, false) is .Some(idx) {
+                    cow_try_record_place(c, m, abi, frame, states, ops, inst, op, place, idx, lead_table, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
                 }
             }
             BirOp.BufSet { place, taken: false, .. } | BirOp.BufPush { place, .. } => {
-                cow_try_record_place(c, m, abi, frame, states, ops, inst, op, place, cow_buf_prefix_len(place), mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
+                cow_try_record_place(c, m, abi, frame, states, ops, inst, op, place, cow_buf_prefix_len(place), lead_table, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
             }
             BirOp.SwapPlaces { a, b } => {
-                if cow_first_index(a) is .Some(idx) {
-                    cow_try_record_place(c, m, abi, frame, states, ops, inst, op, a, idx, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
+                if cow_target_buf_index(a, false) is .Some(idx) {
+                    cow_try_record_place(c, m, abi, frame, states, ops, inst, op, a, idx, lead_table, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
                 }
-                if cow_first_index(b) is .Some(idx) {
-                    cow_try_record_place(c, m, abi, frame, states, ops, inst, op, b, idx, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
+                if cow_target_buf_index(b, false) is .Some(idx) {
+                    cow_try_record_place(c, m, abi, frame, states, ops, inst, op, b, idx, lead_table, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut active)
                 }
             }
             _ => (),
@@ -993,27 +1376,32 @@ priv fn cow_guarded_key_for_place(
     place: BirPlace,
     upto: u64,
     active: Vec<CowBufKey>,
+    lead_table: view Vec<CowLeadIdx>,
     mut exposed: buf<bool>,
     mut exposed_ready: bool,
 ) -> Option<CowBufKey> {
-    let key = cow_key_from_place(place, upto)?
+    let key = cow_key_from_place(place, upto, lead_table)?
     if !cow_slot_eligible(c.f, key.root) || buf_never_static_at(c, place, upto) { return Option.None }
-    if cow_buf_is_active(active, place, upto) { return Option.None }
+    if cow_buf_is_active(active, place, upto, lead_table) { return Option.None }
     cow_ensure_exposed(c.f, abi, frame, ops, mut exposed, mut exposed_ready)
     let ru = key.root.to_u64()
     if ru >= exposed.len() || exposed.get(ru) { return Option.None }
-    let buf_ty = cow_plain_ptr_field_ty_at(c, m, abi, frame, states, place, upto)?
+    if key.lead_idx is CowLeadIdx.Slot { slot: ks } {
+        let ksu = ks.to_u64()
+        if ksu >= exposed.len() || exposed.get(ksu) { return Option.None }
+    }
+    let buf_ty = cow_plain_ptr_field_ty_at(c, m, abi, frame, states, place, upto, lead_table)?
     if buf_ty.to_u64() >= m.types.len() || !(m.types[buf_ty.to_u64()] is BirTypeNode.Buf { .. }) { return Option.None }
     Option.Some(key)
 }
 
-priv fn cow_try_add_candidate(c: FnCtx, m: BirModule, abi: AbiMemo, frame: ValueFrame, h: u64, result: Vec<CowHoist>, f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, body_list: Vec<u64>, place: BirPlace, upto: u64, never_static: bool, site_block: u32, site_index: u64, site_origin: Option<u32>, exposed: buf<bool>) -> Option<CowHoistBuf> {
-    if cow_key_from_place(place, upto) is Option.Some(key) {
-        if cow_plain_ptr_field_ty(c, m, abi, frame, h, place, upto) is Option.Some(buf_ty) {
+priv fn cow_try_add_candidate(c: FnCtx, m: BirModule, abi: AbiMemo, frame: ValueFrame, h: u64, result: Vec<CowHoist>, f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, body_list: Vec<u64>, place: BirPlace, upto: u64, never_static: bool, site_block: u32, site_index: u64, site_origin: Option<u32>, exposed: buf<bool>, lead_table: view Vec<CowLeadIdx>) -> Option<CowHoistBuf> {
+    if cow_key_from_place(place, upto, lead_table) is Option.Some(key) {
+        if cow_plain_ptr_field_ty(c, m, abi, frame, h, place, upto, lead_table) is Option.Some(buf_ty) {
             if buf_ty.to_u64() < m.types.len() && m.types[buf_ty.to_u64()] is BirTypeNode.Buf { .. }
                 && cow_slot_eligible(f, key.root) && !never_static
                 && !cow_key_hoisted_enclosing(result, h.to_u32(), key)
-                && cow_buf_invariant_in_loop(c, m, abi, frame, f, ops, start, body_list, key, exposed) {
+                && cow_buf_invariant_in_loop(c, m, abi, frame, f, ops, start, body_list, key, exposed, lead_table) {
                 return Option<CowHoistBuf>.Some(CowHoistBuf { key, buf_ty, site_block, site_index, site_origin })
             }
         }
@@ -1043,7 +1431,7 @@ priv fn cow_first_proved_index(place: BirPlace) -> Option<u64> {
 
 /// Scan a function for loops whose body must pay a static-buffer copy-on-write guard, returning
 /// one preheader plan per qualifying loop header.
-priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, blocks: Vec<DebugBlock>, frame: ValueFrame, lifetimes: Vec<LifetimeMark>, nowrap_adds: buf<u64>, steps: StepCount, bounds: BoundsPolicy, loop_idioms: Vec<LoopIdiom>, has_union_fn_caps: bool) -> Vec<CowHoist> {
+priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, blocks: Vec<DebugBlock>, frame: ValueFrame, lifetimes: Vec<LifetimeMark>, nowrap_adds: buf<u64>, steps: StepCount, bounds: BoundsPolicy, loop_idioms: Vec<LoopIdiom>, has_union_fn_caps: bool, allow_fast_loop: bool = false, allow_fast_alias: bool = false) -> Vec<CowHoist> {
     let result: Vec<CowHoist> = Vec.new()
     let f = c.f
     if !c.hoist_buf_grow || !(steps is StepCount.Off) || !(bounds is BoundsPolicy.Checked)
@@ -1058,13 +1446,20 @@ priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp
         || !(block_id_map(f.blocks) is BlockIdMap.Identity) {
         return result
     }
-    let has_candidate = for op in ops {
+    let has_raw_mem = false
+    let has_candidate = false
+    for op in ops {
         match op {
-            BirOp.BufSet { .. } => break true,
-            BirOp.StorePlace { place, .. } => if place.projections.len() > 0u64 { break true },
+            .CCall { sig, .. } if is_setjmp_sym(sig.symbol) => { has_raw_mem = true }
+            _ if sibling_buf_is_raw_op(op) => { has_raw_mem = true }
             _ => ()
         }
-    } else { false }
+        match op {
+            BirOp.BufSet { .. } => has_candidate = true,
+            BirOp.StorePlace { place, .. } => if place.projections.len() > 0u64 { has_candidate = true },
+            _ => ()
+        }
+    }
     if !has_candidate {
         let has_owned_write = false
         for bi in 0..nb {
@@ -1108,6 +1503,12 @@ priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp
     let body_list: Vec<u64> = Vec.new()
     let use_blk: buf<u32> = std.buf.new()
     let exposed: buf<bool> = std.buf.new()
+    let lead_table: Vec<CowLeadIdx> = if cow_has_leading_index_op(f, ops) {
+        cow_build_lead_idx_table(f, m, ops, start)
+    } else {
+        Vec.new()
+    }
+    let fast_fn_ok = allow_fast_loop && !has_raw_mem && sibling_buf_fn_allowed(c)
 
     for h: u64 in 1u64..nb {
         let e0 = h_counts.get(h)
@@ -1195,7 +1596,7 @@ priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp
                     OwnershipOp.Lend { kind: BirLoanKind.View, .. } => { handled = true }
                     OwnershipOp.Read { dst, access, .. } | OwnershipOp.Copy { dst, access } => {
                         if access is BirMem.Root { at } && !cow_defs_contains(hdr_defs, dst) && dst.to_u64() < nr {
-                            if cow_plain_ptr_field_ty(c, m, abi, frame, h, at, at.projections.len()) is Option.Some(lty) {
+                            if cow_plain_ptr_field_ty(c, m, abi, frame, h, at, at.projections.len(), lead_table) is Option.Some(lty) {
                                 let dt = f.reg_types[dst.to_u64()]
                                 if lty == dt && cow_is_plain_scalar_or_bool(m, mut abi, dt) {
                                     hdr_defs.push(dst); handled = true
@@ -1236,7 +1637,7 @@ priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp
                     }
                     BirOp.LoadPlace { dst, place: at } => {
                         if !cow_defs_contains(hdr_defs, dst) && dst.to_u64() < nr {
-                            if cow_plain_ptr_field_ty(c, m, abi, frame, h, at, at.projections.len()) is Option.Some(lty) {
+                            if cow_plain_ptr_field_ty(c, m, abi, frame, h, at, at.projections.len(), lead_table) is Option.Some(lty) {
                                 let dt = f.reg_types[dst.to_u64()]
                                 if lty == dt && cow_is_plain_scalar_or_bool(m, mut abi, dt) {
                                     hdr_defs.push(dst); handled = true
@@ -1259,7 +1660,7 @@ priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp
                             if dt.to_u64() < m.types.len() && m.types[dt.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U64 } && !uses_reg_cell(m, mut abi, dt) {
                                 match source {
                                     BirBufRead.Place { place } => {
-                                        if cow_plain_ptr_field_ty(c, m, abi, frame, h, place, place.projections.len()) is Option.Some(bty) {
+                                        if cow_plain_ptr_field_ty(c, m, abi, frame, h, place, place.projections.len(), lead_table) is Option.Some(bty) {
                                             if bty.to_u64() < m.types.len() && m.types[bty.to_u64()] is BirTypeNode.Buf { .. } {
                                                 hdr_defs.push(dst); handled = true
                                             }
@@ -1323,11 +1724,11 @@ priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp
                 if inst.ownership is Option.None {
                     match op {
                         BirOp.BufSet { place, elem, bounds: set_bounds, taken, .. } => {
-                            if !taken && set_bounds is Bounds.Proved {
-                                if cow_try_add_candidate(c, m, abi, frame, h, result, f, ops, start, body_list, place, place.projections.len(), buf_never_static(c, place), cur.to_u32(), j, inst.origin, exposed) is Option.Some(cb) {
+                            if !taken && set_bounds is Bounds.Proved && cow_place_bounds_proved(place) {
+                                if cow_try_add_candidate(c, m, abi, frame, h, result, f, ops, start, body_list, place, place.projections.len(), buf_never_static(c, place), cur.to_u32(), j, inst.origin, exposed, lead_table) is Option.Some(cb) {
                                     cow_push_hoist_cand(mut cands, cb)
                                 }
-                                if cow_place_bounds_proved(place) && !cow_place_has_deref(place)
+                                if !cow_place_has_deref(place)
                                     && !cow_own_inst_has_owning_kill(m, mut abi, c, own_inst)
                                     && cow_ty_non_owning(m, mut abi, f, elem) {
                                     handled_prefix = true
@@ -1339,9 +1740,9 @@ priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp
                             }
                         }
                         BirOp.StorePlace { place, src } => {
-                            let pi = cow_first_proved_index(place)
+                            let pi = cow_target_buf_index(place, true)
                             if pi is Option.Some(pidx) {
-                                if cow_try_add_candidate(c, m, abi, frame, h, result, f, ops, start, body_list, place, pidx, buf_never_static_at(c, place, pidx), cur.to_u32(), j, inst.origin, exposed) is Option.Some(cb) {
+                                if cow_try_add_candidate(c, m, abi, frame, h, result, f, ops, start, body_list, place, pidx, buf_never_static_at(c, place, pidx), cur.to_u32(), j, inst.origin, exposed, lead_table) is Option.Some(cb) {
                                     cow_push_hoist_cand(mut cands, cb)
                                 }
                                 if cow_place_bounds_proved(place) && !cow_place_has_deref(place)
@@ -1364,9 +1765,9 @@ priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp
                         Option.Some(own) => match own {
                             OwnershipOp.Fill { access, src } | OwnershipOp.Replace { access, src } => {
                                 if access is BirMem.Root { at } {
-                                    let pi = cow_first_proved_index(at)
+                                    let pi = cow_target_buf_index(at, true)
                                     if pi is Option.Some(pidx) {
-                                        if cow_try_add_candidate(c, m, abi, frame, h, result, f, ops, start, body_list, at, pidx, buf_never_static_at(c, at, pidx), cur.to_u32(), j, inst.origin, exposed) is Option.Some(cb) {
+                                        if cow_try_add_candidate(c, m, abi, frame, h, result, f, ops, start, body_list, at, pidx, buf_never_static_at(c, at, pidx), cur.to_u32(), j, inst.origin, exposed, lead_table) is Option.Some(cb) {
                                             cow_push_hoist_cand(mut cands, cb)
                                         }
                                         if cow_place_bounds_proved(at) && !cow_place_has_deref(at)
@@ -1405,7 +1806,47 @@ priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp
                 _ => break,
             }
         }
-        if cands.len() == 0u64 { continue }
+        if cands.len() == 0u64 {
+            if fast_fn_ok {
+                if use_blk.len() == 0u64 { use_blk = cow_build_reg_use_blk(c, ops, start) }
+                if cow_try_plan_fast_loop(
+                    c, m, mut abi, frame, f, ops, start, lifetimes, nowrap_adds, h_counts,
+                    body_mark, h_gen, body_list, h, exit_bb, enter_on_true, cond,
+                    exposed, lead_table, use_blk, allow_fast_alias,
+                ) is Option.Some(fh) {
+                    result.push(move fh)
+                }
+            }
+            continue
+        }
+        // Reject leading-indexed header places whose (root, lead_idx) isn't bounds-guarded by a
+        // candidate in `cands` (otherwise `cow_hdr_` could dereference an unchecked outer index).
+        let hdr_leads_ok = true
+        for j in 0..hinsts.len() {
+            let inst = hinsts[j]
+            let op = ops[h_start + j]
+            let h_pair: Option<(u32, CowLeadIdx)> = match inst.ownership {
+                .Some(.Read { access: .Root(at), .. }) | .Some(.Copy { access: .Root(at), .. }) =>
+                    if at.projections.len() > 0u64 && at.projections[0] is BirProj.Index { index, .. } {
+                        .Some((at.root, cow_lookup_lead_idx(lead_table, index)))
+                    } else { .None }
+                .None => match op {
+                    .LoadPlace { place, .. } | .BufLen { source: .Place(place), .. } =>
+                        if place.projections.len() > 0u64 && place.projections[0] is BirProj.Index { index, .. } {
+                            .Some((place.root, cow_lookup_lead_idx(lead_table, index)))
+                        } else { .None }
+                    _ => .None
+                }
+                _ => .None
+            }
+            if h_pair is .Some((hr, hl)) {
+                let covered = for cb in cands {
+                    if cb.key.root == hr && cb.key.lead_idx == hl { break true }
+                } else { false }
+                if !covered { hdr_leads_ok = false; break }
+            }
+        }
+        if !hdr_leads_ok { continue }
         if use_blk.len() == 0u64 { use_blk = cow_build_reg_use_blk(c, ops, start) }
         let defs_unused = for di in 0..hdr_defs.len() {
             let r = hdr_defs[di].to_u64()
@@ -1432,12 +1873,16 @@ priv fn plan_cow_hoists(c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp
     if result.len() <= 1u64 { return result }
     let filtered: Vec<CowHoist> = Vec.new()
     for i in 0..result.len() {
+        if result[i].fast_loop is Option.Some {
+            filtered.push(result[i].clone())
+            continue
+        }
         let kept: Vec<CowHoistBuf> = []
         let all_i: Vec<CowHoistBuf> = [result[i].buf]
         for eb in result[i].extra_bufs { all_i.push(eb) }
         for binfo in all_i {
             let nested = for j in 0..result.len() {
-                if j != i && result[j].body.contains(result[i].header) && cow_hoist_has_key(result[j], binfo.key) {
+                if j != i && result[j].fast_loop is Option.None && result[j].body.contains(result[i].header) && cow_hoist_has_key(result[j], binfo.key) {
                     break true
                 }
             } else { false }
@@ -1571,6 +2016,567 @@ priv fn cow_slot_kind_local_or_temp(f: BirFunction, root: u32) -> bool {
     k is BirSlotKind.Local || k is BirSlotKind.Temp
 }
 
+priv fn cow_whole_slot_load(inst: BirInst, op: BirOp) -> Option<(u32, u32)> {
+    match inst.ownership {
+        .Some(.Read { dst, access: .Root(at), .. }) | .Some(.Copy { dst, access: .Root(at) }) =>
+            if at.projections.is_empty() { .Some((dst, at.root)) } else { .None }
+        .None => match op {
+            .LoadPlace { dst, place } =>
+                if place.projections.is_empty() { .Some((dst, place.root)) } else { .None }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn cow_whole_slot_store(inst: BirInst, op: BirOp) -> Option<(u32, u32)> {
+    match inst.ownership {
+        .Some(.Fill { access: .Root(at), src }) | .Some(.Replace { access: .Root(at), src }) =>
+            if at.projections.is_empty() { .Some((at.root, operand_reg(src))) } else { .None }
+        .None => match op {
+            .StorePlace { place, src } =>
+                if place.projections.is_empty() { .Some((place.root, src)) } else { .None }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Resolves a register defined inside block `b` (following up to 4 copy hops) to its defining
+/// instruction index `j` in block `b`, or `None`.
+priv fn cow_find_def_in_block(f: BirFunction, ops: Vec<BirOp>, b_start: u64, b: u64, reg: u32) -> Option<u64> {
+    let insts = f.blocks[b].insts
+    let cur = reg
+    for _hop in 0u64..5u64 {
+        let found: Option<u64> = .None
+        for j in 0u64..insts.len() {
+            let inst = insts[j]
+            let op = ops[b_start + j]
+            let is_def = match inst.ownership {
+                .Some(.CopyReg { dst, src }) => if dst == cur { cur = operand_reg(src); found = .Some(std.u64.MAX); break } else { false }
+                .Some(_) => {
+                    let (od0, od1) = BirIds.local_defs(inst.ownership)
+                    (od0 is .Some(r) && r == cur) || (od1 is .Some(r) && r == cur)
+                }
+                .None => match op {
+                    .Copy { dst, src } => if dst == cur { cur = src; found = .Some(std.u64.MAX); break } else { false }
+                    _ => {
+                        let (d0, d1) = op_defs(op)
+                        (d0 is .Some(r) && r == cur) || (d1 is .Some(r) && r == cur)
+                    }
+                }
+            }
+            if is_def { found = .Some(j); break }
+        }
+        match found {
+            .Some(v) if v == std.u64.MAX => (),
+            .Some(j) => return .Some(j),
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+priv fn cow_is_u64_const1_in_block(f: BirFunction, ops: Vec<BirOp>, b_start: u64, b: u64, reg: u32) -> bool {
+    let .Some(j) = cow_find_def_in_block(f, ops, b_start, b, reg) else { return false }
+    let inst = f.blocks[b].insts[j]
+    inst.ownership is .None && match ops[b_start + j] {
+        .Const { value: .Scalar { scalar: .U64, bits }, .. } => bits == 1u64,
+        _ => false,
+    }
+}
+
+priv fn cow_reg_loaded_from_slot_in_block(f: BirFunction, ops: Vec<BirOp>, b_start: u64, b: u64, reg: u32) -> Option<u32> {
+    let .Some(j) = cow_find_def_in_block(f, ops, b_start, b, reg) else { return .None }
+    match cow_whole_slot_load(f.blocks[b].insts[j], ops[b_start + j]) {
+        .Some((_, s)) => .Some(s),
+        .None => .None,
+    }
+}
+
+priv fn cow_reg_is_add1_of_aliases(f: BirFunction, ops: Vec<BirOp>, b_start: u64, b: u64, reg: u32, nowrap_adds: buf<u64>, aliases: Vec<u32>) -> bool {
+    let .Some(j) = cow_find_def_in_block(f, ops, b_start, b, reg) else { return false }
+    let inst = f.blocks[b].insts[j]
+    if !(inst.ownership is .None) { return false }
+    let flat = b_start + j
+    match ops[flat] {
+        .Binary { dst, op: bo, lhs, rhs, .. } => {
+            let add_ok = (bo is BirBinOp.IntAddWrap | BirBinOp.IntAddNoWrap)
+                || (bo is BirBinOp.IntAddChecked && is_nowrap_add(nowrap_adds, dst))
+            if !add_ok { return false }
+            let l_ok = cow_reg_loaded_from_slot_in_block(f, ops, b_start, b, lhs) is .Some(ls) && aliases.contains(ls)
+                && cow_is_u64_const1_in_block(f, ops, b_start, b, rhs)
+            let r_ok = cow_reg_loaded_from_slot_in_block(f, ops, b_start, b, rhs) is .Some(rs) && aliases.contains(rs)
+                && cow_is_u64_const1_in_block(f, ops, b_start, b, lhs)
+            l_ok || r_ok
+        }
+        _ => false,
+    }
+}
+
+priv fn cow_fast_push_buf(mut xs: Vec<CowHoistBuf>, cb: CowHoistBuf) {
+    for x in xs {
+        if cow_key_eq(x.key, cb.key) { return }
+    }
+    xs.push(cb)
+}
+
+priv fn cow_fast_intern_key(mut keys: Vec<CowBufKey>, k: CowBufKey) -> u64 {
+    for i in 0u64..keys.len() {
+        if cow_key_eq(keys[i], k) { return i }
+    }
+    let idx = keys.len()
+    keys.push(k)
+    idx
+}
+
+/// Plans preheader-guarded counted-loop bounds + CoW versioning with scoped `noalias` for small,
+/// single-entry, call-free, innermost `for i in 0..lim` / `while i < lim` loops whose checked
+/// buffer writes cannot be speculatively hoisted by the proved-bounds path.
+priv fn cow_try_plan_fast_loop(
+    c: FnCtx,
+    m: BirModule,
+    mut abi: AbiMemo,
+    frame: ValueFrame,
+    f: BirFunction,
+    ops: Vec<BirOp>,
+    start: buf<u64>,
+    lifetimes: Vec<LifetimeMark>,
+    nowrap_adds: buf<u64>,
+    h_counts: buf<u64>,
+    body_mark: StampBuf,
+    h_gen: u32,
+    body_list: Vec<u64>,
+    h: u64,
+    exit_bb: u64,
+    enter_on_true: bool,
+    cond: u32,
+    exposed: buf<bool>,
+    lead_table: view Vec<CowLeadIdx>,
+    use_blk: buf<u32>,
+    allow_fast_alias: bool,
+) -> Option<CowHoist> {
+    if body_list.len() > COW_FAST_MAX_BLOCKS { return .None }
+    let nb = f.blocks.len()
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    let total_ops: u64 = 0u64
+    for bu in body_list {
+        if bu != h && h_counts.get(bu) != h_counts.get(bu + 1u64) { return .None }
+        if c.ownership.blocks[bu].dead_on_entry.len() != 0u64 { return .None }
+        let bl = f.blocks[bu]
+        if c.ownership.blocks[bu].insts.len() != bl.insts.len() { return .None }
+        total_ops += bl.insts.len()
+        if total_ops > COW_FAST_MAX_OPS { return .None }
+        let b_s = start.get(bu)
+        let b_e = b_s + bl.insts.len()
+        for lm in lifetimes {
+            if lm.inst >= b_s && lm.inst < b_e { return .None }
+        }
+        match bl.term {
+            BirTerminator.Jump { target } => {
+                if target.to_u64() >= nb || body_mark.get(target.to_u64()) != h_gen { return .None }
+            }
+            BirTerminator.Branch { then_bb, else_bb, .. } => {
+                let tb = then_bb.to_u64()
+                let eb = else_bb.to_u64()
+                if tb >= nb || eb >= nb { return .None }
+                if bu == h {
+                    let ok = if enter_on_true { body_mark.get(tb) == h_gen && eb == exit_bb } else { body_mark.get(eb) == h_gen && tb == exit_bb }
+                    if !ok { return .None }
+                } else if body_mark.get(tb) != h_gen || body_mark.get(eb) != h_gen {
+                    return .None
+                }
+            }
+            _ => return .None,
+        }
+        // Every register defined inside the loop must stay inside the loop and avoid `%areg_` defs.
+        for j in 0u64..bl.insts.len() {
+            let inst = bl.insts[j]
+            let op = ops[b_s + j]
+            if op is BirOp.ExtractEnumField { .. } { return .None }
+            let (d0, d1) = op_defs(op)
+            let (od0, od1) = BirIds.local_defs(inst.ownership)
+            let check_regs: [Option<u32>; 4] = [d0, d1, od0, od1]
+            for or in check_regs {
+                if or is .Some(r) {
+                    let ru = r.to_u64()
+                    if ru >= nr || ru >= use_blk.len() || ru >= frame.homes.len() { return .None }
+                    let ub = use_blk.get(ru)
+                    if ub != COW_REG_NONE && (ub == COW_REG_MULTI || body_mark.get(ub.to_u64()) != h_gen) {
+                        return .None
+                    }
+                    if frame.homes[ru] is .BorrowedPtr | .DestField | .DestBuf | .DestSret { return .None }
+                }
+            }
+        }
+    }
+
+    // 1. Parse header condition: `iv < lim` (unsigned U64 Lt).
+    let h_start = start.get(h)
+    let cmp_reg = cond
+    if !enter_on_true {
+        let .Some(nj) = cow_find_def_in_block(f, ops, h_start, h, cond) else { return .None }
+        if !(f.blocks[h].insts[nj].ownership is .None) { return .None }
+        let BirOp.Unary { op: BirUnaryOp.BoolNot, src, .. } = ops[h_start + nj] else { return .None }
+        cmp_reg = src
+    }
+    let .Some(cj) = cow_find_def_in_block(f, ops, h_start, h, cmp_reg) else { return .None }
+    if !(f.blocks[h].insts[cj].ownership is .None) { return .None }
+    let BirOp.Binary { operand_ty, op: BirBinOp.Lt, lhs: cmp_lhs, rhs: cmp_rhs, .. } = ops[h_start + cj] else { return .None }
+    if operand_ty.to_u64() >= m.types.len() || !(m.types[operand_ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U64 }) {
+        return .None
+    }
+    let .Some(iv_slot) = cow_reg_loaded_from_slot_in_block(f, ops, h_start, h, cmp_lhs) else { return .None }
+    if !cow_slot_is_plain_scalar_local(f, m, exposed, iv_slot) { return .None }
+    if !(frame.slots[iv_slot.to_u64()] is SlotStorage.Ptr { .. }) { return .None }
+
+    let .Some(rj) = cow_find_def_in_block(f, ops, h_start, h, cmp_rhs) else { return .None }
+    let r_inst = f.blocks[h].insts[rj]
+    let r_op = ops[h_start + rj]
+    let lim_opt: Option<CowFastLoopLim> = match cow_whole_slot_load(r_inst, r_op) {
+        .Some((_, ls)) => {
+            let lsu = ls.to_u64()
+            if ls != iv_slot && lsu < ns && lsu < exposed.len() && !exposed.get(lsu)
+                && cow_slot_eligible(f, ls) && (frame.slots[lsu] is SlotStorage.Ptr { .. })
+                && f.slots[lsu].ty.to_u64() < m.types.len()
+                && (m.types[f.slots[lsu].ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U64 }) {
+                .Some(CowFastLoopLim.Slot { slot: ls })
+            } else { .None }
+        }
+        .None => if r_inst.ownership is .None {
+            match r_op {
+                .Const { value: .Scalar { scalar: .U64, bits }, .. } => .Some(CowFastLoopLim.Const { value: bits })
+                .BufLen { source: .Place(lp), .. } => {
+                    let .Some(lk) = cow_key_from_place(lp, lp.projections.len(), lead_table) else { return .None }
+                    let .Some(lbty) = cow_plain_ptr_field_ty(c, m, abi, frame, h, lp, lp.projections.len(), lead_table) else { return .None }
+                    if lbty.to_u64() < m.types.len() && (m.types[lbty.to_u64()] is BirTypeNode.Buf { .. })
+                        && cow_buf_invariant_in_loop(c, m, abi, frame, f, ops, start, body_list, lk, exposed, lead_table) {
+                        .Some(CowFastLoopLim.BufLen { key: lk, buf_ty: lbty })
+                    } else { .None }
+                }
+                _ => .None
+            }
+        } else { .None }
+    }
+    let .Some(lim) = lim_opt else { return .None }
+
+    // 2. Count writes per plain scalar slot in body_list and validate `lim` invariance + `iv += 1`.
+    let write_cnt = std.buf.filled<u32>(ns, 0u32)
+    let write_blk = std.buf.filled<u64>(ns, 0u64)
+    let write_j = std.buf.filled<u64>(ns, 0u64)
+    let write_src = std.buf.filled<u32>(ns, 0u32)
+    for bu in body_list {
+        let base = start.get(bu)
+        let insts = f.blocks[bu].insts
+        for j in 0u64..insts.len() {
+            if cow_whole_slot_store(insts[j], ops[base + j]) is .Some((ws, wsrc)) {
+                let wsu = ws.to_u64()
+                if wsu < ns {
+                    let wc = write_cnt.get(wsu)
+                    write_cnt.set(wsu, wc + 1u32)
+                    write_blk.set(wsu, bu)
+                    write_j.set(wsu, j)
+                    write_src.set(wsu, wsrc)
+                }
+            }
+        }
+    }
+    if lim is CowFastLoopLim.Slot { slot: ls } && write_cnt.get(ls.to_u64()) != 0u32 { return .None }
+    if write_cnt.get(iv_slot.to_u64()) != 1u32 { return .None }
+    let iv_w_blk = write_blk.get(iv_slot.to_u64())
+    let iv_w_j = write_j.get(iv_slot.to_u64())
+    let iv_w_src = write_src.get(iv_slot.to_u64())
+    // Require `iv_slot`'s sole update block to jump straight back to header `h` (latch).
+    match f.blocks[iv_w_blk].term {
+        BirTerminator.Jump { target } if target.to_u64() == h => (),
+        _ => return .None,
+    }
+    // Discover `iv` copy-chain slots (e.g. `slot_13 -> slot_16 -> slot_15` in `for i in 0..n`).
+    let iv_aliases: Vec<u32> = [iv_slot]
+    for _pass in 0u64..4u64 {
+        let added = false
+        for si in 0u64..ns {
+            let s = si.to_u32()
+            if s == iv_slot || write_cnt.get(si) != 1u32 || iv_aliases.contains(s) { continue }
+            if !cow_slot_is_plain_scalar_local(f, m, exposed, s) { continue }
+            let st = f.slots[si].ty.to_u64()
+            if st >= m.types.len() || !(m.types[st] is BirTypeNode.Scalar { scalar: BirScalar.U64 }) { continue }
+            let sb = write_blk.get(si)
+            let sj = write_j.get(si)
+            if sb == iv_w_blk && sj >= iv_w_j { continue }
+            if cow_reg_loaded_from_slot_in_block(f, ops, start.get(sb), sb, write_src.get(si)) is .Some(src_s) {
+                if iv_aliases.contains(src_s) {
+                    iv_aliases.push(s)
+                    added = true
+                }
+            }
+        }
+        if !added { break }
+    }
+    // Check `iv_slot` receives `iv + 1` directly or via a single-write `iv_next` temp slot.
+    let iv_step_ok = cow_reg_is_add1_of_aliases(f, ops, start.get(iv_w_blk), iv_w_blk, iv_w_src, nowrap_adds, iv_aliases)
+    if !iv_step_ok {
+        if cow_reg_loaded_from_slot_in_block(f, ops, start.get(iv_w_blk), iv_w_blk, iv_w_src) is .Some(nslot) {
+            let nsu = nslot.to_u64()
+            if nslot != iv_slot && write_cnt.get(nsu) == 1u32 && cow_slot_is_plain_scalar_local(f, m, exposed, nslot) {
+                let nb_w = write_blk.get(nsu)
+                let nj_w = write_j.get(nsu)
+                if !(nb_w == iv_w_blk && nj_w >= iv_w_j) {
+                    iv_step_ok = cow_reg_is_add1_of_aliases(f, ops, start.get(nb_w), nb_w, write_src.get(nsu), nowrap_adds, iv_aliases)
+                }
+            }
+        }
+    }
+    if !iv_step_ok { return .None }
+
+    // 3. Validate every body instruction & collect checked/written buffers and alias accesses.
+    let checked_bufs: Vec<CowHoistBuf> = Vec.new()
+    let written_bufs: Vec<CowHoistBuf> = Vec.new()
+    let written_keys: Vec<CowBufKey> = Vec.new()
+    let read_keys: Vec<CowBufKey> = Vec.new()
+    let raw_flats: Vec<u64> = Vec.new()
+    let raw_keys: Vec<CowBufKey> = Vec.new()
+    let raw_writes: Vec<bool> = Vec.new()
+    let any_non_never_static_write = false
+    for bu in body_list {
+        if bu == h { continue }
+        let base = start.get(bu)
+        let insts = f.blocks[bu].insts
+        for j in 0u64..insts.len() {
+            let inst = insts[j]
+            let flat = base + j
+            let op = ops[flat]
+            let own_inst = c.ownership.blocks[bu].insts[j]
+            if cow_own_inst_has_owning_kill(m, mut abi, c, own_inst) { return .None }
+            let handled = false
+            if inst.ownership is .None {
+                match op {
+                    .BufGet { dst, source: .Place(place), index, bounds, take: false } => {
+                        if bu == iv_w_blk && j >= iv_w_j { return .None }
+                        let .Some(idx_s) = cow_reg_loaded_from_slot_in_block(f, ops, base, bu, index) else { return .None }
+                        if !iv_aliases.contains(idx_s) { return .None }
+                        if !cow_ty_non_owning(m, mut abi, f, dst) { return .None }
+                        let upto = place.projections.len()
+                        let .Some(k) = cow_key_from_place(place, upto, lead_table) else { return .None }
+                        let .Some(bty) = cow_plain_ptr_field_ty(c, m, abi, frame, h, place, upto, lead_table) else { return .None }
+                        if bty.to_u64() >= m.types.len() || !(m.types[bty.to_u64()] is BirTypeNode.Buf { .. }) { return .None }
+                        if !cow_slot_eligible(f, k.root) || !cow_buf_invariant_in_loop(c, m, abi, frame, f, ops, start, body_list, k, exposed, lead_table) { return .None }
+                        if !(bounds is Bounds.Proved) {
+                            cow_fast_push_buf(mut checked_bufs, CowHoistBuf { key: k, buf_ty: bty, site_block: bu.to_u32(), site_index: j, site_origin: inst.origin })
+                        }
+                        let _ = cow_fast_intern_key(mut read_keys, k)
+                        let dt = f.reg_types[dst.to_u64()]
+                        if !uses_reg_cell(m, mut abi, dt) && type_size_align(m, mut abi, dt).size != 0u64 {
+                            raw_flats.push(flat); raw_keys.push(k); raw_writes.push(false)
+                        }
+                        handled = true
+                    }
+                    .BufSet { place, index, elem, bounds, taken: false } => {
+                        if bu == iv_w_blk && j >= iv_w_j { return .None }
+                        let .Some(idx_s) = cow_reg_loaded_from_slot_in_block(f, ops, base, bu, index) else { return .None }
+                        if !iv_aliases.contains(idx_s) { return .None }
+                        if !cow_ty_non_owning(m, mut abi, f, elem) { return .None }
+                        let upto = place.projections.len()
+                        let .Some(k) = cow_key_from_place(place, upto, lead_table) else { return .None }
+                        let .Some(bty) = cow_plain_ptr_field_ty(c, m, abi, frame, h, place, upto, lead_table) else { return .None }
+                        if bty.to_u64() >= m.types.len() || !(m.types[bty.to_u64()] is BirTypeNode.Buf { .. }) { return .None }
+                        if !cow_slot_eligible(f, k.root) || !cow_buf_invariant_in_loop(c, m, abi, frame, f, ops, start, body_list, k, exposed, lead_table) { return .None }
+                        let hb = CowHoistBuf { key: k, buf_ty: bty, site_block: bu.to_u32(), site_index: j, site_origin: inst.origin }
+                        if !(bounds is Bounds.Proved) { cow_fast_push_buf(mut checked_bufs, hb) }
+                        if !buf_never_static(c, place) {
+                            any_non_never_static_write = true
+                            cow_fast_push_buf(mut written_bufs, hb)
+                        }
+                        let _ = cow_fast_intern_key(mut written_keys, k)
+                        let et = f.reg_types[elem.to_u64()]
+                        if !uses_reg_cell(m, mut abi, et) && type_size_align(m, mut abi, et).size != 0u64 {
+                            raw_flats.push(flat); raw_keys.push(k); raw_writes.push(true)
+                        }
+                        handled = true
+                    }
+                    .StorePlace { place, src } => {
+                        if cow_dead_local_store_ok(m, mut abi, c, f, place, own_inst, exposed) {
+                            handled = true
+                        } else if cow_target_buf_index(place, false) is .Some(bidx) {
+                            if bu == iv_w_blk && j >= iv_w_j { return .None }
+                            let BirProj.Index { index, bounds, .. } = place.projections[bidx] else { return .None }
+                            let .Some(idx_s) = cow_reg_loaded_from_slot_in_block(f, ops, base, bu, index) else { return .None }
+                            if !iv_aliases.contains(idx_s) || !cow_ty_non_owning(m, mut abi, f, src) { return .None }
+                            for ti in (bidx + 1u64)..place.projections.len() {
+                                if !(place.projections[ti] is BirProj.Field { .. }) { return .None }
+                            }
+                            let .Some(k) = cow_key_from_place(place, bidx, lead_table) else { return .None }
+                            let .Some(bty) = cow_plain_ptr_field_ty(c, m, abi, frame, h, place, bidx, lead_table) else { return .None }
+                            if bty.to_u64() >= m.types.len() || !(m.types[bty.to_u64()] is BirTypeNode.Buf { .. }) { return .None }
+                            if !cow_slot_eligible(f, k.root) || !cow_buf_invariant_in_loop(c, m, abi, frame, f, ops, start, body_list, k, exposed, lead_table) { return .None }
+                            let hb = CowHoistBuf { key: k, buf_ty: bty, site_block: bu.to_u32(), site_index: j, site_origin: inst.origin }
+                            if !(bounds is Bounds.Proved) { cow_fast_push_buf(mut checked_bufs, hb) }
+                            if !buf_never_static_at(c, place, bidx) {
+                                any_non_never_static_write = true
+                                cow_fast_push_buf(mut written_bufs, hb)
+                            }
+                            let _ = cow_fast_intern_key(mut written_keys, k)
+                            let st = f.reg_types[src.to_u64()]
+                            if !uses_reg_cell(m, mut abi, st) && type_size_align(m, mut abi, st).size != 0u64 {
+                                raw_flats.push(flat); raw_keys.push(k); raw_writes.push(true)
+                            }
+                            handled = true
+                        } else {
+                            return .None
+                        }
+                    }
+                    .LoadPlace { dst, place } => {
+                        if place.projections.is_empty() && cow_ty_non_owning(m, mut abi, f, dst) {
+                            handled = true
+                        } else if cow_target_buf_index(place, false) is .Some(bidx) {
+                            if bu == iv_w_blk && j >= iv_w_j { return .None }
+                            let BirProj.Index { index, bounds, .. } = place.projections[bidx] else { return .None }
+                            let .Some(idx_s) = cow_reg_loaded_from_slot_in_block(f, ops, base, bu, index) else { return .None }
+                            if !iv_aliases.contains(idx_s) || !cow_ty_non_owning(m, mut abi, f, dst) { return .None }
+                            for ti in (bidx + 1u64)..place.projections.len() {
+                                if !(place.projections[ti] is BirProj.Field { .. }) { return .None }
+                            }
+                            let .Some(k) = cow_key_from_place(place, bidx, lead_table) else { return .None }
+                            let .Some(bty) = cow_plain_ptr_field_ty(c, m, abi, frame, h, place, bidx, lead_table) else { return .None }
+                            if bty.to_u64() >= m.types.len() || !(m.types[bty.to_u64()] is BirTypeNode.Buf { .. }) { return .None }
+                            if !cow_slot_eligible(f, k.root) || !cow_buf_invariant_in_loop(c, m, abi, frame, f, ops, start, body_list, k, exposed, lead_table) { return .None }
+                            if !(bounds is Bounds.Proved) {
+                                cow_fast_push_buf(mut checked_bufs, CowHoistBuf { key: k, buf_ty: bty, site_block: bu.to_u32(), site_index: j, site_origin: inst.origin })
+                            }
+                            let _ = cow_fast_intern_key(mut read_keys, k)
+                            let dt = f.reg_types[dst.to_u64()]
+                            if !uses_reg_cell(m, mut abi, dt) && type_size_align(m, mut abi, dt).size != 0u64 {
+                                raw_flats.push(flat); raw_keys.push(k); raw_writes.push(false)
+                            }
+                            handled = true
+                        }
+                    }
+                    _ => ()
+                }
+            } else {
+                match inst.ownership {
+                    .Some(.Fill { access: .Root(at), src }) | .Some(.Replace { access: .Root(at), src }) => {
+                        if cow_dead_local_store_ok(m, mut abi, c, f, at, own_inst, exposed) {
+                            handled = true
+                        } else if cow_target_buf_index(at, false) is .Some(bidx) {
+                            if bu == iv_w_blk && j >= iv_w_j { return .None }
+                            let BirProj.Index { index, bounds, .. } = at.projections[bidx] else { return .None }
+                            let .Some(idx_s) = cow_reg_loaded_from_slot_in_block(f, ops, base, bu, index) else { return .None }
+                            let sr = operand_reg(src)
+                            if !iv_aliases.contains(idx_s) || !cow_ty_non_owning(m, mut abi, f, sr) { return .None }
+                            for ti in (bidx + 1u64)..at.projections.len() {
+                                if !(at.projections[ti] is BirProj.Field { .. }) { return .None }
+                            }
+                            let .Some(k) = cow_key_from_place(at, bidx, lead_table) else { return .None }
+                            let .Some(bty) = cow_plain_ptr_field_ty(c, m, abi, frame, h, at, bidx, lead_table) else { return .None }
+                            if bty.to_u64() >= m.types.len() || !(m.types[bty.to_u64()] is BirTypeNode.Buf { .. }) { return .None }
+                            if !cow_slot_eligible(f, k.root) || !cow_buf_invariant_in_loop(c, m, abi, frame, f, ops, start, body_list, k, exposed, lead_table) { return .None }
+                            let hb = CowHoistBuf { key: k, buf_ty: bty, site_block: bu.to_u32(), site_index: j, site_origin: inst.origin }
+                            if !(bounds is Bounds.Proved) { cow_fast_push_buf(mut checked_bufs, hb) }
+                            if !buf_never_static_at(c, at, bidx) {
+                                any_non_never_static_write = true
+                                cow_fast_push_buf(mut written_bufs, hb)
+                            }
+                            let _ = cow_fast_intern_key(mut written_keys, k)
+                            let st = f.reg_types[sr.to_u64()]
+                            if !uses_reg_cell(m, mut abi, st) && type_size_align(m, mut abi, st).size != 0u64 {
+                                raw_flats.push(flat); raw_keys.push(k); raw_writes.push(true)
+                            }
+                            handled = true
+                        } else {
+                            return .None
+                        }
+                    }
+                    .Some(.Read { dst, access: .Root(at), .. }) | .Some(.Copy { dst, access: .Root(at) }) => {
+                        if at.projections.is_empty() && (cow_reg_is_borrow_home(frame.homes, dst) || cow_ty_non_owning(m, mut abi, f, dst)) {
+                            handled = true
+                        } else if cow_reg_is_borrow_home(frame.homes, dst) && cow_place_bounds_proved(at) {
+                            handled = true
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            if !handled && !cow_inst_trap_and_effect_free(m, mut abi, c, inst, op, own_inst, nowrap_adds, frame.homes) {
+                return .None
+            }
+        }
+    }
+    if !any_non_never_static_write || written_bufs.len() == 0u64 || written_keys.len() > COW_MAX_HOIST_BUFS {
+        return .None
+    }
+    if checked_bufs.len() > 16u64 { return .None }
+
+    // 4. Build ordered key table (writers first, then read-only) and check scoped-noalias safety.
+    let all_keys: Vec<CowBufKey> = Vec.with_capacity(written_keys.len() + read_keys.len())
+    for wk in written_keys { all_keys.push(wk) }
+    let written_count = all_keys.len()
+    for rk in read_keys {
+        let _ = cow_fast_intern_key(mut all_keys, rk)
+    }
+    let alias_ok = allow_fast_alias && written_count > 0u64 && all_keys.len() > 0u64
+    if alias_ok {
+        let k0 = all_keys[0]
+        for ki in 1u64..all_keys.len() {
+            if all_keys[ki].root != k0.root || all_keys[ki].lead_idx != k0.lead_idx {
+                alias_ok = false
+                break
+            }
+        }
+        if alias_ok {
+            let rty = f.slots[k0.root.to_u64()].ty
+            let check_ty = if k0.lead_idx is CowLeadIdx.None {
+                rty
+            } else {
+                match m.types[rty.to_u64()] {
+                    BirTypeNode.Slice { elem } | BirTypeNode.Array { elem, .. } | BirTypeNode.Buf { elem } => elem,
+                    _ => { alias_ok = false; rty }
+                }
+            }
+            if alias_ok && interior_mut(m, mut abi, check_ty) { alias_ok = false }
+        }
+    }
+    let accesses: Vec<CowFastAccess> = Vec.with_capacity(raw_flats.len())
+    for ai in 0u64..raw_flats.len() {
+        let kidx = cow_fast_intern_key(mut all_keys, raw_keys[ai])
+        accesses.push(CowFastAccess { flat: raw_flats[ai], key_idx: kidx, is_write: raw_writes[ai] })
+    }
+    accesses.sort_by(|a: CowFastAccess, b: CowFastAccess| -> Ordering { a.flat.cmp(b.flat) })
+
+    let body_u32: Vec<u32> = Vec.with_capacity(body_list.len())
+    body_u32.push(h.to_u32())
+    let rest: Vec<u32> = Vec.with_capacity(body_list.len())
+    for bv in body_list {
+        if bv != h { rest.push(bv.to_u32()) }
+    }
+    rest.sort_by(|a: u32, b: u32| -> Ordering { a.cmp(b) })
+    for rv in rest { body_u32.push(rv) }
+
+    let cbuf = written_bufs[0]
+    let extras: Vec<CowHoistBuf> = []
+    for wi in 1u64..written_bufs.len() { extras.push(written_bufs[wi]) }
+    Option.Some(CowHoist {
+        header: h.to_u32(),
+        exit_bb: exit_bb.to_u32(),
+        enter_on_true,
+        cond,
+        body: body_u32,
+        buf: cbuf,
+        extra_bufs: extras,
+        fast_loop: Option.Some(CowFastLoop {
+            iv_slot,
+            lim,
+            checked_bufs,
+            written_bufs,
+            all_keys,
+            written_count,
+            accesses,
+            alias_ok,
+        }),
+    })
+}
+
 priv fn cow_plain_base(fe: FnEmitter, c: FnCtx, slot: u32) -> str fails { BodyGap } {
     let root = slot.to_u64()
     if root >= fe.frame.slots.len() { fail BodyGap { reason: "cow hoist slot lacks storage" } }
@@ -1581,9 +2587,113 @@ priv fn cow_plain_base(fe: FnEmitter, c: FnCtx, slot: u32) -> str fails { BodyGa
     }
 }
 
-priv fn cow_emit_key_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, key: CowBufKey) -> str fails { BodyGap } {
-    let ptr = cow_plain_base(fe, c, key.root)?
-    let cur = c.f.slots[key.root.to_u64()].ty
+priv struct CowLeadBase {
+    root: u32,
+    lead_idx: CowLeadIdx,
+    elem_ptr: str,
+    elem_ty: u32,
+}
+
+priv fn cow_find_lead_base(bases: Vec<CowLeadBase>, root: u32, lead_idx: CowLeadIdx) -> Option<(str, u32)> {
+    for b in bases {
+        if b.root == root && b.lead_idx == lead_idx {
+            return .Some((b.elem_ptr.clone(), b.elem_ty))
+        }
+    }
+    .None
+}
+
+/// Emits a preheader bounds check `lead_idx < outer_len` branching to `oob_label` on out-of-bounds
+/// (preserving zero-trip safety with zero OOB dereferences) and returns `(elem_ptr, elem_ty)`.
+priv fn cow_emit_lead_check_and_base(
+    mut out: str,
+    mut fe: FnEmitter,
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    root: u32,
+    lead_idx: CowLeadIdx,
+    oob_label: str,
+    mut bases: Vec<CowLeadBase>,
+) -> (str, u32) fails { BodyGap } {
+    if cow_find_lead_base(bases, root, lead_idx) is .Some(pair) { return pair }
+    let ru = root.to_u64()
+    if ru >= c.f.slots.len() || ru >= fe.frame.slots.len() {
+        fail BodyGap { reason: "cow hoist leading root out of range" }
+    }
+    let ln = fresh_tmp(mut fe)
+    let idx_ssa: str = match lead_idx {
+        CowLeadIdx.Const { value } => ir_id("", value),
+        CowLeadIdx.Slot { slot: ks } => {
+            let kp = cow_plain_base(fe, c, ks)?
+            let dst = ir_id("%cp_lidx_", ln)
+            push_ir_load(mut out, fe, dst, "i64", kp, 8)
+            dst
+        }
+        CowLeadIdx.None => fail BodyGap { reason: "cow_emit_lead_check_and_base called with None lead_idx" },
+    }
+    let rty = c.f.slots[ru].ty
+    let w_cold = cold_branch_prof(ColdEdge.Then)
+    let ok_lbl = "cow_lok_$ln"
+    let (elem_ptr, elem_ty): (str, u32) = match m.types[rty.to_u64()] {
+        BirTypeNode.Slice { elem } => {
+            let (dp, olen): (str, str) = match fe.frame.slots[ru] {
+                SlotStorage.SsaSlice { ptr, len } => (ptr.clone(), len.clone()),
+                SlotStorage.Ptr { name } => {
+                    emit_slice_pair_load(mut out, fe, m, mut memo.abi, "csl", "cslv", ln, name, rty)
+                    ("%cslp_$ln", "%csll_$ln")
+                }
+                _ => fail BodyGap { reason: "cow hoist slice root lacks Ptr/SsaSlice storage" },
+            }
+            inst_ir3(mut out, fe, "  %cp_oob_~0 = icmp uge i64 ~1, ~2", ir_id("", ln), idx_ssa, olen)
+            out.push("  br i1 %cp_oob_"); out.push_u64(ln); out.push(", label %"); out.push(oob_label); out.push(", label %"); out.push(ok_lbl); out.push(w_cold); push_inst_end(mut out, fe)
+            push_ir_label(mut out, ok_lbl)
+            let ep = emit_index_gep(mut out, fe, "csl", ln, mem_ty(m, mut memo, elem), dp, idx_ssa)
+            (ep, elem)
+        }
+        BirTypeNode.Array { elem, len } => {
+            let base = cow_plain_base(fe, c, root)?
+            inst_ir3(mut out, fe, "  %cp_oob_~0 = icmp uge i64 ~1, ~2", ir_id("", ln), idx_ssa, ir_id("", len.to_u64()))
+            out.push("  br i1 %cp_oob_"); out.push_u64(ln); out.push(", label %"); out.push(oob_label); out.push(", label %"); out.push(ok_lbl); out.push(w_cold); push_inst_end(mut out, fe)
+            push_ir_label(mut out, ok_lbl)
+            let idx_val: str = if fe.ptr_width is .B32 {
+                emit_ir1(mut out, fe, "  %cgepi_a_~n = trunc i64 ~0 to i32\n", ln, idx_ssa)
+                ir_id("%cgepi_a_", ln)
+            } else { idx_ssa }
+            let ity = ptr_idx_ty(fe.ptr_width)
+            out.push("  %cgep_a_"); out.push_u64(ln); out.push(" = "); out.push(unsigned_gep_op(fe.ptr_width)); push_ty_fast(mut out, m, mut memo, rty); out.push(", ptr "); out.push(base); out.push(", "); out.push(ity); out.push(" 0, "); out.push(ity); out.push(" "); out.push(idx_val); push_inst_end(mut out, fe)
+            (ir_id("%cgep_a_", ln), elem)
+        }
+        BirTypeNode.Buf { elem } => {
+            let base = cow_plain_base(fe, c, root)?
+            let (dp, olen, _): (str, str, str) = buf_handle_load_ranged(mut out, fe, "cob$ln", base, "", false)
+            inst_ir3(mut out, fe, "  %cp_oob_~0 = icmp uge i64 ~1, ~2", ir_id("", ln), idx_ssa, olen)
+            out.push("  br i1 %cp_oob_"); out.push_u64(ln); out.push(", label %"); out.push(oob_label); out.push(", label %"); out.push(ok_lbl); out.push(w_cold); push_inst_end(mut out, fe)
+            push_ir_label(mut out, ok_lbl)
+            let ep = emit_index_gep(mut out, fe, "cob", ln, mem_ty(m, mut memo, elem), dp, idx_ssa)
+            (ep, elem)
+        }
+        _ => fail BodyGap { reason: "cow hoist leading index on non-indexable root" },
+    }
+    bases.push(CowLeadBase { root, lead_idx, elem_ptr: elem_ptr.clone(), elem_ty })
+    (elem_ptr, elem_ty)
+}
+
+priv fn cow_emit_key_ptr_cached(
+    mut out: str,
+    mut fe: FnEmitter,
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    key: CowBufKey,
+    oob_label: str,
+    mut bases: Vec<CowLeadBase>,
+) -> str fails { BodyGap } {
+    let (ptr, cur): (str, u32) = if key.lead_idx is CowLeadIdx.None {
+        (cow_plain_base(fe, c, key.root)?, c.f.slots[key.root.to_u64()].ty)
+    } else {
+        cow_emit_lead_check_and_base(mut out, mut fe, c, m, mut memo, key.root, key.lead_idx, oob_label, mut bases)?
+    }
     for i in 0..key.depth.to_u64() {
         let fi = cow_key_field(key, i).to_u64()
         let ft = match field_ty_at_in(m, memo.abi, cur, fi) {
@@ -1598,10 +2708,29 @@ priv fn cow_emit_key_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule
     ptr
 }
 
-priv fn cow_emit_place_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, upto: u64) -> (str, u32) fails { BodyGap } {
-    let ptr = cow_plain_base(fe, c, place.root)?
-    let cur = c.f.slots[place.root.to_u64()].ty
-    for i in 0..upto {
+priv fn cow_emit_place_ptr_cached(
+    mut out: str,
+    mut fe: FnEmitter,
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    place: BirPlace,
+    upto: u64,
+    lead_table: view Vec<CowLeadIdx>,
+    bases: Vec<CowLeadBase>,
+) -> (str, u32) fails { BodyGap } {
+    let start_i: u64 = 0u64
+    let (ptr, cur): (str, u32) = if upto > 0u64 && place.projections[0] is BirProj.Index { index, .. } {
+        let lead = cow_lookup_lead_idx(lead_table, index)
+        let .Some(pair) = cow_find_lead_base(bases, place.root, lead) else {
+            fail BodyGap { reason: "cow hoist header leading base missing" }
+        }
+        start_i = 1u64
+        pair
+    } else {
+        (cow_plain_base(fe, c, place.root)?, c.f.slots[place.root.to_u64()].ty)
+    }
+    for i in start_i..upto {
         match place.projections[i] {
             BirProj.Field { field_idx, field_ty } => {
                 let n = fresh_tmp(mut fe)
@@ -1647,6 +2776,8 @@ priv fn push_cow_hoist_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bi
     let nbufs = all_bufs.len()
     let n = fresh_tmp(mut fe)
     let w_cold = cold_branch_prof(ColdEdge.Then)
+    let oob_lbl: str = "bb_${header.to_u64()}"
+    let lead_bases: Vec<CowLeadBase> = Vec.new()
 
     push_ir_label_id(mut out, "cow_pre_", header.to_u64())
     let ptrs: Vec<str> = Vec.with_capacity(nbufs)
@@ -1654,7 +2785,7 @@ priv fn push_cow_hoist_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bi
     let st_flags: Vec<str> = Vec.with_capacity(nbufs)
     let hty: str = handle_ty()
     for bi in 0u64..nbufs {
-        let p_k = cow_emit_key_ptr(mut out, mut fe, c, m, mut memo, all_bufs[bi].key)?
+        let p_k = cow_emit_key_ptr_cached(mut out, mut fe, c, m, mut memo, all_bufs[bi].key, oob_lbl, mut lead_bases)?
         let sfx: str = if bi == 0u64 { "${n}" } else { "${n}_${bi}" }
         let cg_nm: str = "%cp_cg_${sfx}"
         inst_ir3(mut out, fe, "  ~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i32 2", cg_nm, hty, p_k)
@@ -1689,7 +2820,7 @@ priv fn push_cow_hoist_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bi
                 }
                 OwnershipOp.Read { dst, access, .. } | OwnershipOp.Copy { dst, access } => {
                     let at = access_place(access)
-                    let (ptr, _): (str, u32) = cow_emit_place_ptr(mut out, mut fe, c, m, mut memo, at, at.projections.len())?
+                    let (ptr, _): (str, u32) = cow_emit_place_ptr_cached(mut out, mut fe, c, m, mut memo, at, at.projections.len(), fe.cow_lead_idx, lead_bases)?
                     let dt = c.f.reg_types[dst.to_u64()]
                     let lty = cow_hdr_scalar_lty(m, dt)?
                     let align = type_size_align(m, mut memo.abi, dt).align
@@ -1717,7 +2848,7 @@ priv fn push_cow_hoist_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bi
                     cow_hdr_reg_push(mut regs, mut names, dst, move lit)
                 }
                 BirOp.LoadPlace { dst, place } => {
-                    let (ptr, _): (str, u32) = cow_emit_place_ptr(mut out, mut fe, c, m, mut memo, place, place.projections.len())?
+                    let (ptr, _): (str, u32) = cow_emit_place_ptr_cached(mut out, mut fe, c, m, mut memo, place, place.projections.len(), fe.cow_lead_idx, lead_bases)?
                     let dt = c.f.reg_types[dst.to_u64()]
                     let lty = cow_hdr_scalar_lty(m, dt)?
                     let align = type_size_align(m, mut memo.abi, dt).align
@@ -1731,7 +2862,7 @@ priv fn push_cow_hoist_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bi
                 BirOp.BufLen { dst, source: buf_src } => {
                     match buf_src {
                         BirBufRead.Place { place } => {
-                            let (ptr, bty): (str, u32) = cow_emit_place_ptr(mut out, mut fe, c, m, mut memo, place, place.projections.len())?
+                            let (ptr, bty): (str, u32) = cow_emit_place_ptr_cached(mut out, mut fe, c, m, mut memo, place, place.projections.len(), fe.cow_lead_idx, lead_bases)?
                             let load_n = fresh_tmp(mut fe)
                             let lp_nm = ir_id("%ch_lp_", load_n)
                             let ld_nm = ir_id("%ch_l_", load_n)
@@ -1845,6 +2976,305 @@ priv fn push_cow_hoist_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bi
     push_ir_br(mut out, fe, "bb_${header.to_u64()}")
 }
 
+priv struct CowKeyPtrCache {
+    key: CowBufKey,
+    ptr: str,
+}
+
+priv fn cow_get_cached_key_ptr(
+    mut out: str,
+    mut fe: FnEmitter,
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    key: CowBufKey,
+    oob_label: str,
+    mut bases: Vec<CowLeadBase>,
+    mut cache: Vec<CowKeyPtrCache>,
+) -> str fails { BodyGap } {
+    for item in cache {
+        if cow_key_eq(item.key, key) { return item.ptr.clone() }
+    }
+    let p = cow_emit_key_ptr_cached(mut out, mut fe, c, m, mut memo, key, oob_label, mut bases)?
+    cache.push(CowKeyPtrCache { key, ptr: p.clone() })
+    p
+}
+
+/// Emits `cow_pre_<header>:` checking outer leading-index bounds, `lim <= buf.len` for all checked
+/// buffers, and `cap != 0` for all written buffers, followed by a bounds-free, CoW-free,
+/// scoped-noalias fast loop clone (`bb_<id>_fv<n>:`). Any failed check falls back to the unmodified
+/// original loop `%bb_<header>`, preserving exact trap ordering, blame sites, and static CoW.
+priv fn push_cow_fast_loop(mut e: Emit, mut run: FnEmit, m: BirModule, ci: u64) fails { BodyGap } {
+    let h = run.flow.cow_hoists[ci]
+    let Option.Some(fl) = h.fast_loop else { fail BodyGap { reason: "push_cow_fast_loop missing fast_loop plan" } }
+    let header = h.header
+    let n = fresh_tmp(mut run.state)
+    let slow_lbl: str = "bb_${header.to_u64()}"
+    let w_cold_else = cold_branch_prof(ColdEdge.Else)
+    let lead_bases: Vec<CowLeadBase> = Vec.new()
+    let key_ptrs: Vec<CowKeyPtrCache> = Vec.new()
+    let hty: str = handle_ty()
+
+    push_ir_label_id(mut e.out, "cow_pre_", header.to_u64())
+    // 1. Pre-check all leading outer indices so 0-trip or OOB loops never dereference past outer_len.
+    if fl.lim is CowFastLoopLim.BufLen { key: lk, .. } && !(lk.lead_idx is CowLeadIdx.None) {
+        let _ = cow_emit_lead_check_and_base(mut e.out, mut run.state, run.ctx, m, mut e.memo, lk.root, lk.lead_idx, slow_lbl, mut lead_bases)?
+    }
+    for cb in fl.checked_bufs {
+        if !(cb.key.lead_idx is CowLeadIdx.None) {
+            let _ = cow_emit_lead_check_and_base(mut e.out, mut run.state, run.ctx, m, mut e.memo, cb.key.root, cb.key.lead_idx, slow_lbl, mut lead_bases)?
+        }
+    }
+    for wb in fl.written_bufs {
+        if !(wb.key.lead_idx is CowLeadIdx.None) {
+            let _ = cow_emit_lead_check_and_base(mut e.out, mut run.state, run.ctx, m, mut e.memo, wb.key.root, wb.key.lead_idx, slow_lbl, mut lead_bases)?
+        }
+    }
+    // 2. Evaluate loop limit `lim`.
+    let lim_ssa: str = match fl.lim {
+        CowFastLoopLim.Const { value } => ir_id("", value),
+        CowFastLoopLim.Slot { slot: ls } => {
+            let lp = cow_plain_base(run.state, run.ctx, ls)?
+            let dst = "%flv_lim_$n"
+            push_ir_load(mut e.out, run.state, dst, "i64", lp, 8)
+            dst
+        }
+        CowFastLoopLim.BufLen { key: lk, buf_ty: lbty } => {
+            let p_k = cow_get_cached_key_ptr(mut e.out, mut run.state, run.ctx, m, mut e.memo, lk, slow_lbl, mut lead_bases, mut key_ptrs)?
+            let ln = fresh_tmp(mut run.state)
+            let lp_nm = ir_id("%flv_lp_", ln)
+            let ld_nm = ir_id("%flv_l_", ln)
+            if run.state.ptr_width is PtrWidth.B32 {
+                emit_b32_len_load(mut e.out, run.state, B32LenLoadSpec { gep_dst: lp_nm, dst: ld_nm, agg_ty: hty, base_ptr: p_k }, b32_len_range_for(m, mut e.memo.abi, lbty))
+            } else {
+                inst_ir3(mut e.out, run.state, "  ~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i32 1", lp_nm, hty, p_k)
+                inst_ir2(mut e.out, run.state, "  ~0 = load i64, ptr ~1, align 8", ld_nm, lp_nm)
+            }
+            ld_nm
+        }
+    }
+    // 3. Check `lim <= len` for every checked buffer and `cap != 0` for every written buffer.
+    let ok_cond: str = ""
+    for bi in 0u64..fl.checked_bufs.len() {
+        let cb = fl.checked_bufs[bi]
+        let p_k = cow_get_cached_key_ptr(mut e.out, mut run.state, run.ctx, m, mut e.memo, cb.key, slow_lbl, mut lead_bases, mut key_ptrs)?
+        let ln = fresh_tmp(mut run.state)
+        let lp_nm = ir_id("%flv_clp_", ln)
+        let ld_nm = ir_id("%flv_cl_", ln)
+        if run.state.ptr_width is PtrWidth.B32 {
+            emit_b32_len_load(mut e.out, run.state, B32LenLoadSpec { gep_dst: lp_nm, dst: ld_nm, agg_ty: hty, base_ptr: p_k }, b32_len_range_for(m, mut e.memo.abi, cb.buf_ty))
+        } else {
+            inst_ir3(mut e.out, run.state, "  ~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i32 1", lp_nm, hty, p_k)
+            inst_ir2(mut e.out, run.state, "  ~0 = load i64, ptr ~1, align 8", ld_nm, lp_nm)
+        }
+        let cmp_nm = ir_id("%flv_le_", ln)
+        inst_ir3(mut e.out, run.state, "  ~0 = icmp ule i64 ~1, ~2", cmp_nm, lim_ssa, ld_nm)
+        if ok_cond.len() == 0u64 {
+            ok_cond = cmp_nm
+        } else {
+            let and_nm = ir_id("%flv_and_", ln)
+            inst_ir3(mut e.out, run.state, "  ~0 = and i1 ~1, ~2", and_nm, ok_cond, cmp_nm)
+            ok_cond = and_nm
+        }
+    }
+    for wi in 0u64..fl.written_bufs.len() {
+        let wb = fl.written_bufs[wi]
+        let p_k = cow_get_cached_key_ptr(mut e.out, mut run.state, run.ctx, m, mut e.memo, wb.key, slow_lbl, mut lead_bases, mut key_ptrs)?
+        let ln = fresh_tmp(mut run.state)
+        let cp_nm = ir_id("%flv_cp_", ln)
+        let cap_nm = ir_id("%flv_c_", ln)
+        inst_ir3(mut e.out, run.state, "  ~0 = getelementptr inbounds ~1, ptr ~2, i64 0, i32 2", cp_nm, hty, p_k)
+        inst_ir2(mut e.out, run.state, "  ~0 = load i64, ptr ~1, align 8", cap_nm, cp_nm)
+        let nz_nm = ir_id("%flv_nz_", ln)
+        inst_ir2(mut e.out, run.state, "  ~0 = icmp ne i64 ~1, 0", nz_nm, cap_nm)
+        if ok_cond.len() == 0u64 {
+            ok_cond = nz_nm
+        } else {
+            let and_nm = ir_id("%flv_and_", ln)
+            inst_ir3(mut e.out, run.state, "  ~0 = and i1 ~1, ~2", and_nm, ok_cond, nz_nm)
+            ok_cond = and_nm
+        }
+    }
+    let fast_enter_lbl: str = "cow_fv_enter_${n}"
+    if ok_cond.len() > 0u64 {
+        e.out.push("  br i1 "); e.out.push(ok_cond); e.out.push(", label %"); e.out.push(fast_enter_lbl); e.out.push(", label %"); e.out.push(slow_lbl); e.out.push(w_cold_else); push_inst_end(mut e.out, run.state)
+    } else {
+        push_ir_br(mut e.out, run.state, fast_enter_lbl)
+    }
+    push_ir_label(mut e.out, fast_enter_lbl)
+
+    // 4. Declare scoped `!alias.scope` / `!noalias` group for the fast loop preheader.
+    let md_w: Vec<str> = Vec.new()
+    let md_rh: str = ""
+    if fl.alias_ok && fl.written_count > 0u64 {
+        let (list_w, noalias_w, list_rh, noalias_rh) = mint_noalias_scope_group(mut e.md, fl.written_count)
+        for k in 0u64..fl.written_count {
+            push_noalias_scope_decl(mut e.out, run.state, list_w[k])
+            md_w.push(", !alias.scope !${list_w[k]}, !noalias !${noalias_w[k]}")
+        }
+        push_noalias_scope_decl(mut e.out, run.state, list_rh)
+        md_rh = ", !alias.scope !${list_rh}, !noalias !${noalias_rh}"
+    }
+    push_ir_br(mut e.out, run.state, "bb_${header.to_u64()}_fv${n}")
+
+    // 5. Save emitter state and rename SSA regs defined inside `h.body`.
+    let f = run.ctx.f
+    let start = block_starts(f)
+    let saved_reg_ids: Vec<u32> = Vec.new()
+    let saved_reg_names: Vec<str> = Vec.new()
+    for bid in h.body {
+        let bu = bid.to_u64()
+        let base = start.get(bu)
+        let insts = f.blocks[bu].insts
+        for j in 0u64..insts.len() {
+            let (d0, d1) = op_defs(run.ops[base + j])
+            let (od0, od1) = BirIds.local_defs(insts[j].ownership)
+            let rs: [Option<u32>; 4] = [d0, d1, od0, od1]
+            for or in rs {
+                if or is .Some(r) {
+                    let ru = r.to_u64()
+                    if ru < run.state.frame.regs.len() && run.state.frame.regs[ru].starts_with("%") && !saved_reg_ids.contains(r) {
+                        saved_reg_ids.push(r)
+                        saved_reg_names.push(run.state.frame.regs[ru].clone())
+                        run.state.frame.regs[ru] = "%fv${n}_${ru}"
+                    }
+                }
+            }
+        }
+    }
+    let saved_cow_active = run.state.cow_active.clone()
+    let saved_inline_cells = run.state.inline_cells.clone()
+    let saved_states = run.state.states.clone()
+    let saved_at = run.state.at
+    let saved_dbg = run.state.debug
+    let saved_bounds = run.state.bounds_proved_loop
+    let saved_hmd = run.state.active_handle_alias_md.clone()
+    let saved_amd = run.state.active_alias_md.clone()
+
+    run.state.bounds_proved_loop = true
+    run.state.cow_active.clear()
+    for wb in fl.written_bufs { cow_push_active(mut run.state.cow_active, wb.key) }
+    run.state.active_handle_alias_md = md_rh.clone()
+
+    let dbg_on = e.md.debug
+    let res_ok = try {
+        for bid in h.body {
+            let b = bid.to_u64()
+            let bstart = start.get(b)
+            run.state.block_niche_tags.clear()
+            e.out.push("bb_"); e.out.push_u64(b); e.out.push("_fv"); e.out.push_u64(n); e.out.push(":\n")
+            run.state.states.clear()
+            for st_s in run.ctx.ownership.blocks[b].entry { run.state.states.push(st_s) }
+            let insts = f.blocks[b].insts
+            for j in 0u64..insts.len() {
+                let flat = bstart + j
+                let origin = insts[j].origin
+                if dbg_on {
+                    let scope = dwarf_origin_scope(run.flow, origin)
+                    let (ln, col) = profile_origin_loc(run.source, origin)
+                    run.state.debug = DebugInfo.Dwarfd { location: debug_location_col(mut e.md, scope, ln, col) }
+                }
+                run.state.at = Option<InstPosition>.Some(InstPosition { block: bid, index: j, origin })
+                run.state.call_slots = CallSlots { block: bid, inst: j, next: 0 }
+                let set_md = false
+                if fl.alias_ok && md_w.len() > 0u64 {
+                    for acc in fl.accesses {
+                        if acc.flat == flat {
+                            run.state.active_alias_md = if acc.key_idx < fl.written_count {
+                                md_w[acc.key_idx].clone()
+                            } else {
+                                md_rh.clone()
+                            }
+                            set_md = true
+                            break
+                        }
+                    }
+                }
+                match insts[j].ownership {
+                    Option.None => if !(run.ops[flat] is BirOp.LoadPlace { dst, .. } && def_elided(run.state, dst)) {
+                        push_walk_op(mut e, mut run, m, flat)?
+                    }
+                    Option.Some(value) => if !elided_read(run.state, value) {
+                        emit_solved_op(mut e.out, mut run.state, run.ctx, m, mut e.memo, value)?
+                    }
+                }
+                if set_md { run.state.active_alias_md = "" }
+                if run.ctx.ownership.blocks[b].insts[j].changes.len() > 0u64 {
+                    step_ownership(mut run.state.states, run.ctx.ownership.blocks[b].insts[j])
+                }
+                run.state.moved.clear()
+            }
+            run.state.at = Option<InstPosition>.None
+            if dbg_on {
+                let origin = block_end_origin(run.source, f.blocks[b])
+                let scope = dwarf_origin_scope(run.flow, origin)
+                let (ln, col) = profile_origin_loc(run.source, origin)
+                run.state.debug = DebugInfo.Dwarfd { location: debug_location_col(mut e.md, scope, ln, col) }
+            }
+            let prof_s = run.flow.prof.get(b)
+            let latch_s = run.flow.latch.get(b)
+            match f.blocks[b].term {
+                BirTerminator.Jump { target } => {
+                    if target == header { run.state.looped = true }
+                    e.out.push("  br label %bb_"); e.out.push_u64(target.to_u64()); e.out.push("_fv"); e.out.push_u64(n)
+                    if latch_s.len() > 0u64 { e.out.push(latch_s) }
+                    push_inst_end(mut e.out, run.state)
+                }
+                BirTerminator.Branch { cond: bcond, then_bb, else_bb, .. } => {
+                    if then_bb == header || else_bb == header { run.state.looped = true }
+                    let t_lbl: str = if h.body.contains(then_bb) {
+                        "%bb_${then_bb.to_u64()}_fv${n}"
+                    } else {
+                        let s: str = ""
+                        push_loop_guard_target(mut s, bid, then_bb, run.flow.loop_idioms, run.flow.cow_hoists)
+                        s
+                    }
+                    let e_lbl: str = if h.body.contains(else_bb) {
+                        "%bb_${else_bb.to_u64()}_fv${n}"
+                    } else {
+                        let s: str = ""
+                        push_loop_guard_target(mut s, bid, else_bb, run.flow.loop_idioms, run.flow.cow_hoists)
+                        s
+                    }
+                    e.out.push("  br i1 "); e.out.push(reg_ssa(run.state, bcond))
+                    e.out.push(", label "); e.out.push(t_lbl)
+                    e.out.push(", label "); e.out.push(e_lbl)
+                    if prof_s.len() > 0u64 { e.out.push(prof_s) }
+                    if latch_s.len() > 0u64 { e.out.push(latch_s) }
+                    push_inst_end(mut e.out, run.state)
+                }
+                _ => fail BodyGap { reason: "fast loop clone expects Jump or Branch terminator" },
+            }
+        }
+        true
+    } catch {
+        BodyGap { reason } => {
+            for si in 0u64..saved_reg_ids.len() { run.state.frame.regs[saved_reg_ids[si].to_u64()] = saved_reg_names[si].clone() }
+            run.state.cow_active = saved_cow_active
+            run.state.inline_cells = saved_inline_cells
+            run.state.states = saved_states
+            run.state.at = saved_at
+            run.state.debug = saved_dbg
+            run.state.bounds_proved_loop = saved_bounds
+            run.state.active_handle_alias_md = saved_hmd
+            run.state.active_alias_md = saved_amd
+            run.state.block_niche_tags.clear()
+            fail BodyGap { reason }
+        }
+    }
+    let _ = res_ok
+    for si in 0u64..saved_reg_ids.len() { run.state.frame.regs[saved_reg_ids[si].to_u64()] = saved_reg_names[si].clone() }
+    run.state.cow_active = saved_cow_active
+    run.state.inline_cells = saved_inline_cells
+    run.state.states = saved_states
+    run.state.at = saved_at
+    run.state.debug = saved_dbg
+    run.state.bounds_proved_loop = saved_bounds
+    run.state.active_handle_alias_md = saved_hmd
+    run.state.active_alias_md = saved_amd
+    run.state.block_niche_tags.clear()
+}
+
 priv fn cow_key_list_eq(a: Vec<CowBufKey>, b: Vec<CowBufKey>) -> bool {
     if a.len() != b.len() { return false }
     for ka in a {
@@ -1874,6 +3304,7 @@ priv fn plan_cow_block_in(
     hoists: Vec<CowHoist>,
     vec_lits: Vec<VecLitPlan>,
     buf_pushes: Vec<BufPushPlan>,
+    lead_table: view Vec<CowLeadIdx>,
     mut exposed: buf<bool>,
     mut exposed_ready: bool,
 ) -> Vec<Vec<CowBufKey>> {
@@ -1885,7 +3316,10 @@ priv fn plan_cow_block_in(
         return []
     }
     let start = block_starts(f)
-    let has_any = hoists.len() > 0u64
+    let has_any = false
+    for h in hoists {
+        if h.fast_loop is .None { has_any = true; break }
+    }
     if !has_any {
         for bi in 0u64..nb {
             let base = start.get(bi)
@@ -1923,6 +3357,7 @@ priv fn plan_cow_block_in(
     // Precompute keys guaranteed detached by enclosing loop CoW hoists on entry to each body block.
     let hoist_in: Vec<Vec<CowBufKey>> = [[] for _ in 0u64..nb]
     for h in hoists {
+        if h.fast_loop is .Some { continue }
         for bid in h.body {
             if bid != h.header && bid.to_u64() < nb {
                 cow_hoist_push_keys(mut hoist_in[bid.to_u64()], h)
@@ -1994,7 +3429,7 @@ priv fn plan_cow_block_in(
                         }
                     }
                     if cur.len() > 0u64 || rec_ok {
-                        cow_step_block_active(c, m, abi, frame, states, ops, insts[j], op, rec_ok, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut cur)
+                        cow_step_block_active(c, m, abi, frame, states, ops, insts[j], op, rec_ok, lead_table, mut exposed, mut exposed_ready, mut defs, mut reads, mut slots, mut cur)
                     }
                     if cur.len() > COW_MAX_CFG_KEYS { cur.truncate(COW_MAX_CFG_KEYS) }
                 }

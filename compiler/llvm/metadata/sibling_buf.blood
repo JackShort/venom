@@ -60,11 +60,13 @@ priv fn sib_cow_hoisted(
     b: u64, place: BirPlace, upto: u64,
 ) -> bool {
     let bid = b.to_u32()
+    let no_lead: Vec<CowLeadIdx> = []
     for h in cow_hoists {
+        if h.fast_loop is .Some { continue }
         let hh = h.header.to_u64()
         if hh >= body.len() || hh == b || !h.body.contains(bid) { continue }
         if find_loop_idiom(loop_idioms, h.header) is .Some { continue }
-        if !cow_place_matches_key(place, upto, h.buf.key) { continue }
+        if !cow_place_matches_key(place, upto, h.buf.key, no_lead) { continue }
         if hh == lp_header || (!body.get(hh) && sib_hoist_covers_body(h, body)) { return true }
     }
     false

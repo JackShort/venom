@@ -888,9 +888,10 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
             }
             BirProj.Index { index, elem_ty, bounds } => {
                 let idx = reg_ssa(fe, index)
+                let proved = (bounds is Bounds.Proved) || fe.bounds_proved_loop
                 match m.types[ty.to_u64()] {
                     BirTypeNode.Array { elem: _, len } => {
-                        if !(bounds is Bounds.Proved) { bounds_branch(mut out, mut fe, idx, ir_id("", len.to_u64())) }
+                        if !proved { bounds_branch(mut out, mut fe, idx, ir_id("", len.to_u64())) }
                         if compact is .Some {
                             let words = compact_c_words(m, memo.abi, BirRepr.C { nopad: false }, elem_ty) ?? fail BodyGap { reason: "invalid C pointer array element" }
                             compact = .Some(words)
@@ -906,7 +907,7 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
                         ptr = ir_id("%gep_a_", n)
                     }
                     BirTypeNode.Slice { elem: _ } => {
-                        if !(bounds is Bounds.Proved) {
+                        if !proved {
                             emit_slice_pair_load(mut out, fe, m, mut memo.abi, "sl", "slv", n, ptr, ty)
                             bounds_branch(mut out, mut fe, idx, ir_id("%sll_", n))
                         } else { emit_ir1(mut out, fe, "  %slp_~n = load ptr, ptr ~0, align ~p\n", n, ptr) }
@@ -915,8 +916,8 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
                     BirTypeNode.Buf { elem: _ } => {
                         let need_cow = mutable && !buf_is_non_static_at(fe, c, place, i)
                         let (hdr, len, cap): (str, str, str) = if fe.ptr_width is PtrWidth.B32 {
-                            emit_ir1(mut out, fe, "  %bf~n_h = load ptr, ptr ~0, align 4\n", n, ptr)
-                            let l: str = if !(bounds is Bounds.Proved) || need_cow {
+                            emit_ir2(mut out, fe, "  %bf~n_h = load ptr, ptr ~0, align 4~1\n", n, ptr, fe.active_handle_alias_md)
+                            let l: str = if !proved || need_cow {
                                 let spec_gep_dst = "%bf${n}_lp"
                                 let spec_dst = "%bf${n}_l"
                                 let spec_agg_ty = handle_ty()
@@ -931,7 +932,7 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
                         } else {
                             buf_handle_load(mut out, fe, ir_id("bf", n), ptr)
                         }
-                        if !(bounds is Bounds.Proved) { bounds_branch_at(mut out, mut fe, n, idx, len) }
+                        if !proved { bounds_branch_at(mut out, mut fe, n, idx, len) }
                         if need_cow {
                             let (sym, site): (str, str) = buf_cow_at(mut fe, c, m, mut memo, ty)?
                             hdr = buf_static_guard(mut out, mut fe, "bf", n, ptr, hdr, len, cap, sym, site, ir_id("bf_pre_", n), ir_id("bf_wr_", n), true)

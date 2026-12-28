@@ -210,7 +210,8 @@ priv fn cow_c_preserves(f: BirFunction, m: BirModule, abi: AbiMemo, frame: Value
     let reads: Vec<u32> = []
     let sbuf: Vec<u32> = []
     let exposed: buf<bool> = std.buf.filled(f.slots.len() * 2u64, false)
-    cow_inst_preserves_key(f, m, abi, frame, exposed, ir_probe_inst(op), op, key, mut defs, mut reads, mut sbuf)
+    let no_lead: Vec<CowLeadIdx> = []
+    cow_inst_preserves_key(f, m, abi, frame, exposed, ir_probe_inst(op), op, key, no_lead, mut defs, mut reads, mut sbuf)
 }
 
 priv fn cow_c_count(ir: str) -> u64 {
@@ -420,9 +421,9 @@ test "cow_inst_preserves_key fails closed on joined storage, DestPlace/DestField
     assert !cow_c_preserves(f, m, memo.abi, frame_ok, key, .Call { dst: 3u32, callee: 7u32, args: [.ByPlace { place: pderef, convention: .Read }] })
     let e_empty: buf<bool> = std.buf.new()
     let e_call: buf<bool> = std.buf.filled(f.slots.len() * 2u64, false); e_call.set(f.slots.len(), true)
-    let td: Vec<u32> = []; let tr: Vec<u32> = []; let ts: Vec<u32> = []
-    assert !cow_inst_preserves_key(f, m, memo.abi, frame_ok, e_empty, ir_probe_inst(call0), call0, key, mut td, mut tr, mut ts)
-    assert !cow_inst_preserves_key(f, m, memo.abi, frame_ok, e_call, ir_probe_inst(call0), call0, key, mut td, mut tr, mut ts)
+    let td: Vec<u32> = []; let tr: Vec<u32> = []; let ts: Vec<u32> = []; let nl: Vec<CowLeadIdx> = []
+    assert !cow_inst_preserves_key(f, m, memo.abi, frame_ok, e_empty, ir_probe_inst(call0), call0, key, nl, mut td, mut tr, mut ts)
+    assert !cow_inst_preserves_key(f, m, memo.abi, frame_ok, e_call, ir_probe_inst(call0), call0, key, nl, mut td, mut tr, mut ts)
     assert !cow_c_preserves(f, m, memo.abi, frame_ok, key, .Call { dst: 99u32, callee: 6u32, args: [] })
     assert !cow_c_preserves(f, m, memo.abi, frame_ok, key, .Call { dst: 3u32, callee: 7u32, args: [.ByValue { reg: 99u32, convention: .Read }] })
     assert !cow_c_preserves(f, m, memo.abi, frame_ok, key, .Call { dst: 3u32, callee: 9u32, args: [.ByPlace { place: BirPlace { root: 99u32, projections: [] }, convention: .Inout }] })
@@ -697,14 +698,14 @@ test "cow_build_exposed_slots fails closed on IndirectPtr/SsaView, short frames,
     assert cow_is_call_exposed(e_ind_fn, 4u64, 0u32)
     let k0 = CowBufKey { root: 0u32, depth: 0u8, f0: 0u32, f1: 0u32, f2: 0u32, f3: 0u32 }
     let op_ov = BirOp.Call { dst: 0u32, callee: 7u32, args: [.ByValue { reg: 0u32, convention: .Read }] }
-    let td: Vec<u32> = []; let tr: Vec<u32> = []; let ts: Vec<u32> = []
-    assert !cow_inst_preserves_key(cow_c_expose_fn(op_ov), m, memo.abi, fr_base, e_ind_call, ir_probe_inst(op_ov), op_ov, k0, mut td, mut tr, mut ts)
-    assert !cow_inst_preserves_key(cow_c_expose_fn(op_ov), m, memo.abi, fr_base, e_ind_fn, ir_probe_inst(op_ov), op_ov, k0, mut td, mut tr, mut ts)
+    let td: Vec<u32> = []; let tr: Vec<u32> = []; let ts: Vec<u32> = []; let nl: Vec<CowLeadIdx> = []
+    assert !cow_inst_preserves_key(cow_c_expose_fn(op_ov), m, memo.abi, fr_base, e_ind_call, ir_probe_inst(op_ov), op_ov, k0, nl, mut td, mut tr, mut ts)
+    assert !cow_inst_preserves_key(cow_c_expose_fn(op_ov), m, memo.abi, fr_base, e_ind_fn, ir_probe_inst(op_ov), op_ov, k0, nl, mut td, mut tr, mut ts)
 
     let op_ind_nc = BirOp.Call { dst: 0u32, callee: 8u32, args: [.ByPlace { place: p2.clone(), convention: .Read }] }
     let e_ind_nc = cow_build_exposed_slots(cow_c_expose_fn(op_ind_nc), memo.abi, fr_base, [op_ind_nc], start0)
     assert !cow_is_call_exposed(e_ind_nc, 4u64, 0u32) && !cow_is_call_exposed(e_ind_nc, 4u64, 2u32)
-    assert cow_inst_preserves_key(cow_c_expose_fn(op_ov), m, memo.abi, fr_base, e_ind_nc, ir_probe_inst(op_ov), op_ov, k0, mut td, mut tr, mut ts)
+    assert cow_inst_preserves_key(cow_c_expose_fn(op_ov), m, memo.abi, fr_base, e_ind_nc, ir_probe_inst(op_ov), op_ov, k0, nl, mut td, mut tr, mut ts)
 
     // SsaView passed to capturing Call also saturates the call lane.
     let slots_vw = slots_base.clone(); slots_vw[2] = .SsaView { ptr: "%arg_2", cell: "%vcell_2" }

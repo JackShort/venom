@@ -290,12 +290,14 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
             c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds,
         )
     }
+    let allow_fast_loop = !tre.active && !(run.linkage is IrLinkage.AvailableExternally) && (steps is StepCount.Off)
+    let allow_fast_alias = allow_fast_loop && allow_noalias_decl && (sib_mode is .Enabled)
     let cow_hoists: Vec<CowHoist> = if fuel_on {
         []
     } else {
         plan_cow_hoists(
             c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits,
-            steps, e.bounds, loop_idioms, has_union_fn_caps,
+            steps, e.bounds, loop_idioms, has_union_fn_caps, allow_fast_loop, allow_fast_alias,
         )
     }
     // Skip scoped noalias when TRE is active to preserve mutual exclusion and keep
@@ -324,7 +326,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     if homes.lifetimes.len() > 0 {
         push_lifetime_decls(mut run.state.traps.sites)
     }
-    if tri.preheaders.len() > 0u64 {
+    if tri.preheaders.len() > 0u64 || cow_hoists_has_fast_alias(cow_hoists) {
         run.state.traps.sites.push(c_decl("llvm.experimental.noalias.scope.decl", DECL_NOALIAS_SCOPE_DECL))
     }
     run.flow = FnFlow {
@@ -482,7 +484,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         idioms: run.flow.loop_idioms, cow_hoists: run.flow.cow_hoists,
     }
     let has_loop_pre = !loop_pre.idioms.is_empty() || !loop_pre.cow_hoists.is_empty()
-    let has_tri = !run.flow.tri_preheaders.is_empty()
+    let has_tri = !run.flow.tri_preheaders.is_empty() || cow_hoists_has_fast_loop(run.flow.cow_hoists)
     let fuel_on = run.state.fuel.instruments_self() && !run.ctx.f.signal_safe
     let tre_gates = TreGates {
         steps: if fuel_on { StepCount.Shared } else { run.state.steps },
@@ -521,9 +523,21 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         && cow_ops_match_blocks(run.ctx.f, run.ops.len())
     let cow_exposed: buf<bool> = std.buf.new()
     let cow_exposed_ready = false
+    let cow_lead_table: Vec<CowLeadIdx> = if (cow_local_ok || cow_hoists_need_lead_table(run.flow.cow_hoists))
+        && cow_has_leading_index_op(run.ctx.f, run.ops)
+    {
+        cow_build_lead_idx_table(run.ctx.f, m, run.ops, block_starts(run.ctx.f))
+    } else {
+        Vec.new()
+    }
     let cow_block_in: Vec<Vec<CowBufKey>> = if cow_local_ok && !tre.active && !fuel_on {
-        plan_cow_block_in(run.ctx, m, e.memo.abi, run.state.frame, run.ops, run.flow.cow_hoists, run.flow.vec_lits, run.flow.buf_pushes, mut cow_exposed, mut cow_exposed_ready)
+        plan_cow_block_in(run.ctx, m, e.memo.abi, run.state.frame, run.ops, run.flow.cow_hoists, run.flow.vec_lits, run.flow.buf_pushes, cow_lead_table, mut cow_exposed, mut cow_exposed_ready)
     } else { [] }
+    if cow_lead_table.len() > 0u64 && (cow_hoists_need_lead_table(run.flow.cow_hoists) || cow_block_in_needs_lead_table(cow_block_in)) {
+        run.state.cow_lead_idx = cow_lead_table.clone()
+    } else {
+        run.state.cow_lead_idx.clear()
+    }
     let cow_defs: Vec<u32> = Vec.new()
     let cow_reads: Vec<u32> = Vec.new()
     let cow_slots: Vec<u32> = Vec.new()
@@ -548,7 +562,11 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         if run.flow.cow_hoists.len() > 0u64 {
             if find_cow_hoist(run.flow.cow_hoists, id) is Option.Some(ci) {
                 if dbg_on { let (ln, col) = profile_block_end_loc(run.source, run.ctx.f.blocks[b]); if ln != last_line || col != last_col { last_line = ln; last_col = col; last_loc = debug_location_col(mut e.md, run.flow.sp, ln, col) }; run.state.debug = DebugInfo.Dwarfd { location: last_loc } }
-                push_cow_hoist_precheck(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.flow.cow_hoists, ci, run.flow.loop_idioms, run.ops, next, mut e.md, run.flow.sp, run.source)?
+                if run.flow.cow_hoists[ci].fast_loop is Option.Some {
+                    push_cow_fast_loop(mut e, mut run, m, ci)?
+                } else {
+                    push_cow_hoist_precheck(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.flow.cow_hoists, ci, run.flow.loop_idioms, run.ops, next, mut e.md, run.flow.sp, run.source)?
+                }
             }
         }
         if b < cow_block_in.len() {
@@ -657,7 +675,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                 active_push_inst = plan.push_inst
                 active_push_elem = elem
                 if run.state.cow_active.len() > 0u64 {
-                    cow_step_block_active(run.ctx, m, e.memo.abi, run.state.frame, run.state.states, run.ops, run.ctx.f.blocks[b].insts[push_j], run.ops[plan.push_inst], false, mut cow_exposed, mut cow_exposed_ready, mut cow_defs, mut cow_reads, mut cow_slots, mut run.state.cow_active)
+                    cow_step_block_active(run.ctx, m, e.memo.abi, run.state.frame, run.state.states, run.ops, run.ctx.f.blocks[b].insts[push_j], run.ops[plan.push_inst], false, run.state.cow_lead_idx, mut cow_exposed, mut cow_exposed_ready, mut cow_defs, mut cow_reads, mut cow_slots, mut run.state.cow_active)
                 }
             }
             if active_veclit is Option.None && veclit_cursor < run.flow.vec_lits.len() && run.flow.vec_lits[veclit_cursor].buf_new_inst == next {
@@ -715,7 +733,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
             if marker < run.flow.lifetimes.len() { push_lifetimes(mut e.out, run.state, run.flow.lifetimes, mut marker, next, .End)? }
             if run.state.cow_active.len() > 0u64 || cow_local_ok {
                 let step_local_ok = cow_local_ok && (active_veclit is Option.None)
-                cow_step_block_active(run.ctx, m, e.memo.abi, run.state.frame, run.state.states, run.ops, run.ctx.f.blocks[b].insts[j], run.ops[next], step_local_ok, mut cow_exposed, mut cow_exposed_ready, mut cow_defs, mut cow_reads, mut cow_slots, mut run.state.cow_active)
+                cow_step_block_active(run.ctx, m, e.memo.abi, run.state.frame, run.state.states, run.ops, run.ctx.f.blocks[b].insts[j], run.ops[next], step_local_ok, run.state.cow_lead_idx, mut cow_exposed, mut cow_exposed_ready, mut cow_defs, mut cow_reads, mut cow_slots, mut run.state.cow_active)
             }
             next = next + 1
         } else { false }

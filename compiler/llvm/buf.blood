@@ -16,7 +16,7 @@ pub fn buf_cow_at(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
 /// inline LLVM could move an element store past the handle load that reads the reused address.
 pub fn buf_handle_load(mut out: str, fe: FnEmitter, tag: str, p: str) -> (str, str, str) {
     let ty = handle_ty()
-    inst_ir3(mut out, fe, "  %~0_hv = load ~1, ptr ~2, align 8", tag, ty, p)
+    inst_ir4(mut out, fe, "  %~0_hv = load ~1, ptr ~2, align 8~3", tag, ty, p, fe.active_handle_alias_md)
     inst_ir2(mut out, fe, "  %~0_h = extractvalue ~1 %~0_hv, 0", tag, ty)
     inst_ir2(mut out, fe, "  %~0_l = extractvalue ~1 %~0_hv, 1", tag, ty)
     inst_ir2(mut out, fe, "  %~0_c = extractvalue ~1 %~0_hv, 2", tag, ty)
@@ -75,12 +75,13 @@ priv fn buf_len_range_md(c: FnCtx, fe: FnEmitter, m: BirModule, memo: EmitMemo, 
 
 priv fn buf_handle_load_ranged(mut out: str, fe: FnEmitter, tag: str, p: str, range_md: str, need_cap: bool) -> (str, str, str) {
     let ty = handle_ty()
-    inst_ir2(mut out, fe, "  %~0_h = load ptr, ptr ~1, align 8", tag, p)
+    let hmd = fe.active_handle_alias_md
+    inst_ir3(mut out, fe, "  %~0_h = load ptr, ptr ~1, align 8~2", tag, p, hmd)
     inst_ir3(mut out, fe, "  %~0_lp = getelementptr inbounds ~1, ptr ~2, i64 0, i32 1", tag, ty, p)
-    inst_ir2(mut out, fe, "  %~0_l = load i64, ptr %~0_lp, align 8~1", tag, range_md)
+    inst_ir3(mut out, fe, "  %~0_l = load i64, ptr %~0_lp, align 8~1~2", tag, range_md, hmd)
     let cap: str = if need_cap {
         inst_ir3(mut out, fe, "  %~0_cp = getelementptr inbounds ~1, ptr ~2, i64 0, i32 2", tag, ty, p)
-        inst_ir1(mut out, fe, "  %~0_c = load i64, ptr %~0_cp, align 8", tag)
+        inst_ir2(mut out, fe, "  %~0_c = load i64, ptr %~0_cp, align 8~1", tag, hmd)
         "%${tag}_c"
     } else { "" }
     ("%${tag}_h", "%${tag}_l", cap)
@@ -231,7 +232,7 @@ pub fn push_buf_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut 
             let n = fresh_tmp(mut fe)
             let nid = ir_id("", n)
             let (ptr, len, cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bs$n", p, buf_len_range_md(c, fe, m, memo, place, ty, ty), !owned)
-            if !(bounds is Bounds.Proved) {
+            if !(bounds is Bounds.Proved) && !fe.bounds_proved_loop {
                 inst_ir3(mut out, fe, "  %bsoob_~0 = icmp uge i64 ~1, ~2", nid, idx, len)
                 inst_ir1(mut out, fe, "  br i1 %bsoob_~0, label %bs_trap_~0, label %bs_inb_~0~T", nid)
                 push_ir_label_id(mut out, "bs_trap_", n)
@@ -301,7 +302,7 @@ pub fn push_buf_get(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
             let need_cap = take_owns && !take_owned
             let (bh, bl, bc): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bg$n", p, buf_len_range_md(c, fe, m, memo, place, raw_ty, bty), need_cap)
             if buf_stack_handle(c, fe, m, place, raw_ty, BufHandleAccess.Read) { stack_slot = p }
-            (bh, if bounds is Bounds.Proved { "" } else { bl }, bc)
+            (bh, if (bounds is Bounds.Proved) || fe.bounds_proved_loop { "" } else { bl }, bc)
         }
     }
     if len.len() > 0 {
@@ -636,10 +637,10 @@ pub fn buf_never_static_at(c: FnCtx, place: BirPlace, upto: u64) -> bool {
 /// Whether `place` is known detached from static `.rodata` in the current block: either never
 /// static, or copied by a hoisted guard ahead of the enclosing loop.
 pub fn buf_is_non_static(fe: FnEmitter, c: FnCtx, place: BirPlace) -> bool {
-    buf_never_static(c, place) || (fe.cow_active.len() > 0u64 && cow_buf_is_active(fe.cow_active, place, place.projections.len()))
+    buf_never_static(c, place) || (fe.cow_active.len() > 0u64 && cow_buf_is_active(fe.cow_active, place, place.projections.len(), fe.cow_lead_idx))
 }
 
 /// `buf_is_non_static` for `place`'s first `upto` projections.
 pub fn buf_is_non_static_at(fe: FnEmitter, c: FnCtx, place: BirPlace, upto: u64) -> bool {
-    buf_never_static_at(c, place, upto) || (fe.cow_active.len() > 0u64 && cow_buf_is_active(fe.cow_active, place, upto))
+    buf_never_static_at(c, place, upto) || (fe.cow_active.len() > 0u64 && cow_buf_is_active(fe.cow_active, place, upto, fe.cow_lead_idx))
 }

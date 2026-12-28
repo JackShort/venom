@@ -194,6 +194,9 @@ pub struct FnEmitter {
     atom_orders: AtomOrderCache = AtomOrderCache {}
     /// Loop-hoisted static-buffer keys detached from `.rodata` for the block being emitted.
     cow_active: Vec<CowBufKey> = Vec.new()
+    /// Resolved leading-index descriptor (`Const` / `Slot`) per BIR register when a function uses
+    /// leading-indexed `CowBufKey`s; empty otherwise.
+    cow_lead_idx: Vec<CowLeadIdx> = Vec.new()
     /// Whether the shared 24-byte `%buf_cow_tmp` entry alloca has been pushed since the last
     /// [[take_entry_allocas]].
     priv has_buf_cow_tmp: bool = false
@@ -204,6 +207,12 @@ pub struct FnEmitter {
     /// Scoped `!alias.scope` / `!noalias` metadata suffix active for the current validated
     /// triangular-loop element load or store; empty for all other instructions.
     pub active_alias_md: str = ""
+    /// Scoped `!alias.scope` / `!noalias` metadata suffix attached to `buf<T>` handle loads inside
+    /// a validated call-free, non-reallocating fast loop clone; empty everywhere else.
+    pub active_handle_alias_md: str = ""
+    /// True while emitting a preheader-guarded fast loop clone whose bounds checks were hoisted
+    /// into the preheader; suppresses redundant in-loop bounds checks inside that clone only.
+    pub bounds_proved_loop: bool = false
     priv clmul_override: ClmulOverride = .Auto
     priv clmul_twin_callees: Vec<u32> = []
     /// Resolved ancestor register for each zero-offset H6 `DestField` (moved from
