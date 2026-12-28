@@ -354,6 +354,215 @@ priv const EMIT_ALWAYSINLINE_TOK: str = "alwaysinline"
 priv const EMIT_ALIGN_TOK: str = "align"
 priv const EMIT_LOOP_ALIGN_VAL: str = "64"
 
+/// Structural limits for preserving `alwaysinline` on compact, loop-free fast-path `#0`/`#6`
+/// definitions under `.MinSize` (`-Oz`): keeps small fast-path wrappers (e.g. `Bytes.push_*`,
+/// `Vec<u8>.push_*`, math helpers, and view accessors) inlined even when `minsize` drops LLVM's
+/// inline threshold to 5, while still stripping compiler glue (`@__blood_*`, `@qfnthunk_*`,
+/// `@__b2_*`), loops, large bodies, and multi-call helpers.
+priv const EMIT_OZ_AI_MAX_LINES: u64 = 320u64
+priv const EMIT_OZ_AI_MAX_HOT_CALLS: u64 = 2u64
+priv const EMIT_OZ_AI_MAX_TOTAL_CALLS: u64 = 7u64
+
+priv fn emit_oz_is_glue_symbol(ir: str, from: u64, to: u64) -> bool {
+    let at = emit_define_at(ir, from, to)
+    if at >= to { return true }
+    std.text.matches_at(ir, at, "@__blood_")
+        || std.text.matches_at(ir, at, "@qfnthunk_")
+        || std.text.matches_at(ir, at, "@__b2_")
+}
+
+priv fn emit_ir_is_label_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '.'
+        || b == '$'
+        || b == '-'
+}
+
+priv fn emit_ir_label_name(ir: str, pos: u64, code_end: u64) -> Option<str> {
+    if pos >= code_end || emit_is_hspace(ir.byte(pos)) { return .None }
+    let end = code_end
+    while end > pos && (emit_is_hspace(ir.byte(end - 1u64)) || ir.byte(end - 1u64) == '\r') {
+        end -= 1u64
+    }
+    if end <= pos + 1u64 || ir.byte(end - 1u64) != ':' { return .None }
+    .Some(ir[pos..(end - 1u64)].clone())
+}
+
+priv fn emit_ir_line_is_call(ir: str, pos: u64, code_end: u64) -> bool {
+    let p = pos
+    while p < code_end && emit_is_hspace(ir.byte(p)) { p += 1u64 }
+    if p >= code_end { return false }
+    if ir.byte(p) == '%' {
+        let .Some(eq) = std.text.find_sub_in(ir, p, code_end, " = ") else { return false }
+        p = eq + 3u64
+        while p < code_end && emit_is_hspace(ir.byte(p)) { p += 1u64 }
+    }
+    if p + 5u64 <= code_end && std.text.matches_at(ir, p, "tail ") {
+        p += 5u64
+    } else if p + 9u64 <= code_end && std.text.matches_at(ir, p, "musttail ") {
+        p += 9u64
+    } else if p + 7u64 <= code_end && std.text.matches_at(ir, p, "notail ") {
+        p += 7u64
+    }
+    while p < code_end && emit_is_hspace(ir.byte(p)) { p += 1u64 }
+    (p + 5u64 <= code_end && std.text.matches_at(ir, p, "call "))
+        || (p + 7u64 <= code_end && std.text.matches_at(ir, p, "invoke "))
+}
+
+priv fn emit_ir_call_is_cold_rt(code: str) -> bool {
+    code.contains("@__blood_trap_")
+        || code.contains("@__blood_buf_cow_")
+        || code.contains(") noinline")
+        || code.ends_with(" #1")
+        || code.contains(" #1,")
+        || code.contains(" cold ")
+}
+
+priv fn emit_ir_push_branch_targets(
+    code: str,
+    from_blk: u64,
+    mut edge_from: Vec<u64>,
+    mut edge_tgt: Vec<str>,
+) {
+    let cur = 0u64
+    let n = code.len()
+    while cur < n {
+        let .Some(hit) = std.text.find_sub_in(code, cur, n, "label %") else { break }
+        let start = hit + 7u64
+        let end = start
+        while end < n && emit_ir_is_label_char(code.byte(end)) { end += 1u64 }
+        if end > start {
+            edge_from.push(from_blk)
+            edge_tgt.push(code[start..end].clone())
+        }
+        cur = if end > start { end } else { start }
+    }
+}
+
+priv fn emit_ir_cfg_has_cycle(
+    labels: Map<str, u64>,
+    n_blocks: u64,
+    edge_from: Vec<u64>,
+    edge_tgt: Vec<str>,
+) -> bool {
+    let any_back = false
+    for i in 0u64..edge_from.len() {
+        if labels.lookup_str(edge_tgt[i]) is .Some(dst) && dst <= edge_from[i] {
+            any_back = true
+            break
+        }
+    }
+    if !any_back { return false }
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n_blocks)
+    for _ in 0u64..n_blocks { adj.push(Vec.new()) }
+    for i in 0u64..edge_from.len() {
+        if labels.lookup_str(edge_tgt[i]) is .Some(dst) && dst < n_blocks {
+            adj[edge_from[i]].push(dst)
+        }
+    }
+    let state: Vec<u8> = Vec.with_capacity(n_blocks)
+    for _ in 0u64..n_blocks { state.push(0u8) }
+    let stack_node: Vec<u64> = Vec.new()
+    let stack_idx: Vec<u64> = Vec.new()
+    for root in 0u64..n_blocks {
+        if state[root] != 0u8 { continue }
+        state[root] = 1u8
+        stack_node.push(root)
+        stack_idx.push(0u64)
+        while stack_node.len() > 0u64 {
+            let top = stack_node.len() - 1u64
+            let u = stack_node[top]
+            let ei = stack_idx[top]
+            if ei < adj[u].len() {
+                stack_idx[top] = ei + 1u64
+                let v = adj[u][ei]
+                let st = state[v]
+                if st == 1u8 { return true }
+                if st == 0u8 {
+                    state[v] = 1u8
+                    stack_node.push(v)
+                    stack_idx.push(0u64)
+                }
+            } else {
+                state[u] = 2u8
+                stack_node.truncate(top)
+                stack_idx.truncate(top)
+            }
+        }
+    }
+    false
+}
+
+/// Whether a `#0`/`#6` `define ... alwaysinline` starting at `def_start..def_eol` is a compact,
+/// loop-free non-glue fast-path wrapper whose `alwaysinline` should stay intact under `.MinSize`
+/// (`-Oz`).
+priv fn emit_oz_keep_alwaysinline(ir: str, def_start: u64, def_eol: u64) -> bool {
+    if emit_oz_is_glue_symbol(ir, def_start, def_eol) { return false }
+    let def_code_end = emit_ir_code_end(ir, def_start, def_eol)
+    let brace = std.text.find_byte_in(ir, def_start, def_code_end, '{')
+    let pos = 0u64
+    if brace < def_code_end {
+        if def_eol >= ir.len() { return false }
+        pos = def_eol + 1u64
+    } else {
+        // Multi-line header where `{` opens on the following line (e.g. after a header comment).
+        if def_eol >= ir.len() { return false }
+        let next_pos = def_eol + 1u64
+        let next_eol = emit_ir_line_end(ir, next_pos)
+        let next_ce = emit_ir_code_end(ir, next_pos, next_eol)
+        let nb = std.text.find_byte_in(ir, next_pos, next_ce, '{')
+        if nb >= next_ce || next_eol >= ir.len() { return false }
+        pos = next_eol + 1u64
+    }
+    let body_lines = 0u64
+    let hot_calls = 0u64
+    let total_calls = 0u64
+    let n_blocks = 1u64
+    let cur_blk = 0u64
+    let labels: Map<str, u64> = Map.new()
+    let edge_from: Vec<u64> = Vec.new()
+    let edge_tgt: Vec<str> = Vec.new()
+    let n = ir.len()
+    while pos < n {
+        let eol = emit_ir_line_end(ir, pos)
+        let ce = emit_ir_code_end(ir, pos, eol)
+        let p = pos
+        while p < ce && emit_is_hspace(ir.byte(p)) { p += 1u64 }
+        if p < ce && ir.byte(p) == '}' {
+            if edge_from.len() > 0u64 && emit_ir_cfg_has_cycle(labels, n_blocks, edge_from, edge_tgt) {
+                return false
+            }
+            return true
+        }
+        body_lines += 1u64
+        if body_lines > EMIT_OZ_AI_MAX_LINES { return false }
+        if emit_ir_label_name(ir, pos, ce) is .Some(lbl) {
+            cur_blk = n_blocks
+            n_blocks += 1u64
+            let _ = labels.insert(lbl, cur_blk)
+        } else if p < ce {
+            let code = ir[p..ce]
+            if emit_ir_line_is_call(ir, p, ce) && !code.contains("@llvm.") {
+                total_calls += 1u64
+                if total_calls > EMIT_OZ_AI_MAX_TOTAL_CALLS { return false }
+                if !emit_ir_call_is_cold_rt(code) {
+                    hot_calls += 1u64
+                    if hot_calls > EMIT_OZ_AI_MAX_HOT_CALLS { return false }
+                }
+            }
+            if code.contains("label %") {
+                emit_ir_push_branch_targets(code, cur_blk, mut edge_from, mut edge_tgt)
+            }
+        }
+        if eol >= n { break }
+        pos = eol + 1u64
+    }
+    false
+}
+
 @derive(Copy)
 priv enum SizeDefineStrip.Inline { Keep, HintOnly, HintAndAlways }
 
@@ -435,10 +644,13 @@ priv fn emit_attr_next_size_cut(
 /// - `inlinehint` on attribute groups `#0` and `#6` (guarded `+pclmul` twins), so LLVM's size-cost
 ///   model governs hinted inlining. (On `-Os`, LLVM treats `inlinehint` as raising the inlining
 ///   threshold above `optsize`; on `-Oz`, `minsize` already suppresses `inlinehint`.)
-/// - `alwaysinline` on attribute groups `#0` and `#6` under `.MinSize` (`-Oz`) only, so forced
-///   inlining (from `@inline(always)`, `InlineAttr.Auto`, `@__blood_sso_pack`, and `#0` glue)
-///   yields to `minsize`. `.OptSize` (`-Os`) keeps `define ... alwaysinline`, and both tiers keep
-///   `noinline` and specialized target-feature groups such as `#3`/`#4` SIMD and crypto helpers.
+/// - `alwaysinline` on attribute groups `#0` and `#6` under `.MinSize` (`-Oz`) for compiler glue
+///   (`@__blood_*`, `@qfnthunk_*`, `@__b2_*`), looped functions, large bodies, and multi-call
+///   helpers, while preserving `alwaysinline` on compact, loop-free non-glue fast-path wrappers
+///   (so hot small wrappers like `Bytes.push_*`, `Vec<u8>.push_*`, and math/view helpers stay
+///   inlined despite `minsize`'s threshold of 5). `.OptSize` (`-Os`) keeps all `define ...
+///   alwaysinline`, and both tiers keep `noinline` and specialized target-feature groups such as
+///   `#3`/`#4` SIMD and crypto helpers.
 /// - `align 64` (loop fetch-line padding added by IR emission; Blood has no source-level function
 ///   `@align`) across all attribute groups, including `#3` and target-feature groups, leaving
 ///   parameter/return attributes, globals, `alloca`/`load`/`store`, and non-64 alignments intact.
@@ -459,9 +671,13 @@ priv fn emit_ir_strip_size_define_attrs(ir: str, tier: SizeTier) -> str {
             let is_size_group = (has_hint || has_always)
                 && (emit_attr_group_has_token(ir, span_s, span_e, "#0")
                     || emit_attr_group_has_token(ir, span_s, span_e, "#6"))
+            let strip_always = is_size_group
+                && has_always
+                && emit_attr_group_has_token(ir, span_s, span_e, EMIT_ALWAYSINLINE_TOK)
+                && !emit_oz_keep_alwaysinline(ir, at, eol)
             let inline_mode: SizeDefineStrip.Inline = if !is_size_group {
                 .Keep
-            } else if has_always {
+            } else if strip_always {
                 .HintAndAlways
             } else {
                 .HintOnly
@@ -504,7 +720,7 @@ priv fn emit_ir_strip_size_define_attrs(ir: str, tier: SizeTier) -> str {
 /// Recipe suffix folded into both libLLVM and Clang `CcIdentity.version` on `-Os`/`-Oz` builds so
 /// changes to [[emit_ir_with_size_attr]] invalidate cached size-tier objects on every backend
 /// without churning `-O0`..`-O3` keys.
-priv const EMIT_SIZE_RECIPE: str = "s6"
+priv const EMIT_SIZE_RECIPE: str = "s7"
 
 /// Return `ir` with `optsize` (for [[LIBLLVM_LEVEL_OS]]) or both `minsize` and `optsize` (for
 /// [[LIBLLVM_LEVEL_OZ]], matching Clang's C frontend) inserted into every module-level
