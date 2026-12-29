@@ -921,6 +921,71 @@ priv fn write_specialized_box_tree_drop(
     )
 }
 
+/// Retain and drop glue for `std.Cow<elem>` (`ty`, `tag`), whose handle points at the payload with
+/// the count of handles in the [[cow_cell_header]] bytes in front of it. A retain adds a handle and
+/// touches nothing else. A drop takes one away, and the last one drops the payload and frees the
+/// cell. The release and acquire pair makes every write of an earlier owner visible to the thread
+/// that frees. No primitive empties a `Cow`, so bit 0 is never set. A zeroed handle is a no-op.
+priv fn write_cow_type_glue_in(
+    mut out: GlueOut, m: BirModule, mut memo: EmitMemo,
+    ids: Vec<u32>, mut index: GlueIndex,
+    ty: u32, tag: str, elem: u32, esa: TypeLayout, owned: bool, need: std.Flags8<TypeGlueOp>,
+) fails { BodyGap } {
+    let hdr = cow_cell_header(esa)
+    let cell = cow_cell_layout(esa)
+    let is_b32 = memo.abi.ptr is PtrWidth.B32
+    let load_raw64: str = if is_b32 {
+        "  %raw32 = load i32, ptr %p, align 4\n  %raw64 = zext i32 %raw32 to i64\n"
+    } else {
+        "  %raw64 = load i64, ptr %p, align 8\n"
+    }
+    if need.contains(.Retain) {
+        glue_fn(
+            mut out, mut memo,
+            glue_ptr_nocap_head("__blood_retain_${tag}", "inlinehint "),
+            [],
+            "entry:\n${load_raw64}  %null = icmp eq i64 %raw64, 0\n  br i1 %null, label %done, label %inc\ninc:\n  %cni = sub i64 %raw64, ${hdr}\n  %cnt = inttoptr i64 %cni to ptr\n  %prev = atomicrmw add ptr %cnt, i64 1 monotonic, align 8\n  br label %done\ndone:\n  ret void\n}\n\n",
+        )
+    }
+    if !need.contains(.Drop) { return }
+    let free_sym: str = rt_symbol_in(m, memo, "std.rt.buf_free_sized")?
+    let cap = box_free_cap(cell)
+    let etag: str = if owned { let eid = require_glue_in(ids, mut index, elem)?; memo_glue_tag(m, memo, eid, elem)? } else { "" }
+    let dec = "entry:\n${load_raw64}  %null = icmp eq i64 %raw64, 0\n  br i1 %null, label %done, label %dec\ndec:\n  %cni = sub i64 %raw64, ${hdr}\n  %cnt = inttoptr i64 %cni to ptr\n  %prev = atomicrmw sub ptr %cnt, i64 1 release, align 8\n  %last = icmp eq i64 %prev, 1\n  br i1 %last, label %free_blk, label %done\nfree_blk:\n  %acq = load atomic i64, ptr %cnt acquire, align 8\n"
+    let free = "  call fastcc i8 ${free_sym}(i64 %cni, i64 ${cap}, i64 ${cell.size})\n"
+    if owned && type_is_cyclic_or_unknown(m, memo.abi, ty) {
+        // The payload can hold more of its own kind, so the last handle only queues the cell.
+        let disp_sym = "__blood_dispose_${tag}"
+        glue_fn(
+            mut out, mut memo,
+            glue_ptr_nocap_head("__blood_drop_${tag}", "noinline "),
+            ["@__blood_schedule_drop", "@${disp_sym}"],
+            "${cow_drop_record_alloca(dec)}  %pay = inttoptr i64 %raw64 to ptr\n${if is_b32 { "  store i64 0, ptr %drec, align 8\n" } else { "" }}  %h0 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %pay, 0\n  store { ptr, i64, i64 } %h0, ptr %drec, align 8\n  call void @__blood_schedule_drop(ptr nonnull %drec, ptr nonnull @${disp_sym})\n  br label %done\ndone:\n  ret void\n}\n\n",
+        )
+        glue_fn(
+            mut out, mut memo,
+            IrGlueHead { sym: disp_sym, params: [IrParam { ty: "ptr nonnull nocapture", name: "%node" }], attrs: "noinline " },
+            ["@__blood_drop_${etag}", free_sym.clone()],
+            "entry:\n  %hv = load { ptr, i64, i64 }, ptr %node, align 8\n  %pay = extractvalue { ptr, i64, i64 } %hv, 0\n  %pi = ptrtoint ptr %pay to i64\n  %cni = sub i64 %pi, ${hdr}\n  call void @__blood_drop_${etag}(ptr nonnull %pay)\n${free}  ret void\n}\n\n",
+        )
+        return
+    }
+    let uses: Vec<str> = if owned { ["@__blood_drop_${etag}", free_sym.clone()] } else { [free_sym.clone()] }
+    let drop_pay: str = if owned { "  %pay = inttoptr i64 %raw64 to ptr\n  call void @__blood_drop_${etag}(ptr nonnull %pay)\n" } else { "" }
+    glue_fn(
+        mut out, mut memo,
+        glue_ptr_nocap_head("__blood_drop_${tag}", if owned { "noinline " } else { "inlinehint " }),
+        uses,
+        "${dec}${drop_pay}${free}  br label %done\ndone:\n  ret void\n}\n\n",
+    )
+}
+
+/// `body` with the record [[write_cow_type_glue_in]] hands to `@__blood_schedule_drop` in its entry.
+priv fn cow_drop_record_alloca(body: str) -> str {
+    let entry = "entry:\n"
+    "${entry}  %drec = alloca { ptr, i64, i64 }, align 8\n${body[entry.len..]}"
+}
+
 /// Tagged-pointer retain and drop glue for `std.Box<elem>` (`ty`, `tag`). Retains copy into a
 /// dedicated Box cell; only `buf_free_sized` receives `BOX_FREE_16_CAP` / `BOX_FREE_CAP`. A zeroed
 /// handle (`raw == 0`, left by `needs_zero` slot init or post-move clearing of a `SlotState.Maybe`
@@ -938,6 +1003,10 @@ priv fn write_box_type_glue_in(
     let need_ret = need.contains(.Retain)
     let need_drop = need.contains(.Drop)
     if !need_ret && !need_drop { return }
+    if memo_is_std_cow(m, memo.abi, ty) {
+        write_cow_type_glue_in(mut out, m, mut memo, ids, mut index, ty, tag, elem, esa, owned, need)?
+        return
+    }
     let sz = esa.size
     let copy_align: u64 = if esa.align == 0u64 { 1u64 } else { esa.align }
     let box_cap: u64 = box_free_cap(esa)

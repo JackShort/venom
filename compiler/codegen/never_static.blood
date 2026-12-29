@@ -106,7 +106,8 @@ priv fn buf_type_no_buf_deps_into(types: [BirTypeNode], ty: u32, mut memo: BufMe
     buf_type_all_defs_at(types, ty, 0u32, mut memo) { def => out.push(def); true }
 }
 
-/// Whether `(fields, field_ranges)` carries `std.Box<T>`'s private-slot wrapping range marker.
+/// Whether `(fields, field_ranges)` carries `std.Box<T>`'s or `std.Cow<T>`'s private-slot wrapping
+/// range marker.
 /// Kept broader than `is_std_box_struct` so synthetic non-`Buf` rows carrying
 /// `STD_BOX_FIELD_RANGE` also fail closed without converting slices to `Vec` (nonzero-align `Buf`
 /// rows already fail closed via `.Buf { .. }`).
@@ -114,8 +115,7 @@ priv fn buf_has_box_range(fields: [BirField], field_ranges: [Option<WrappingRang
     fields.len() == 1u64
         && field_ranges.len() == 1u64
         && field_ranges[0] is .Some(r)
-        && r.start == STD_BOX_FIELD_RANGE.start
-        && r.end == STD_BOX_FIELD_RANGE.end
+        && is_box_or_cow_range(r)
 }
 
 /// Checks a struct definition's header and direct field types for buffer-free safety, appending

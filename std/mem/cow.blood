@@ -1,0 +1,121 @@
+/// A value that its copies share until one of them is written to. `.clone()` of a `Cow<T>` adds
+/// one handle to the same heap cell, whatever `T` weighs, and [[std.Cow.edit]] makes the writer a
+/// cell of its own first when others still hold the old one. It means what a `std.Box<T>` means:
+/// no write to one copy ever shows in another. It costs an atomic count for each copy and release,
+/// and one whole copy of `T` for the first write after a copy.
+///
+/// It is for state that is kept in several versions of which few parts differ, such as the steps
+/// of a simulation: hold the parts that change separately in a `Cow` each, and a step copies only
+/// those it writes. Handles may live on different threads. For a value that several owners write
+/// to together, take `Shared<Mutex<T>>`.
+namespace std;
+
+/// `Cow<T>`: a counted handle to a value `T` on the heap, copied on the first write.
+pub struct std.Cow<T> {
+    priv slot: buf<T>,
+}
+
+/// A handle to `value`, one heap allocation. No other handle shares it yet.
+@inline(always)
+pub fn std.Cow.new<T: std.Portable + std.Shareable>(move value: T) -> std.Cow<T> {
+    let slot = std.buf.new<T>()
+    slot.reserve(1)
+    slot.push(move value)
+    std.Cow<T> { slot }
+}
+
+/// The value where it lies, so no copy is made.
+@inline
+pub fn std.Cow.view<T>(c: std.Cow<T>) -> view T from { c } {
+    c.slot[0u64]
+}
+
+/// A copy of the value itself, for a caller that needs an owned `T`.
+@inline
+pub fn std.Cow.get<T: std.Clone>(c: std.Cow<T>) -> T {
+    std.buf.get<T>(c.slot, 0u64).clone()
+}
+
+/// The value as a one-element read-only slice.
+@inline
+pub fn std.Cow.view_of<T>(c: std.Cow<T>) -> [T] from { c } {
+    c.slot.slice(0u64, std.buf.len<T>(c.slot))
+}
+
+/// The value as a one-element mutable slice, for [[std.Cow.edit]] once no other handle shares it.
+@inline
+priv fn std.Cow.raw_mut<T>(mut c: std.Cow<T>) -> [T] from { c } {
+    let n: u64 = std.buf.len<T>(c.slot)
+    std.buf.slice_mut<T>(mut c.slot, 0u64, n)
+}
+
+priv fn cow_slice_ptr<T>(s: [T]) -> u64 = @intrinsic("rt_slice_ptr")
+
+/// Whether no other handle shares the value, so [[std.Cow.edit]] writes in place. Under the BIR VM
+/// and in a program that counts steps it says no, and an edit copies.
+@inline
+pub fn std.Cow.is_unique<T>(c: std.Cow<T>) -> bool {
+    // The VM's values have no address to find the count at.
+    if std.perf.steps() > 0u64 { return false }
+    // A cell starts at least this far in front of its payload.
+    let count = cow_slice_ptr<T>(c.view_of()).wrapping_sub(std.rt.shared_off_for(std.mem.align_of<T>()))
+    std.rt.atomic_load_at<u64>(count, std.sync.Ordering.Acquire) == 1u64
+}
+
+/// Whether both handles share one cell: nobody has written to either since one was copied from the
+/// other, so there is nothing to compare. No says nothing about the values.
+@inline
+pub fn std.Cow.shares<T>(a: std.Cow<T>, b: std.Cow<T>) -> bool {
+    if std.perf.steps() > 0u64 { return false }
+    cow_slice_ptr<T>(a.view_of()) == cow_slice_ptr<T>(b.view_of())
+}
+
+/// The value as a one-element mutable slice, after copying it if another handle shares it:
+/// `let now = c.edit(); now[0].field = x`.
+@inline
+pub fn std.Cow.edit<T: std.Clone + std.Portable + std.Shareable>(mut c: std.Cow<T>) -> [T] from { c } {
+    if !c.is_unique() { cow_part<T>(mut c) }
+    c.raw_mut()
+}
+
+/// Gives `c` a copy of its own.
+@inline(never)
+priv fn cow_part<T: std.Clone + std.Portable + std.Shareable>(mut c: std.Cow<T>) {
+    let own = std.Cow.new(c.get())
+    c = move own
+}
+
+/// Replaces the value, in place when no other handle shares it.
+pub fn std.Cow.set<T: std.Portable + std.Shareable>(mut c: std.Cow<T>, move value: T) {
+    if c.is_unique() {
+        let at = c.raw_mut()
+        at[0u64] = move value
+    } else {
+        c = std.Cow.new(move value)
+    }
+}
+
+/// Handles compare by their values.
+impl<T: std.Eq> std.Eq for std.Cow<T> {
+    @inline
+    fn eq(a: Self, b: Self) -> bool { std.Eq.eq(a.view_of()[0u64], b.view_of()[0u64]) }
+}
+
+/// Handles order by their values.
+impl<T: std.Ord> std.Ord for std.Cow<T> {
+    @inline
+    fn cmp(a: Self, b: Self) -> std.Ordering { std.Ord.cmp(a.view_of()[0u64], b.view_of()[0u64]) }
+    @inline
+    fn unordered(v: Self) -> bool { std.Ord.unordered(v.view_of()[0u64]) }
+}
+
+/// Hashes as the value does.
+impl<T: std.Hash> std.Hash for std.Cow<T> {
+    @inline
+    fn hash(v: Self) -> u64 { std.Hash.hash(v.view_of()[0u64]) }
+}
+
+/// Shows the value itself: whether it is shared is nobody's concern.
+impl<T: std.Show> std.Show for std.Cow<T> {
+    fn show(v: Self, mut s: str) { std.Show.show(v.view_of()[0u64], mut s) }
+}

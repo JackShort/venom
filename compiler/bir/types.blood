@@ -141,11 +141,25 @@ pub fn bir_copy_fieldless_enum(e: BirEnumDef) -> bool {
 /// emission, and comptime wire tables.
 pub const STD_BOX_FIELD_RANGE: WrappingRange = WrappingRange { start: 16u64, end: 0xFFFF_FFFF_FFFF_FFFFu64 }
 
-/// Element type id `T` when `(fields, field_ranges)` is a `std.Box<T>` struct definition, else `Option.None`.
+/// Marker range of `std.Cow<T>`'s private `slot: buf<T>` field (`origin == blood.STD_COW_ORIGIN`).
+/// `Cow<T>` is `Box<T>` in layout, ABI, niche and meaning, so [[std_box_fields_elem]] and
+/// [[is_std_box_struct]] answer for both. Only its cell differs ([[cow_cell_header]] bytes in front
+/// of the payload hold the number of handles): what makes, copies and releases a cell asks
+/// [[is_std_cow_struct]]. The BIR VM copies a `Cow` like a `Box`, which no program can tell apart.
+pub const STD_COW_FIELD_RANGE: WrappingRange = WrappingRange { start: 32u64, end: 0xFFFF_FFFF_FFFF_FFFFu64 }
+
+/// Whether `r` marks the private slot of `std.Box<T>` or `std.Cow<T>`.
+@inline
+pub fn is_box_or_cow_range(r: WrappingRange) -> bool {
+    r.end == STD_BOX_FIELD_RANGE.end && (r.start == STD_BOX_FIELD_RANGE.start || r.start == STD_COW_FIELD_RANGE.start)
+}
+
+/// Element type id `T` when `(fields, field_ranges)` is a `std.Box<T>` or `std.Cow<T>` struct
+/// definition, else `Option.None`.
 pub fn std_box_fields_elem(fields: Vec<BirField>, field_ranges: Vec<Option<WrappingRange>>, types: Vec<BirTypeNode>) -> Option<u32> {
     if fields.len() != 1u64 || field_ranges.len() != 1u64 || fields[0].align != 0u32 { return Option.None }
     let Option.Some(r) = field_ranges[0] else { return Option.None }
-    if r.start != STD_BOX_FIELD_RANGE.start || r.end != STD_BOX_FIELD_RANGE.end { return Option.None }
+    if !is_box_or_cow_range(r) { return Option.None }
     let fty = fields[0].ty.to_u64()
     if fty >= types.len() { return Option.None }
     match types[fty] {
@@ -154,9 +168,15 @@ pub fn std_box_fields_elem(fields: Vec<BirField>, field_ranges: Vec<Option<Wrapp
     }
 }
 
-/// Whether `(fields, field_ranges)` is a `std.Box<T>` struct definition.
+/// Whether `(fields, field_ranges)` is a `std.Box<T>` or `std.Cow<T>` struct definition.
 pub fn is_std_box_struct(fields: Vec<BirField>, field_ranges: Vec<Option<WrappingRange>>, types: Vec<BirTypeNode>) -> bool {
     std_box_fields_elem(fields, field_ranges, types) is Option.Some
+}
+
+/// Whether `(fields, field_ranges)` is a `std.Cow<T>` struct definition, whose cell is counted.
+pub fn is_std_cow_struct(fields: Vec<BirField>, field_ranges: Vec<Option<WrappingRange>>, types: Vec<BirTypeNode>) -> bool {
+    is_std_box_struct(fields, field_ranges, types)
+        && field_ranges[0] is Option.Some(r) && r.start == STD_COW_FIELD_RANGE.start
 }
 
 /// Marker range stamped onto `std.ffi.Ctx`'s private `ffi_ctx: u64` field by

@@ -40,7 +40,16 @@ priv fn glue_op_shard_key(op: TypeGlueOp, tag: str) -> str {
     "${pfx}${tag}"
 }
 
-/// Element type of a `std.Box<T>` struct, shared by glue demand walking and composite emission.
+/// Whether `ty` is `std.Cow<T>`: a [[memo_std_box_elem]] struct whose cell counts its handles.
+priv fn memo_is_std_cow(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
+    let BirTypeNode.Struct { def } = m.types[ty.to_u64()] else { return false }
+    let Option.Some(srow) = memo_struct_row(memo, def) else { return false }
+    let sd = m.structs[srow.to_u64()]
+    is_std_cow_struct(sd.fields, sd.field_ranges, m.types)
+}
+
+/// Element type of a `std.Box<T>` or `std.Cow<T>` struct, shared by glue demand walking and
+/// composite emission.
 priv fn memo_std_box_elem(m: BirModule, memo: AbiMemo, ty: u32) -> Option<u32> {
     let BirTypeNode.Struct { def } = m.types[ty.to_u64()] else { return Option.None }
     let Option.Some(srow) = memo_struct_row(memo, def) else { return Option.None }
@@ -135,7 +144,10 @@ priv fn intern_glue_indexed(mut ids: Vec<u32>, mut ops: Vec<std.Flags8<TypeGlueO
     }
     if memo_std_box_elem(m, memo, ty) is Option.Some(elem_ty) {
         // Box<T> glue visits T directly rather than its physical buf<T> slot, and never rehomes.
-        intern_glue_child(mut ids, mut ops, mut idx, m, mut memo, elem_ty, child_ops.without(.Rehome))
+        // A copy of a Cow<T> leaves T alone.
+        let box_ops = child_ops.without(.Rehome)
+        let elem_ops = if memo_is_std_cow(m, memo, ty) { box_ops.without(.Retain) } else { box_ops }
+        intern_glue_child(mut ids, mut ops, mut idx, m, mut memo, elem_ty, elem_ops)
         return id
     }
     let kids = owned_children_memo(m, memo, ty)

@@ -1439,8 +1439,15 @@ test "nominal_closure_stamp matches nominal_closure_mut across TyNode variants, 
         origin: blood.STD_BOX_ORIGIN, ownership: .Affine, align: 4u32,
         fields: [blood.SigField { name: "slot", ty: blood.Ordinal.of(1), has_default: false, private: true }],
     }
-    let box_sig = blood.Sig { hash: blood.check.sig_digest([], box_types, box_node, [], [], []), generics: [], types: box_types, node: box_node }
+    let box_sig = blood.Sig { hash: blood.check.sig_digest([], box_types, box_node, [], [], []), generics: [], types: box_types.clone(), node: box_node }
     let _ = assert_nominal_stamp_ok(nominal_env(box_sig), 1u64, .Reject, buf_bit | rt_need_bit(.BoxAlloc), 1u64)?
+    // `std.Cow` lives in a cell of the same allocator.
+    let cow_node = blood.SigNode.Struct {
+        origin: blood.STD_COW_ORIGIN, ownership: .Affine, align: 0u32,
+        fields: [blood.SigField { name: "slot", ty: blood.Ordinal.of(1), has_default: false, private: true }],
+    }
+    let cow_sig = blood.Sig { hash: blood.check.sig_digest([], box_types, cow_node, [], [], []), generics: [], types: box_types, node: cow_node }
+    let _ = assert_nominal_stamp_ok(nominal_env(cow_sig), 1u64, .Reject, buf_bit | rt_need_bit(.BoxAlloc), 1u64)?
 
     // `direct_type_bits` and `direct_kind_bits` agree on `RuntimeCell` kinds not reachable from `TyNode`.
     let rc_nodes: Vec<compiler.BirTypeNode> = [

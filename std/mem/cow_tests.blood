@@ -1,0 +1,167 @@
+/// Tests for `std.Cow`: copies share one cell until one of them is written to, and mean the same
+/// as deep copies all the while. What only a native build can show (whether a cell is shared, how
+/// many blocks are made) stands behind [[native]], since the BIR VM copies the value instead.
+namespace std.cow_tests;
+
+/// Whether the program runs as machine code that counts no steps.
+priv fn native() -> bool { std.perf.steps() == 0u64 }
+
+@derive(std.Eq, std.Ord, std.Hash, std.Show)
+priv struct Part {
+    name: str
+    rows: Vec<u32>
+}
+
+priv fn part(name: str, n: u32) -> Part {
+    let rows = Vec.with_capacity<u32>(n.to_u64())
+    for i in 0u32..n { rows.push(i) }
+    Part { name: name.clone(), rows: move rows }
+}
+
+test "a copy shares its cell and an edit parts it" {
+    let a = std.Cow.new(part("beam", 100u32))
+    let b = a.clone()
+    if native() { assert std.Cow.shares(a, b) && !a.is_unique() && !b.is_unique() }
+    let own = b.edit()
+    own[0].rows[3] = 77u32
+    assert a.view().rows[3] == 3u32 && b.view().rows[3] == 77u32
+    assert !std.Cow.shares(a, b) && a != b
+    if native() { assert a.is_unique() && b.is_unique() }
+}
+
+test "a copy allocates nothing and an edit of a sole handle writes in place" {
+    let a = std.Cow.new(part("wall", 1000u32))
+    let before = std.perf.heap_allocs()
+    for _ in 0u64..50u64 {
+        let c = a.clone()
+        assert c.view().rows.len() == 1000u64
+    }
+    let own = a.edit()
+    own[0].rows[0] = 5u32
+    if native() { assert std.perf.heap_allocs() == before }
+    assert a.view().rows[0] == 5u32
+}
+
+test "the last handle frees the value, whichever goes last" {
+    for order in 0u64..2u64 {
+        let first: Option<std.Cow<Part>> = .Some(std.Cow.new(part("a", 64u32)))
+        let second = first.clone()
+        if order == 0u64 { first = .None } else { second = .None }
+        let left = first.is_some() != second.is_some()
+        assert left
+        if first is .Some(c) { assert c.view().rows.len() == 64u64 }
+        if second is .Some(c) { assert c.view().name == "a" }
+        if native() {
+            if first is .Some(c) { assert c.is_unique() }
+            if second is .Some(c) { assert c.is_unique() }
+        }
+    }
+}
+
+test "set replaces a shared value for one handle only" {
+    let a = std.Cow.new(1u64)
+    let b = a.clone()
+    a.set(2u64)
+    assert a.view() == 2u64 && b.view() == 1u64
+    a.set(3u64)
+    b.set(4u64)
+    assert a.view() == 3u64 && b.view() == 4u64
+}
+
+test "a vector of shared values copies its handles and an edit changes one row of one copy" {
+    let rows = Vec.with_capacity<std.Cow<Part>>(40)
+    for i in 0u32..40u32 { rows.push(std.Cow.new(part("row", i))) }
+    let before = std.perf.heap_allocs()
+    let copy = rows.clone()
+    if native() { assert std.perf.heap_allocs() <= before + 1u64 }
+    let own = copy[7].edit()
+    own[0].name = "changed"
+    for i in 0u64..40u64 {
+        assert rows[i].view().name == "row"
+        if native() { assert std.Cow.shares(rows[i], copy[i]) == (i != 7u64) }
+    }
+    assert copy[7].view().name == "changed" && copy[7].view().rows.len() == 7u64
+}
+
+test "an optional handle is as wide as a handle" {
+    assert std.mem.size_of<Option<std.Cow<Part>>>() == std.mem.size_of<std.Cow<Part>>()
+    assert std.mem.size_of<std.Cow<Part>>() == std.mem.size_of<std.Box<Part>>()
+    let none: Option<std.Cow<Part>> = .None
+    assert none.clone() is .None
+}
+
+@align(64)
+priv struct Wide { bytes: [u8; 64] }
+
+test "values of any size and alignment keep clear of the count" {
+    let unit = std.Cow.new(())
+    let unit_too = unit.clone()
+    let _ = unit_too.view()
+    let small = std.Cow.new(200u8)
+    let small_too = small.clone()
+    let own = small_too.edit()
+    own[0] = 201u8
+    assert small.view() == 200u8 && small_too.view() == 201u8
+    let wide = std.Cow.new(Wide { bytes: [9u8; 64] })
+    let held = Vec.new<std.Cow<Wide>>()
+    for i in 0u8..20u8 {
+        held.push(wide.clone())
+        let own = held[i.to_u64()].edit()
+        own[0].bytes[63] = i
+    }
+    for i in 0u8..20u8 { assert held[i.to_u64()].view().bytes[63] == i && held[i.to_u64()].view().bytes[0] == 9u8 }
+    assert wide.view().bytes[63] == 9u8
+}
+
+priv enum Chain { End, Link { value: u64, next: std.Cow<Chain> } }
+
+test "a long chain of shared cells is copied at once and freed without a deep stack" {
+    let chain: Chain = .End
+    for i in 0u64..200_000u64 { chain = .Link { value: i, next: std.Cow.new(move chain) } }
+    let copy = chain.clone()
+    if chain is .Link { value, .. } { assert value == 199_999u64 }
+    chain = .End
+    let n = 0u64
+    if copy is .Link { value, next } {
+        n = value
+        if native() { assert next.is_unique() }
+    }
+    assert n == 199_999u64
+}
+
+test "handles compare, order, hash and show as their values do" {
+    let a = std.Cow.new(part("a", 3u32))
+    let same = std.Cow.new(part("a", 3u32))
+    let later = std.Cow.new(part("b", 3u32))
+    assert a == same && a != later
+    assert std.Ord.cmp(a, later) is .Less && std.Ord.cmp(a, same) is .Equal
+    assert std.Hash.hash(a) == std.Hash.hash(same)
+    let shown = ""
+    std.Show.show(std.Cow.new(12u64), mut shown)
+    assert shown == "12"
+}
+
+test "threads copy, read, write and release handles to one value" {
+    let origin = std.Cow.new(part("shared", 512u32))
+    let sums: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(8u64)
+    std.sync.SimPool.with_threads(8u64, || -> () {
+        std.sync.SimPool.par_ranges(8u64, 1u64, |lo, hi| {
+            for t in lo..hi {
+                let mine = origin.clone()
+                let total = 0u64
+                for round in 0u32..500u32 {
+                    let step = mine.clone()
+                    let own = step.edit()
+                    own[0].rows[t] = round
+                    total += step.view().rows[t].to_u64() + mine.view().rows[511].to_u64()
+                }
+                let _ = sums[t].fetch_add(total, std.sync.Ordering.Relaxed)
+            }
+        })
+    })
+    for t in 0u64..8u64 {
+        assert sums[t].load(std.sync.Ordering.Acquire) == 500u64 * 499u64 / 2u64 + 500u64 * 511u64
+        assert origin.view().rows[t] == t.to_u32()
+    }
+    if native() { assert origin.is_unique() }
+}

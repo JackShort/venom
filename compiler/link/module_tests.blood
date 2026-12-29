@@ -269,6 +269,39 @@ test "nominal_struct_def_origin rejects mismatched ranges on @repr(C) and @repr(
     assert bad_mut.field_ranges[0] is .None
 }
 
+priv fn cow_stamped(
+    origin: blood.NominalOrigin, field: compiler.BirField, repr: blood.StructRepr, align: u32,
+    flags: NominalStructFlags, types: Vec<compiler.BirTypeNode>,
+) -> bool fails { blood.Unsupported } {
+    let none_r: Vec<Option<compiler.WrappingRange>> = [.None]
+    let d = nominal_struct_def_origin(12, origin, [field.clone()], move none_r, repr, align, flags, types)?
+    d.field_ranges[0] is .Some(_)
+}
+
+test "nominal_struct_def_origin stamps STD_COW_FIELD_RANGE only on exact std.Cow shape" {
+    let types: Vec<compiler.BirTypeNode> = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Buf { elem: 0 },
+    ]
+    let slot = compiler.BirField { name: "slot", ty: 1, align: 0, private: true }
+    let none_r: Vec<Option<compiler.WrappingRange>> = [.None]
+    let plain = NominalStructFlags { linear: false, interior_mut: false, copy: false }
+    let cow = nominal_struct_def_origin(10, blood.STD_COW_ORIGIN, [slot.clone()], none_r.clone(), .Default, 0, plain, types)?
+    assert compiler.is_std_cow_struct(cow.fields, cow.field_ranges, types) && compiler.is_std_box_struct(cow.fields, cow.field_ranges, types)
+    let as_box = compiler.BirStructDef { def: 11, fields: [slot.clone()], field_ranges: [.Some(compiler.STD_BOX_FIELD_RANGE)] }
+    assert !compiler.is_std_cow_struct(as_box.fields, as_box.field_ranges, types)
+
+    assert cow_stamped(blood.STD_COW_ORIGIN, slot, .Default, 0, plain, types)?
+    assert !cow_stamped(blood.NominalOrigin { a: 9, b: 9 }, slot, .Default, 0, plain, types)?
+    assert !cow_stamped(blood.STD_COW_ORIGIN, compiler.BirField { name: "slot", ty: 1, private: false }, .Default, 0, plain, types)?
+    assert !cow_stamped(blood.STD_COW_ORIGIN, compiler.BirField { name: "items", ty: 1, private: true }, .Default, 0, plain, types)?
+    assert !cow_stamped(blood.STD_COW_ORIGIN, compiler.BirField { name: "slot", ty: 0, private: true }, .Default, 0, plain, types)?
+    assert !cow_stamped(blood.STD_COW_ORIGIN, compiler.BirField { name: "slot", ty: 1, align: 16, private: true }, .Default, 0, plain, types)?
+    assert !cow_stamped(blood.STD_COW_ORIGIN, slot, .Transparent, 0, plain, types)?
+    assert !cow_stamped(blood.STD_COW_ORIGIN, slot, .Default, 16, plain, types)?
+    assert !cow_stamped(blood.STD_COW_ORIGIN, slot, .Default, 0, NominalStructFlags { linear: false, interior_mut: true, copy: false }, types)?
+}
+
 test "nominal_struct_def_origin stamps STD_NON_EMPTY_VEC_FIELD_RANGE only on exact std.NonEmptyVec shape" {
     let types: Vec<compiler.BirTypeNode> = [
         compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
