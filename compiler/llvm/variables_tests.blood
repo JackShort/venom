@@ -99,3 +99,114 @@ test "DWARF callable display names cover compound arms, fallbacks, and depth and
     let id_ll = dwarf_emit_one(mut md, m, mut memo, mut types, fn_long_lbl)
     assert md.nodes[id_ll].contains("name: \"fn($long_lbl, ...) -> ...\"")
 }
+
+test "dwarf_declare emits dbg.declare only for local allocas and dbg.value(DW_OP_deref) for non-alloca pointers" {
+    let m = empty_module()
+    // 0: u64, 1: struct Pair { a: u64, b: u64 }
+    let u64_ty = 0u32
+    let pair_ty = 1u32
+    let pair_def = 0u32
+    m.refs = [tlayout(0xD101)]
+    m.types = [ty_scalar(.U64), .Struct { def: pair_def }]
+    m.structs = [BirStructDef {
+        def: pair_def,
+        fields: [BirField { name: "a", ty: u64_ty }, BirField { name: "b", ty: u64_ty }],
+        field_ranges: [.None, .None],
+    }]
+    m.struct_order = [pair_def]
+
+    // Direct unit check on every pointer-like `SlotStorage` form.
+    let memo = emit_memo(m)
+    let md = module_metadata_lines_at(.Lines, "decl.blood", "/work", 0)
+    let file = shared_node(mut md, line_file_node("decl.blood", "/work"))
+    let sp = next_node(md)
+    md.nodes.push("distinct !DISubprogram(name: \"f\", scope: !$file, file: !$file, line: 1, spFlags: DISPFlagDefinition, unit: !0)")
+    let ty_id = shared_node(mut md, "!DIBasicType(name: \"u64\", size: 64, encoding: DW_ATE_unsigned)")
+    let em = Emit { out: "", memo, md, traps: trap_table(), glue: [], flags: unit_flags(), bounds: .Checked }
+    dwarf_declare(mut em, .Ptr { name: "%slot_0" }, "loc_alloca", ty_id, file, sp, 10u32, 0u64)
+    dwarf_declare(mut em, .Ptr { name: "%arg_0" }, "inout_param", ty_id, file, sp, 11u32, 1u64)
+    dwarf_declare(mut em, .Ptr { name: "%__sret" }, "sret_out", ty_id, file, sp, 12u32, 0u64)
+    dwarf_declare(mut em, .Ptr { name: "%ip_pay_0" }, "inplace_pay", ty_id, file, sp, 13u32, 0u64)
+    dwarf_declare(mut em, .SsaView { ptr: "%arg_1", cell: "%vcell_1" }, "thin_view", ty_id, file, sp, 14u32, 2u64)
+    dwarf_declare(mut em, .IndirectPtr { cell: "%__tre_p_0" }, "tre_param", ty_id, file, sp, 15u32, 3u64)
+
+    assert em.out.contains("call void @llvm.dbg.declare(metadata ptr %slot_0, metadata !") && !em.out.contains("@llvm.dbg.value(metadata ptr %slot_0,")
+    assert em.out.contains("call void @llvm.dbg.value(metadata ptr %arg_0, metadata !") && !em.out.contains("@llvm.dbg.declare(metadata ptr %arg_0,")
+    assert em.out.contains("call void @llvm.dbg.value(metadata ptr %__sret, metadata !") && !em.out.contains("@llvm.dbg.declare(metadata ptr %__sret,")
+    assert em.out.contains("call void @llvm.dbg.value(metadata ptr %ip_pay_0, metadata !") && !em.out.contains("@llvm.dbg.declare(metadata ptr %ip_pay_0,")
+    assert em.out.contains("call void @llvm.dbg.declare(metadata ptr %vcell_1, metadata !")
+    assert em.out.contains("call void @llvm.dbg.declare(metadata ptr %__tre_p_0, metadata !")
+    assert std.text.count(em.out, "!DIExpression(DW_OP_deref)") == 4u64
+
+    // End-to-end `LocateMode.Lines` emission: `mut w: Pair` (`%arg_0`) uses `dbg.value(DW_OP_deref)`
+    // while local `tmp: u64` (`%slot_1`) stays `dbg.declare`, and the result compiles cleanly at `-O3`.
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let bor_rc = RcFlags { borrowed: true, needs_zero: false }
+    let eo = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+    let p_w0 = BirPlace { root: 0u32, projections: [.Field { field_idx: 0u64, field_ty: u64_ty }] }
+    let p_tmp = BirPlace { root: 1u32, projections: [] }
+    let fn_mut = BirFunction {
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [BirParam { name: "w", slot: 0u32, ty: pair_ty, convention: .Inout }],
+        return_type: u64_ty,
+        slots: [
+            BirSlot { id: 0u32, name: "w", ty: pair_ty, kind: .ParamInout, pres_local: .Some(0u32) },
+            BirSlot { id: 1u32, name: "tmp", ty: u64_ty, kind: .Local, pres_local: .Some(1u32) },
+        ],
+        reg_types: [u64_ty, u64_ty],
+        blocks: [BirBlock {
+            id: 0u32, label: "entry",
+            insts: [
+                BirInst { origin: .Some(0u32), op: .LoadPlace { dst: 0u32, place: p_w0.clone() }, body_start: 0, body_len: 0, ownership: .Some(.Copy { dst: 0u32, access: .Root { at: p_w0 } }) },
+                BirInst { origin: .Some(1u32), op: .StorePlace { place: p_tmp.clone(), src: 0u32 }, body_start: 0, body_len: 0, ownership: .Some(.Fill { access: .Root { at: p_tmp.clone() }, src: .Inspect { reg: 0u32 } }) },
+                BirInst { origin: .Some(1u32), op: .LoadPlace { dst: 1u32, place: p_tmp.clone() }, body_start: 0, body_len: 0, ownership: .Some(.Copy { dst: 1u32, access: .Root { at: p_tmp } }) },
+            ],
+            term: .Return { value: 1u32, origin: .Some(1u32) },
+            loop_origin: Option.None,
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        counted: .Some(FnOwnership {
+            regs: [no_rc, no_rc],
+            slots: [bor_rc, no_rc],
+            blocks: [BlockOwnership {
+                dead_on_entry: [],
+                entry: [.Init, .Uninit],
+                insts: [
+                    eo.clone(),
+                    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [SlotChange { slot: 1u32, state: .Init }] },
+                    eo,
+                ],
+            }],
+        }),
+    }
+    let self_syms = test_fn_syms("dbg_mut_pair", Option.None)?
+    let pair_hash = ref_layout_or_gap(m, pair_def, "struct")?
+    let target = if std.os.linux() { "x86_64-unknown-linux-gnu" } else { "arm64-apple-darwin" }
+    let ir = emit_fn_unit(UnitInput {
+        target: target.clone(), self_sym: self_syms, function: fn_mut, steps: .Off,
+        located: false, unchecked_bounds: false, recoverable_handles: false,
+        types: m.types,
+        structs: [UnitStructDef {
+            def: pair_def, hash: pair_hash,
+            fields: [BirField { name: "a", ty: u64_ty }, BirField { name: "b", ty: u64_ty }],
+            field_ranges: [.None, .None], label: "Pair",
+        }],
+        enums: [], callees: [], runtime: [], services: [], consts: [], rt_decls: [], leaves: [],
+        locate: .Lines,
+        source: .Some(UnitSource {
+            file: "dbg_pair.blood", dir: "/work", name: "dbg_mut_pair",
+            locals: ["w", "tmp"], explicit_params: 1u32, line: 20u32,
+            expr_locs: [SourceLineCol { line: 21u32, col: 5u32 }, SourceLineCol { line: 22u32, col: 5u32 }],
+            scopes: SourceScopes { parent: [0u32, 0u32], expr: [0u32, 1u32] },
+        }),
+    })?
+    assert ir.contains("call void @llvm.dbg.value(metadata ptr %arg_0, metadata !")
+    assert ir.contains("!DIExpression(DW_OP_deref)")
+    assert !ir.contains("call void @llvm.dbg.declare(metadata ptr %arg_0,")
+    assert ir.contains("call void @llvm.dbg.declare(metadata ptr %slot_1, metadata !")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        if cc != "" { bf_clang_o3(cc, "dbg_mut_pair", target, ir)? }
+    }
+}

@@ -328,7 +328,19 @@ priv fn dwarf_declare(mut e: Emit, storage: SlotStorage, name: str, ty: u64, fil
     e.md.nodes.push("distinct !DILocalVariable(name: \"${llvm_bytes(name)}\", ${arg}scope: !$sp, file: !$file, line: $line, type: !$ty)")
     let loc = debug_location(mut e.md, sp, line.to_u64())
     match storage {
-        .Ptr { name: ptr } | .SsaView { cell: ptr, .. } =>
+        // `llvm.dbg.declare` requires a function-owned `alloca`: attaching it to a pointer
+        // argument (`%arg_*`), `%__sret`, or an in-place enum GEP (`%ip_*`) lets LLVM's inliner
+        // graft callee `dbg.declare`s onto caller allocas, causing SROA to explode into
+        // O(inlines * stores) `#dbg_value` records. Non-alloca pointers describe their referent
+        // via `llvm.dbg.value(..., !DIExpression(DW_OP_deref))` instead.
+        .Ptr { name: ptr } => {
+            if ptr.starts_with("%slot_") {
+                e.out.push("  call void @llvm.dbg.declare(metadata ptr $ptr, metadata !$var_id, metadata !DIExpression()), !dbg !$loc\n")
+            } else {
+                e.out.push("  call void @llvm.dbg.value(metadata ptr $ptr, metadata !$var_id, metadata !DIExpression(DW_OP_deref)), !dbg !$loc\n")
+            }
+        }
+        .SsaView { cell: ptr, .. } =>
             e.out.push("  call void @llvm.dbg.declare(metadata ptr $ptr, metadata !$var_id, metadata !DIExpression()), !dbg !$loc\n")
         .IndirectPtr { cell } =>
             e.out.push("  call void @llvm.dbg.declare(metadata ptr $cell, metadata !$var_id, metadata !DIExpression(DW_OP_deref)), !dbg !$loc\n")
