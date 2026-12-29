@@ -2407,9 +2407,14 @@ test "own P1-3: BorrowedFd forwards backing owner loan across in-place Option<Fd
     let v_move = probe_actual(compile_probe_closed_home(bad_move_param, ".bad")?)
     assert v_move == "view_escapes" || v_move == "live_view"
 
-    // 4. Returning a real stack pointer `Option<view Fd>` to the pattern-bound local `f` is still refused!
-    let bad_stack_ptr = "${hdr}fn bad(w: view Watcher) -> std.Option<view std.os.Fd> { match w.fd { std.Option.Some { value: f } => std.Option.Some { value: f }, std.Option.None => std.Option.None } }"
-    assert probe_actual(compile_probe_closed_home(bad_stack_ptr, ".bad")?) == "view_escapes"
+    // 4. `Option<view Fd>` of the pattern-bound `f` looks at `w.fd` itself, never at a copy on the
+    //    stack: fine for the caller's `w`, refused for one that ends here.
+    let match_fd = "match w.fd { std.Option.Some { value: f } => std.Option.Some { value: f }, std.Option.None => std.Option.None }"
+    let ok_place = "${hdr}fn ok(w: view Watcher) -> std.Option<view std.os.Fd> { ${match_fd} }"
+    assert probe_actual(compile_probe_closed_home(ok_place, ".ok")?) == "accepted"
+    let bad_stack_ptr = "${hdr}fn bad(move w: Watcher) -> std.Option<view std.os.Fd> { defer close_watcher(move w); ${match_fd} }"
+    let v_stack = probe_actual(compile_probe_closed_home(bad_stack_ptr, ".bad")?)
+    assert v_stack == "view_escapes" || v_stack == "live_view"
 }
 
 /// Audit #49 (P1): an open callback call may keep a copy of any argument in the callable's own

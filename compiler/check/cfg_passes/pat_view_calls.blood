@@ -1,0 +1,162 @@
+/// Which pattern bindings a call lends out for longer than they live (`shown.view()` returned from the
+/// arm of `.Some(shown)`), for the promotion in `pat_view.blood`. A view that ends with the binding
+/// leaves it the copy it is: promoting would also send every sibling arm through the matched place.
+namespace blood.check;
+
+/// A call that reads binding `local`, with a result that may hold the address of what it read.
+@derive(Copy)
+priv struct BindingCall { op: u64, local: u64 }
+
+/// `TypeQuery.may_hold_place`, asked once per type of a body.
+priv struct PlaceTypes {
+    query: blood.own.TypeQuery
+    known: Vec<Option<bool>>
+}
+
+/// Where a view that a call made may be by the end of the body.
+priv struct ViewHolders {
+    temps: Vec<bool>
+    locals: Vec<bool>
+}
+
+priv fn place_types(types: blood.Types) -> PlaceTypes {
+    PlaceTypes { query: blood.own.TypeQuery.new(), known: Vec.filled(types.nodes.len(), Option<bool>.None) }
+}
+
+priv fn PlaceTypes.may_hold(mut p: PlaceTypes, env: Env, g: blood.cfg.Cfg, types: blood.Types, ty: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(ty)
+    if i >= p.known.len() { return true }
+    if p.known[i] is .Some(hit) { return hit }
+    let may = blood.own.TypeQuery.may_hold_place(mut p.query, g.header.hash, types, env.sigs, ty)
+    p.known[i] = .Some(may)
+    may
+}
+
+/// The calls of `g` that read a local a pattern may have bound and may hand its address on.
+priv fn pat_view_binding_calls(env: Env, g: blood.cfg.Cfg, types: blood.Types, mut tys: PlaceTypes) -> Vec<BindingCall> {
+    let calls: Vec<BindingCall> = []
+    if !g.locals.rows.any({ l => l.role is blood.LocalRole.PatternRoot { exit: blood.PatternExit.Whole } }) { return calls }
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Call { dst, args, conventions, .. } = g.ops.rows[oi] else { continue }
+        for j in 0..args.len() {
+            if j >= conventions.len() || !(conventions[j] is blood.Binder.View) { continue }
+            let blood.cfg.Arg.Site { site } = args[j] else { continue }
+            let u = g.uses.rows[blood.Ordinal.index(site)]
+            if !pat_view_is_read(u.how) { continue }
+            let blood.cfg.Root.Local { local } = g.places.rows[blood.Ordinal.index(u.place)].root else { continue }
+            let li = blood.Ordinal.index(local)
+            if li < g.header.param_count.to_u64() || !(g.locals.rows[li].role is blood.LocalRole.User) { continue }
+            if !tys.may_hold(env, g, types, g.temp_ty(dst)) { break }
+            calls.push(BindingCall { op: oi, local: li })
+        }
+    }
+    calls
+}
+
+/// Whether the view `call` made of its binding is still read once the binding's scope has ended, or
+/// leaves the body: by its result, or in a local of the caller or of an enclosing body (`outer`).
+priv fn pat_view_outlives_binding(env: Env, g: blood.cfg.Cfg, types: blood.Types, mut tys: PlaceTypes, outer: Vec<bool>, call: BindingCall) -> bool {
+    let blood.cfg.Op.Call { dst, .. } = g.ops.rows[call.op] else { return false }
+    let held = ViewHolders { temps: Vec.filled(g.temps.rows.len(), false), locals: Vec.filled(g.locals.rows.len(), false) }
+    held.temps[blood.Ordinal.index(dst)] = true
+    let grew = true
+    while grew {
+        grew = false
+        for op in g.ops.rows {
+            if op.defined_temp() is .Some(t) && !held.temps[blood.Ordinal.index(t)] && pat_view_op_reads(g, held, op)
+                && tys.may_hold(env, g, types, g.temp_ty(t)) {
+                held.temps[blood.Ordinal.index(t)] = true
+                grew = true
+            }
+            match op {
+                blood.cfg.Op.Fill { dst: to, src } => if held.temps[blood.Ordinal.index(src)] {
+                    let blood.cfg.Root.Local { local } = g.places.rows[blood.Ordinal.index(to)].root else { return true }
+                    if pat_view_hold_local(env, g, types, mut tys, mut held, local) { grew = true }
+                }
+                blood.cfg.Op.Bind { local, site } => if pat_view_site_held(g, held, site) {
+                    if pat_view_hold_local(env, g, types, mut tys, mut held, local) { grew = true }
+                }
+                // A call may leave it in what it was lent to write (`out.push(v)`).
+                blood.cfg.Op.Call { args, .. } | blood.cfg.Op.Intrinsic { args, .. } => if pat_view_op_reads(g, held, op) {
+                    for a in args {
+                        let blood.cfg.Arg.Site { site } = a else { continue }
+                        let u = g.uses.rows[blood.Ordinal.index(site)]
+                        if !(u.how is blood.cfg.Use.Mut) { continue }
+                        let blood.cfg.Root.Local { local } = g.places.rows[blood.Ordinal.index(u.place)].root else { return true }
+                        if pat_view_hold_local(env, g, types, mut tys, mut held, local) { grew = true }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    for li in 0..held.locals.len() {
+        if held.locals[li] && (li < g.header.param_count.to_u64() || (li < outer.len() && outer[li])) { return true }
+    }
+    let at: Vec<(u64, u64)> = []
+    for bi in 0..g.blocks.rows.len() {
+        let blk = g.blocks.rows[bi]
+        match blk.term {
+            blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value, .. } | blood.cfg.Term.Nonlocal { value: .Some(value), .. } =>
+                if held.temps[blood.Ordinal.index(value)] { return true }
+            _ => ()
+        }
+        for ea in blk.edge_args { if ea.args.any({ t => held.temps[blood.Ordinal.index(t)] }) { return true } }
+        for pos in 0..blk.ops.len() {
+            if g.ops.rows[blood.Ordinal.index(blk.ops[pos])] is blood.cfg.Op.ScopeEnd { locals }
+                && locals.any({ l => blood.Ordinal.index(l) == call.local }) { at.push((bi, pos + 1)) }
+        }
+    }
+    // Every way on from the scope's end, up to where the call makes the next view.
+    let seen = Vec.filled(g.blocks.rows.len(), false)
+    let next = 0u64
+    while next < at.len() {
+        let (bi, from) = at[next]
+        next = next + 1
+        let blk = g.blocks.rows[bi]
+        let again = for pos in from..blk.ops.len() {
+            let oi = blood.Ordinal.index(blk.ops[pos])
+            if pat_view_op_reads(g, held, g.ops.rows[oi]) { return true }
+            if oi == call.op { break true }
+        } else { false }
+        if again { continue }
+        if blk.term is blood.cfg.Term.Switch { on, .. } && held.temps[blood.Ordinal.index(on)] { return true }
+        for to in blood.cfg.term_targets(blk.term) {
+            let ti = blood.Ordinal.index(to)
+            if !seen[ti] { seen[ti] = true; at.push((ti, 0)) }
+        }
+    }
+    false
+}
+
+/// Adds `local` to what may hold the view. Whether it is new.
+priv fn pat_view_hold_local(env: Env, g: blood.cfg.Cfg, types: blood.Types, mut tys: PlaceTypes, mut held: ViewHolders, local: blood.LocalId) -> bool {
+    let li = blood.Ordinal.index(local)
+    if held.locals[li] || !tys.may_hold(env, g, types, g.locals.rows[li].ty) { return false }
+    held.locals[li] = true
+    true
+}
+
+priv fn pat_view_site_held(g: blood.cfg.Cfg, held: ViewHolders, site: blood.cfg.UseId) -> bool {
+    match g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].root {
+        blood.cfg.Root.Local { local } => held.locals[blood.Ordinal.index(local)]
+        blood.cfg.Root.Temp { temp } => held.temps[blood.Ordinal.index(temp)]
+        _ => false
+    }
+}
+
+/// Whether `op` reads a temp or place that may hold the view.
+priv fn pat_view_op_reads(g: blood.cfg.Cfg, held: ViewHolders, op: blood.cfg.Op) -> bool {
+    match op {
+        blood.cfg.Op.Read { site, .. } | blood.cfg.Op.Bind { site, .. } | blood.cfg.Op.SpliceMut { site } => pat_view_site_held(g, held, site)
+        blood.cfg.Op.Fill { src, .. } => held.temps[blood.Ordinal.index(src)]
+        blood.cfg.Op.Make { parts, .. } => parts.any({ t => held.temps[blood.Ordinal.index(t)] })
+        blood.cfg.Op.Closure { captures, .. } => captures.any({ site => pat_view_site_held(g, held, site) })
+        blood.cfg.Op.Call { args, .. } | blood.cfg.Op.Intrinsic { args, .. } | blood.cfg.Op.Pure { args, .. } =>
+            args.any({ a => match a {
+                blood.cfg.Arg.Temp { temp } => held.temps[blood.Ordinal.index(temp)]
+                blood.cfg.Arg.Site { site } => pat_view_site_held(g, held, site)
+            } })
+        blood.cfg.Op.Assert | blood.cfg.Op.Enter | blood.cfg.Op.Leave | blood.cfg.Op.ScopeEnd => false
+    }
+}

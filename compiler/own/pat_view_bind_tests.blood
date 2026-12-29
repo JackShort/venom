@@ -157,7 +157,7 @@ test "pat view binds: is, let-else, let-struct, nested, or, guard, multi-field, 
 }
 
 test "pat view binds: indexed payload views keep their lender" {
-    // Call-returned view promotion is deferred to avoid promoting sibling arms (#5039, #789).
+    // A view a call returns promotes its binding only when it outlives it, to leave sibling arms as they are (#5039, #789).
     let pre = """
         struct Item { n: u64 }
         struct Catalog { rows: std.Vec<std.Vec<std.Option<Item>>> }
@@ -343,6 +343,48 @@ test "pat view binds: escaping pattern views are refused" {
     pv_chk(mut errs, "esc_fieldless_copy_enum", pv("fn f(c: Color) -> view Color from { c } { match c { other => { let k: view Color = other; k } } }", ".f")?, "view_escapes")
     pv_chk(mut errs, "esc_wrong_from", pv("fn f(a: Rec, b: Rec) -> std.Option<view Rec> from { a } { match b { Rec.Cons { tail, .. } => { let k: view Rec = tail; std.Option.Some { value: k } }, Rec.Nil => std.Option.None } }", ".f")?, "view_escapes")
     if errs != 0u64 { fail PvMismatch { msg: "escaping" } }
+}
+
+/// A view that a call makes of a binding looks at the matched place, not at a copy in this frame.
+test "pat view binds: a view a call returns of a binding borrows the matched place" {
+    let see = "fn see(w: Wrap) -> view Rec from { w } { w.inner }\nfn size(w: Wrap) -> u64 { use_view(w.inner) }\nstruct Line { rec: Rec, shown: std.Option<Wrap>, n: u64 }\n"
+    let errs = 0u64
+    pv_chk(mut errs, "call_match", pv("${see}fn f(o: std.Option<Wrap>) -> std.Option<view Rec> from { o } { match o { std.Option.Some { value } => std.Option.Some { value: see(value) }, std.Option.None => std.Option.None } }", ".f")?, "accepted")
+    pv_chk(mut errs, "call_let_else", pv("${see}fn f(l: Line) -> std.Option<view Rec> from { l } { let std.Option.Some { value } = l.shown else { return std.Option.Some { value: l.rec } }; std.Option.Some { value: see(value) } }", ".f")?, "accepted")
+    pv_chk(mut errs, "call_is_bare", pv("${see}fn f(l: view Line) -> view Rec from { l } { let std.Option.Some { value } = l.shown else { return l.rec }; see(value) }", ".f")?, "accepted")
+    pv_chk(mut errs, "call_generic", pv("${see}struct Bx<T> { v: T }\nfn peek<T>(b: Bx<T>) -> view T from { b } { b.v }\nfn f<T>(o: std.Option<Bx<T>>) -> std.Option<view T> from { o } { match o { std.Option.Some { value } => std.Option.Some { value: peek<T>(value) }, std.Option.None => std.Option.None } }", ".f")?, "accepted")
+    pv_chk(mut errs, "call_esc_local", pv("${see}fn f() -> std.Option<view Rec> { let o = std.Option.Some { value: Wrap { inner: make_rec() } }; match o { std.Option.Some { value } => std.Option.Some { value: see(value) }, std.Option.None => std.Option.None } }", ".f")?, "view_escapes")
+    pv_chk(mut errs, "call_esc_move_param", pv("${see}fn f(move o: std.Option<Wrap>) -> std.Option<view Rec> { match o { std.Option.Some { value } => std.Option.Some { value: see(value) }, std.Option.None => std.Option.None } }", ".f")?, "view_escapes")
+    pv_chk(mut errs, "call_overwrite", pv("${see}fn f(mut l: Line) -> u64 { match l.shown { std.Option.Some { value } => { let k = see(value); l.shown = std.Option.None; use_view(k) }, std.Option.None => 0u64 } }", ".f")?, "live_view")
+    pv_chk(mut errs, "call_loop_carried", pv("${see}fn f(ls: std.Vec<Line>, d: Rec) -> u64 { let best: view Rec = d; for l in ls { if l.shown is std.Option.Some { value } { best = see(value) } }; use_view(best) }", ".f")?, "accepted")
+    pv_chk(mut errs, "call_let_value", pv("${see}fn f(l: Line) -> u64 { let k: view Rec = match l.shown { std.Option.Some { value } => see(value), std.Option.None => l.rec }; use_view(k) }", ".f")?, "accepted")
+    pv_chk(mut errs, "call_pushed", pv("${see}fn f(ls: std.Vec<Line>) -> u64 { let out = std.buf_new<view Rec>(); for l in ls { if l.shown is std.Option.Some { value } { std.buf_push<view Rec>(mut out, see(value)) } }; std.buf_len<view Rec>(out) }", ".f")?, "accepted")
+    // A view that ends with the binding, or a result that can't hold one, leaves the binding the copy it is.
+    for body in [
+        "match o { std.Option.Some { value } => size(value), std.Option.None => 0u64 }",
+        "match o { std.Option.Some { value } => use_view(see(value)), std.Option.None => 0u64 }",
+        "match o { std.Option.Some { value } => { let k = see(value); use_view(k) + use_view(k) }, std.Option.None => 0u64 }",
+        "let n = 0u64; for _i in 0u64..3u64 { if o is std.Option.Some { value } { let k = see(value); n = n + use_view(k) } }; n",
+    ] {
+        let p = compile_probe("${PAT_VIEW_STD}${see}fn f(o: std.Option<Wrap>) -> u64 { ${body} }", ".f")?
+        assert p.verdict == "accepted"
+        assert !pv_has_variant_lend(p.cfg)
+    }
+    if errs != 0u64 { fail PvMismatch { msg: "call results" } }
+}
+
+/// `line.shown` of a local `line: view Line` is a place of what `line` looks at.
+test "pat view binds: a match behind a view borrows what the view does" {
+    let see = "fn see(w: Wrap) -> view Rec from { w } { w.inner }\nstruct Line { rec: Rec, shown: std.Option<Wrap> }\nstruct Book { lines: std.Vec<Line> }\nfn line(b: Book, i: u64) -> view Line from { b } { b.lines[i] }\n"
+    let errs = 0u64
+    pv_chk(mut errs, "behind_let", pv("${see}fn f(b: Book) -> std.Option<view Rec> from { b } { let l: view Line = line(b, 0u64); let std.Option.Some { value } = l.shown else { return std.Option.Some { value: l.rec } }; std.Option.Some { value: see(value) } }", ".f")?, "accepted")
+    pv_chk(mut errs, "behind_call", pv("${see}fn f(b: Book) -> std.Option<view Rec> from { b } { match line(b, 0u64).shown { std.Option.Some { value } => std.Option.Some { value: see(value) }, std.Option.None => std.Option.None } }", ".f")?, "accepted")
+    pv_chk(mut errs, "behind_lend", pv("${see}fn f(l: view Line) -> std.Option<view Wrap> from { l } { match l.shown { std.Option.Some { value } => { let k: view Wrap = value; std.Option.Some { value: k } }, std.Option.None => std.Option.None } }", ".f")?, "accepted")
+    pv_chk(mut errs, "behind_twice", pv("${see}fn f(b: Book) -> std.Option<view Rec> from { b } { let l = line(b, 0u64); match l.shown { std.Option.Some { value } => match value.inner { Rec.Cons { tail, .. } => { let k: view Rec = tail; std.Option.Some { value: k } }, Rec.Nil => std.Option.None }, std.Option.None => std.Option.None } }", ".f")?, "accepted")
+    pv_chk(mut errs, "behind_esc_local", pv("${see}fn f() -> std.Option<view Rec> { let own = Line { rec: Rec.Nil, shown: std.Option.Some { value: Wrap { inner: make_rec() } } }; let l: view Line = own; match l.shown { std.Option.Some { value } => std.Option.Some { value: see(value) }, std.Option.None => std.Option.None } }", ".f")?, "view_escapes")
+    pv_chk(mut errs, "behind_esc_move", pv("${see}fn f(move b: Book) -> std.Option<view Rec> { let l = line(b, 0u64); match l.shown { std.Option.Some { value } => std.Option.Some { value: see(value) }, std.Option.None => std.Option.None } }", ".f")?, "view_escapes")
+    pv_chk(mut errs, "behind_overwrite", pv("${see}fn f(mut b: Book) -> u64 { let l = line(b, 0u64); let k: view Rec = match l.shown { std.Option.Some { value } => see(value), std.Option.None => l.rec }; b = Book { lines: std.Vec.new<Line>() }; use_view(k) }", ".f")?, "live_view")
+    if errs != 0u64 { fail PvMismatch { msg: "behind a view" } }
 }
 
 test "pat view binds: read-only provenance is preserved" {
