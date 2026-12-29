@@ -197,6 +197,35 @@ test "scope escape: a view of a binding that outlives its block stays accepted" 
     assert match_arm == "accepted"
 }
 
+test "scope escape: a mutable part behind a local slice borrows what the slice does, for an open T too" {
+    let std_fns = "fn std.buf.slice_mut<T>(mut b: buf<T>, start: u64, end: u64) -> [T] = @intrinsic(\"buf_slice_mut\")\nfn all<T>(mut v: std.Vec<T>) -> [T] from { v } { std.buf.slice_mut<T>(mut v.items, 0u64, 1u64) }\n"
+    let part = "${std_fns}fn part<T>(mut b: std.Vec<std.Vec<T>>) -> [T] from { b } { let own = all<std.Vec<T>>(mut b); all<T>(mut own[0u64]) }\n"
+    assert scope_verdict(part, ".part")? == "accepted"
+    assert scope_verdict("${std_fns}fn part(mut b: std.Vec<std.Vec<u64>>) -> [u64] from { b } { let own = all<std.Vec<u64>>(mut b); all<u64>(mut own[0u64]) }", ".part")? == "accepted"
+    // The same through a further local slice, whichever way it was made.
+    let deep = "${std_fns}fn deep<T>(mut b: std.Vec<std.Vec<std.Vec<T>>>) -> [T] from { b } { let own = all<std.Vec<std.Vec<T>>>(mut b); let mid = all<std.Vec<T>>(mut own[0u64]); all<T>(mut mid[0u64]) }"
+    assert scope_verdict(deep, ".deep")? == "accepted"
+    assert scope_verdict("${std_fns}struct Node { kids: std.Vec<Node> }\nfn kid(mut n: Node, left: bool) -> [Node] from { n } { let own = all<Node>(mut n.kids); let mid = if left { all<Node>(mut own[0u64].kids) } else { all<Node>(mut own[1u64].kids) }; all<Node>(mut mid[0u64].kids) }", ".kid")? == "accepted"
+    assert scope_verdict("${std_fns}fn bad<T>(move b: std.Vec<std.Vec<std.Vec<T>>>) -> [T] { let own = all<std.Vec<std.Vec<T>>>(mut b); let mid = all<std.Vec<T>>(mut own[0u64]); all<T>(mut mid[0u64]) }", ".bad")? == "view_escapes"
+    assert scope_verdict("${std_fns}struct Node { kids: std.Vec<Node> }\nfn bad(mut n: Node, move m: Node, left: bool) -> [Node] from { n } { let mid = if left { all<Node>(mut n.kids) } else { all<Node>(mut m.kids) }; all<Node>(mut mid[0u64].kids) }", ".bad")? == "view_escapes"
+    // The caller writes through the part as through its own elements, whether or not the callees in
+    // between state a `from`: read-only elements stay read-only.
+    let bare = "${std_fns}fn bare<T>(mut v: std.Vec<T>) -> [T] { std.buf.slice_mut<T>(mut v.items, 0u64, 1u64) }\nfn deep<T>(mut b: std.Vec<std.Vec<std.Vec<T>>>) -> [T] from { b } { let own = bare<std.Vec<std.Vec<T>>>(mut b); let mid = bare<std.Vec<T>>(mut own[0u64]); bare<T>(mut mid[0u64]) }\n"
+    assert scope_verdict("${bare}fn go(mut b: std.Vec<std.Vec<std.Vec<u64>>>) { let p = deep<u64>(mut b); p[0u64] = 5u64 }", ".go")? == "accepted"
+    let put = "${bare}fn put(mut v: std.Vec<[u64]>) { let p = bare<[u64]>(mut v); p[0u64][0u64] = 5u64 }\nfn dig(mut v: std.Vec<std.Vec<std.Vec<[u64]>>>) { let p = deep<[u64]>(mut v); p[0u64][0u64] = 5u64 }\n"
+    for f in [".put", ".dig"] { assert scope_verdict(put, f)? == "accepted" }
+    assert scope_verdict("${put}fn bad(xs: [u64]) { let b = std.Vec.new<[u64]>(); b.push(xs); let p = bare<[u64]>(mut b); p[0u64][0u64] = 5u64 }", ".bad")? == "cannot_mutate_immutable_borrow"
+    assert scope_verdict("${put}fn bad(xs: [u64]) { let b = std.Vec.new<[u64]>(); b.push(xs); put(mut b) }", ".bad")? == "cannot_mutate_immutable_borrow"
+    assert scope_verdict("${put}fn bad(xs: [u64]) { let c = std.Vec.new<[u64]>(); c.push(xs); let m = std.Vec.new<std.Vec<[u64]>>(); m.push(c); let b = std.Vec.new<std.Vec<std.Vec<[u64]>>>(); b.push(m); dig(mut b) }", ".bad")? == "cannot_mutate_immutable_borrow"
+    // What the slice looks at is this frame's.
+    assert scope_verdict("${std_fns}fn bad<T>(move x: std.Vec<T>) -> [T] { let b = std.Vec.new<std.Vec<T>>(); b.push(x); let own = all<std.Vec<T>>(mut b); all<T>(mut own[0u64]) }", ".bad")? == "view_escapes"
+    assert scope_verdict("${std_fns}fn bad<T>(move b: std.Vec<std.Vec<T>>) -> [T] { let own = all<std.Vec<T>>(mut b); all<T>(mut own[0u64]) }", ".bad")? == "view_escapes"
+    assert scope_verdict("${std_fns}fn bad<T>(move x: std.Vec<T>) -> [T] { let own: [std.Vec<T>; 1] = [x]; all<T>(mut own[0u64]) }", ".bad")? == "view_escapes"
+    // The part still borrows the caller's place, and its slice while it lives.
+    assert scope_verdict("${part}fn bad(mut b: std.Vec<std.Vec<u64>>) -> u64 { let p = part<u64>(mut b); b = std.Vec.new<std.Vec<u64>>(); p[0u64] }", ".bad")? == "live_view"
+    assert scope_verdict("${std_fns}fn bad<T>(mut b: std.Vec<std.Vec<T>>) -> [T] from { b } { let own = all<std.Vec<T>>(mut b); let p = all<T>(mut own[0u64]); own[0u64] = std.Vec.new<T>(); p }", ".bad")? == "live_view"
+}
+
 test "scope escape: a branch, a loop or a defer may not keep a block-local slice either" {
     let branch = scope_verdict("namespace p; fn bad(c: bool) -> u64 { let s: [u64] = [0u64; 2]; if c { let a: [u64; 2] = [1, 2]; s = a[0..2] }; s[0] }", ".bad")?
     let broken = scope_verdict("namespace p; fn bad() -> u64 { let s: [u64] = [0u64; 2]; loop { let a: [u64; 2] = [1, 2]; s = a[0..2]; break }; s[0] }", ".bad")?

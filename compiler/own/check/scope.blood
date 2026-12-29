@@ -85,28 +85,7 @@ priv fn check_scope_loan(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, in_
     // A mut use of t[i].field makes the copied slice t OwnedLending. That
     // owns the header, not the caller's allocation behind it. Its parents
     // stay active and are checked independently at this scope end.
-    if !slot && meta.role is LoanRole.Result && meta.source is LoanSource.Reborrow { root: blood.cfg.Root.Local { local } }
-        && lender_len == 1 && flow_behind_handle(d, loans.lender_pool[lender_off]) {
-        let local_idx = blood.Ordinal.index(local)
-        if local_idx < g.locals.rows.len() && !(g.local_of(local).role is blood.LocalRole.LoopSource) {
-            let ty_idx = blood.Ordinal.index(g.local_of(local).ty)
-            if ty_idx < g.types.nodes.len() && g.types.nodes[ty_idx] is blood.TyNode.Slice {
-                let external = false
-                for parent in meta.parents {
-                    let pi = blood.Ordinal.index(parent)
-                    if pi >= loans.metas.len() { external = false; break }
-                    let pmeta = loans.metas[pi]
-                    if pmeta.source is LoanSource.CopiedStrParam { continue }
-                    let poff = pmeta.lender_off.to_u64()
-                    let plen = pmeta.lender_len.to_u64()
-                    if !check_lender_paths_valid(loans, d, poff, plen, LenderPathCheck.PathsOnly) { external = false; break }
-                    if !(pmeta.source is LoanSource.External) || !flow_opaque_loan(d, loans, pi) { external = false; break }
-                    external = true
-                }
-                if external { return false }
-            }
-        }
-    }
+    if check_caller_part(g, d, loans, li) { return false }
     // `slice_split_at_mut(mut s, mid)` borrows the elements behind `s`, not `s`'s 16-byte header
     // slot. Passing `s` as `mut` promotes a local slice header to `OwnedLending`, while its real
     // storage parents (outer slice, `Vec`, array, or arena) stay active and are checked on their own.
@@ -145,6 +124,48 @@ priv fn check_scope_loan(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, in_
         LoanSource.SplitHalf => meta.parents.len() == 0
         _ => false
     }
+}
+/// Whether loan `li` is a mutable part (`t[i].field`) taken behind a local slice whose elements are the
+/// caller's: its parents, and those of each further local slice on the way (`let m = t[i].all_mut()`,
+/// `m[j].field`), end in loans the caller made.
+priv fn check_caller_part(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, li: u64) -> bool {
+    let parts: Vec<u64> = [li]
+    let next = 0u64
+    let external = false
+    while next < parts.len() {
+        let part = parts[next]
+        next = next + 1
+        if !check_slice_part(g, d, loans, part) { return false }
+        for parent in loans.metas[part].parents {
+            let pi = blood.Ordinal.index(parent)
+            if pi >= loans.metas.len() { return false }
+            let pmeta = loans.metas[pi]
+            if pmeta.source is LoanSource.CopiedStrParam || check_held_entry(pmeta) { continue }
+            if !check_lender_paths_valid(loans, d, pmeta.lender_off.to_u64(), pmeta.lender_len.to_u64(), LenderPathCheck.PathsOnly) { return false }
+            if pmeta.source is LoanSource.External {
+                if !flow_opaque_loan(d, loans, pi) { return false }
+                external = true
+            } else if !parts.contains(pi) { parts.push(pi) }
+        }
+    }
+    external
+}
+/// Whether loan `li` is a call's borrow of one place behind the handle of a local slice.
+priv fn check_slice_part(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, li: u64) -> bool {
+    let meta = loans.metas[li]
+    let LoanSource.Reborrow { root: blood.cfg.Root.Local { local } } = meta.source else { return false }
+    if !(meta.role is LoanRole.Result) || meta.lender_len != 1 || check_slot_loan(g, d, loans, li)
+        || !flow_behind_handle(d, loans.lender_pool[meta.lender_off.to_u64()]) { return false }
+    let local_idx = blood.Ordinal.index(local)
+    if local_idx >= g.locals.rows.len() || g.local_of(local).role is blood.LocalRole.LoopSource { return false }
+    let ty_idx = blood.Ordinal.index(g.local_of(local).ty)
+    ty_idx < g.types.nodes.len() && g.types.nodes[ty_idx] is blood.TyNode.Slice
+}
+/// Whether `meta` stands for what a parameter's `T` holds, which its caller lent: it names no place,
+/// so nothing it lends ends with a scope of this body.
+priv fn check_held_entry(meta: LoanMeta) -> bool {
+    meta.role is LoanRole.Entry && meta.lender_len == 0
+        && meta.source is LoanSource.External { origin: blood.OriginSource.Held { .. } }
 }
 /// `site` as an index into `g.ops.rows`, or `None` when out of range.
 @inline

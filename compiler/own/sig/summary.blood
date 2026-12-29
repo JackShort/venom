@@ -823,7 +823,6 @@ priv fn summarize_body(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, 
     for i: u64 in 0..pc { if i < flow.copy_lost.len() && flow.copy_lost[i] { kept[i] = true } }
     // The arena this body lends from its caller, if it does: what a loan bumped from it publishes.
     let arena = sg_arena_slot(env, g.header.needs)
-    let stated = flow_has_result_from(g.header.from)
     let unique_defs: Option<Vec<Option<blood.cfg.OpId>>> = .None
     let escapes: Vec<blood.EscapeRow> = []
     let cur_opt: Option<StateCursor> = Option.None
@@ -924,7 +923,7 @@ priv fn summarize_body(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, 
                             is_mut = sg_hands_out_mut(
                                 g, env, domains, flow, cur, oracle, slot_path, mut unique_defs,
                             )
-                        } else if stated && e == 0 {
+                        } else if e == 0 {
                             is_mut = sg_open_behind_mut(
                                 g, env, domains, flow, cur, oracle, slot_path, mut unique_defs,
                             )
