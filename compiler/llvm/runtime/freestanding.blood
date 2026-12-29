@@ -232,6 +232,7 @@ priv fn push_freestanding_alloc_globals(mut out: str, pages: FreestandingPageSou
     out.push("@__blood_wasm_bins = private global [400 x i32] zeroinitializer, align 4\n")
     out.push("@__blood_wasm_sl_bmap = private global [25 x i32] zeroinitializer, align 4\n")
     out.push("@__blood_wasm_fl_bmap = private global i32 0, align 4\n")
+    out.push("@__blood_wasm_lg_grace = private global i32 1, align 4\n")
     out.push("@__blood_wasm_errno = private ${tls} global i32 0, align 4\n")
 }
 
@@ -337,9 +338,14 @@ priv fn push_freestanding_alloc_core(mut out: str, pages: FreestandingPageSource
         ("do_init", ["%hb = ptrtoint ptr ${pages.heap_base_sym} to i32", "%hb64 = zext i32 %hb to i64", "%hb_lt = icmp ult i64 %hb64, 16", "%hb_min = select i1 %hb_lt, i64 16, i64 %hb64", "%hb_p23 = add i64 %hb_min, 23", "%hb_u = and i64 %hb_p23, -16", "%hb_al64 = sub i64 %hb_u, 8", "%hb_hi = icmp ugt i64 %hb_al64, 4294967272", "br i1 %hb_hi, label %fail, label %init_ok"]),
         ("init_ok", ["%hb_al = trunc i64 %hb_al64 to i32", "br label %have_top"]),
         ("have_top", ["%top = phi i32 [ %cur_top, %bump ], [ %hb_al, %init_ok ]", "%tf = load i32, ptr @__blood_wasm_top_free, align 4", "%has_tf = icmp ne i32 %tf, 0", "%base = select i1 %has_tf, i32 %tf, i32 %top", "%base64 = zext i32 %base to i64", "%bu0 = add i64 %base64, 8", "%bu1 = add i64 %bu0, %alm1", "%bua64 = and i64 %bu1, %notm", "%bend64 = add i64 %bua64, %pay64", "%top64 = zext i32 %top to i64", "%grows = icmp ugt i64 %bend64, %top64", "br i1 %grows, label %do_grow, label %commit_top"]),
-        ("do_grow", ["%gok = call i1 @__blood_wasm_grow_to(i64 %bend64)", "br i1 %gok, label %commit_top, label %fallback"]),
+        // Protect `fl >= 9` (>= 64 KiB) from small (<= 4096 B) requests while bump stays within
+        // the current 64 KiB page or consumes its 1-page grace (re-armed when a >= 64 KiB request
+        // grows to a new page). Otherwise fall back to carving `fl >= 9` instead of growing forever.
+        ("do_grow", ["%tm1 = sub i64 %top64, 1", "%bm1 = sub i64 %bend64, 1", "%tpg = lshr i64 %tm1, 16", "%bpg = lshr i64 %bm1, 16", "%xpg0 = icmp ugt i64 %bpg, %tpg", "%not_uninit = xor i1 %uninit, true", "%xpg = and i1 %xpg0, %not_uninit", "%fm_g = load i32, ptr @__blood_wasm_fl_bmap, align 4", "%lg_g = and i32 %fm_g, -512", "%has_lg_g = icmp ne i32 %lg_g, 0", "%sm_lg = and i1 %is_small_req, %has_lg_g", "%need_gr = and i1 %sm_lg, %xpg", "%gr_cur = load i32, ptr @__blood_wasm_lg_grace, align 4", "%no_gr = icmp eq i32 %gr_cur, 0", "%refuse_grow = and i1 %need_gr, %no_gr", "br i1 %refuse_grow, label %fallback, label %call_grow"]),
+        ("call_grow", ["%gok = call i1 @__blood_wasm_grow_to(i64 %bend64)", "br i1 %gok, label %grow_ok, label %fallback"]),
+        ("grow_ok", ["%is_lg_g = icmp uge i32 %min_sz, 65536", "%rearm = and i1 %is_lg_g, %xpg", "%gr1 = select i1 %need_gr, i32 0, i32 %gr_cur", "%gr2 = select i1 %rearm, i32 1, i32 %gr1", "store i32 %gr2, ptr @__blood_wasm_lg_grace, align 4", "br label %commit_top"]),
         ("fallback", ["%try_fb = or i1 %capped, %is_small_req", "br i1 %try_fb, label %bin_loop, label %fail"]),
-        ("commit_top", ["%ntop64 = phi i64 [ %bend64, %do_grow ], [ %top64, %have_top ]", "br i1 %uninit, label %store_start, label %set_top"]),
+        ("commit_top", ["%ntop64 = phi i64 [ %bend64, %grow_ok ], [ %top64, %have_top ]", "br i1 %uninit, label %store_start, label %set_top"]),
         ("store_start", ["store i32 %top, ptr @__blood_wasm_start, align 4", "br label %set_top"]),
         ("set_top", ["%ntop = trunc i64 %ntop64 to i32", "store i32 %ntop, ptr @__blood_wasm_bump, align 4", "store i32 0, ptr @__blood_wasm_top_free, align 4", "%bua = trunc i64 %bua64 to i32", "br label %carve"]),
         ("carve", ["%blk = phi i32 [ %cand, %take_free ], [ %base, %set_top ]", "%end = phi i32 [ %cend, %take_free ], [ %ntop, %set_top ]", "%ua = phi i32 [ %cua, %take_free ], [ %bua, %set_top ]", "%hdr = sub i32 %ua, 8", "%prefix = sub i32 %hdr, %blk", "%split_pre = icmp ne i32 %prefix, 0", "%req_end = add i32 %hdr, %min_sz", "%rem = sub i32 %end, %req_end", "%split_suf = icmp ne i32 %rem, 0", "%pused = select i1 %split_pre, i32 1, i32 3", "%ab_tag = or i32 %min_sz, %pused", "%hp = inttoptr i32 %hdr to ptr", "store i32 %ab_tag, ptr %hp, align 4", "%hmp = getelementptr inbounds i8, ptr %hp, i32 4", "store i32 $FREESTANDING_ALLOC_MAGIC, ptr %hmp, align 4", "br i1 %split_pre, label %ins_pre, label %chk_suf"]),
