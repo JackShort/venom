@@ -2614,7 +2614,8 @@ test "a library trap unwinds the @export frames entered under its jump buffer be
     let ir = unit_rt_ir(rt)?
     let bodies: u64 = 3
     assert std.text.count(ir, "call void @__blood_export_unwind(ptr %jp)\ncall void @_longjmp(ptr %jp, i32 1)") == bodies
-    assert std.text.count(ir, "@_longjmp(") == bodies + 1
+    // The declaration, and the trap of `--fuel`, which jumps to its own `std.fuel` boundary.
+    assert std.text.count(ir, "@_longjmp(") == bodies + 2
     assert ir.contains("@__blood_export_frame = hidden thread_local global ptr null")
     assert ir.contains("define hidden void @__blood_export_enter(ptr %f, ptr %owned, i64 %wm)")
     assert ir.contains("define hidden void @__blood_export_leave(ptr %f)")

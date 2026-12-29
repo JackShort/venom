@@ -496,7 +496,7 @@ test "comptime LLVM canonicalizes NaN-producing float ops and preserves neg/abs/
     assert ir_ct.contains("bitcast i32 2143289344 to float")
     assert ir_ct.contains("select i1 %fnan_u_")
     assert ir_ct.contains("call double @llvm.fabs.f64(") && ir_ct.contains("fneg double ")
-    assert std.text.count(ir_ct, "fcmp uno ") == 5u64
+    assert std.text.count(ir_ct, "fcmp uno ") == 3u64
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
         assert cc != ""
@@ -572,7 +572,8 @@ test "MathUnary floor, ceil, and trunc emit bare LLVM intrinsics normally and ca
     assert !ir_plain.contains("fcmp uno ")
     u.monotonic_contracts = true
     let ir_ct = emit_fn_unit(u)?
-    assert std.text.count(ir_ct, "fcmp uno ") == 3u64
+    // floor and ceil hand their NaN on to trunc, which canonicalizes it.
+    assert std.text.count(ir_ct, "fcmp uno ") == 1u64
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
         assert cc != ""

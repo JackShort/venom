@@ -10,21 +10,22 @@ pub fn rt_decl_fingerprint(text: str) -> u64 {
 test "the runtime ABI's declarations keep their bytes" {
     let text: str = ""
     for row in runtime_decls(RtMode.Program) { text.push(row.line); text.push("\n") }
-    assert text.len() == 6681
-    assert rt_decl_fingerprint(text) == 430373146
+    assert text.len() == 6824
+    assert rt_decl_fingerprint(text) == 983526588
 }
 
 test "library runtime declarations insert exactly the five export globals" {
     let table = runtime_decls(RtMode.Library)
-    assert table.len() == 92
+    assert table.len() == 94
     assert table[32].sym == "@__blood_export_err"
     assert table[33].line == "@__blood_export_jmp = external dso_local thread_local global ptr, align 8"
     assert table[34].line == "@__blood_export_empty = external hidden constant [16 x i8], align 16"
     assert table[35].sym == "@.blame_host"
     assert table[40].line == "declare hidden void @__blood_rt_write_err_escaped(ptr, i64, ptr) cold noinline nounwind"
-    assert table[89].line == "@__blood_ctx_restore_head = external dso_local thread_local global ptr, align 8"
-    assert table[90].line == "@__blood_stack_cap_head = external dso_local thread_local global ptr, align 8"
-    assert table[91].line == "@__blood_test_skip_hook = external hidden global ptr, align 8"
+    assert table[89].sym == "@blood_rt_fuel_try"
+    assert table[91].line == "@__blood_ctx_restore_head = external dso_local thread_local global ptr, align 8"
+    assert table[92].line == "@__blood_stack_cap_head = external dso_local thread_local global ptr, align 8"
+    assert table[93].line == "@__blood_test_skip_hook = external hidden global ptr, align 8"
 }
 
 test "shared imports every runtime ABI symbol with public general-dynamic TLS" {
@@ -812,7 +813,7 @@ test "needed_unit_rt_syms and check_unit_rt_missing agree across headers, types,
             assert unchecked_syms.len() == checked_syms.len() && unchecked_syms.contains(want_sym)
         }
     }
-    assert trap_count == 15
+    assert trap_count == 16
 
     // Overlapping Trap + op symbols stay deduplicated (e.g. Deadlock boundary and IntegerOverflow).
     let overlap_f = rt_parity_fn(
@@ -948,9 +949,9 @@ test "needed_unit_rt_syms and check_unit_rt_missing agree across headers, types,
     }
     let all_types: Vec<BirTypeNode> = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Fn { params: [], ret: 0 }, BirTypeNode.Buf { elem: 1 }, BirTypeNode.Enum { def: 7 }]
     let all_off = rt_parity_check(table, all_f, StepCount.Off, BoundsPolicy.Checked, all_types, rec_enum)?
-    assert all_off.len() == 66 && !all_off.contains("@__blood_steps_left") && all_off.contains("@__blood_trap_overflow_among") && all_off.contains("@__blood_trap_deadlock")
+    assert all_off.len() == 67 && !all_off.contains("@__blood_steps_left") && all_off.contains("@__blood_trap_overflow_among") && all_off.contains("@__blood_trap_deadlock")
     let all_on = rt_parity_check(table, all_f, StepCount.Shared, BoundsPolicy.Checked, all_types, rec_enum)?
-    assert all_on.len() == 66 && all_on.contains("@__blood_steps_left") && !all_on.contains("@__blood_trap_overflow_among") && all_on.contains("@__blood_trap_deadlock")
+    assert all_on.len() == 67 && all_on.contains("@__blood_steps_left") && !all_on.contains("@__blood_trap_overflow_among") && all_on.contains("@__blood_trap_deadlock")
 }
 priv fn rt_c_ret_valid(ret: str) -> bool {
     ret == "void" || ret == "ptr" || ret == "noalias ptr" || ret == "i16" || ret == "i32" || ret == "i64" || ret == "double"
@@ -1253,7 +1254,8 @@ test "indexed AtomicStore as the sole bounds-checked op declares @__blood_trap_b
 
 test "rt_need_lo_sym guards out-of-range bits before u8 truncation" {
     assert rt_need_lo_sym(50u64) == "@__blood_trap_deadlock"
-    for bit in [51u64, 255u64, 256u64, std.u64.MAX] { assert rt_need_lo_sym(bit) == "@__blood_trap_deadlock" }
+    assert rt_need_lo_sym(51u64) == "@__blood_trap_fuel_exhausted"
+    for bit in [RT_LO_COUNT, 255u64, 256u64, std.u64.MAX] { assert rt_need_lo_sym(bit) == "@__blood_trap_deadlock" }
 }
 
 test "RtLoBit declaration order, masks, and RT_SIGS need_bit indices stay aligned" {

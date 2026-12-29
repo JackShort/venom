@@ -355,11 +355,11 @@ test "wasm32 rounds f16 arithmetic, reduce_add, and narrowing casts via runtime 
         sid += 1
     }
 
-    // `monotonic_contracts` canonicalizes NaN after each rounded cast and arithmetic result.
+    // `monotonic_contracts` canonicalizes the NaN of the whole chain once, at the value that leaves it.
     let mc_sum_u = ir_probe_unit(wasm_f16_scalar_wire(.Sum3, "wasm32-unknown-unknown", sid, ""), [])?
     mc_sum_u.monotonic_contracts = true
     let mc_sum_ir = emit_fn_unit(mc_sum_u)?
-    assert std.text.count(mc_sum_ir, "fcmp uno half %fnan_r_") == 5
+    assert !mc_sum_ir.contains("fcmp uno half ") && std.text.count(mc_sum_ir, "fcmp uno float %fnan_r_") == 1
     assert std.text.count(mc_sum_ir, " = bitcast i16 %f16t_") == 5
     assert !mc_sum_ir.contains("fadd half ")
     assert !mc_sum_ir.contains("fptrunc ")
@@ -375,8 +375,8 @@ test "wasm32 rounds f16 arithmetic, reduce_add, and narrowing casts via runtime 
     mc_vadd_u.monotonic_contracts = true
     let mc_vadd_ir = emit_fn_unit(mc_vadd_u)?
     assert std.text.count(mc_vadd_ir, "fcmp uno half %fnan_r_") == 3
-    assert std.text.count(mc_vadd_ir, "fcmp uno <4 x half> %f16vo_") == 2
-    assert std.text.count(mc_vadd_ir, "select <4 x i1> %fnan_u_") == 2
+    assert std.text.count(mc_vadd_ir, "fcmp uno <4 x half> %f16vo_") == 1
+    assert std.text.count(mc_vadd_ir, "select <4 x i1> %fnan_u_") == 1
     assert !mc_vadd_ir.contains("fadd <4 x half>")
     assert !mc_vadd_ir.contains("fptrunc ")
 
