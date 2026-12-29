@@ -128,6 +128,9 @@ pub struct FnEmitter {
     fp_skip_canon: Set<u32> = Set.new()
     /// Venom deterministic step metering mode (`--fuel`).
     fuel: FuelMode = FuelMode.Off
+    /// `step_entry` allocated `%__contract_sl` and `%__contract_on` (and `%__contract_cs` when
+    /// tracked), so `step_restore` closes a still-open contract on return or interrupt.
+    priv saves_contract: bool = false
     /// The prologue saved `__blood_heap_deadline` and `__blood_copy_deadline`, and every return restores them.
     saves_heap: bool = false
     saves_copies: bool = false

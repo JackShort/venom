@@ -100,7 +100,7 @@ test "MapIds routes every arena independently and obeys ScopePolicy" {
     assert bad_self
     // A body that leaves its definition names it through a slot; every other callee stays.
     let slot_m = drop_m
-    slot_m.callees = .SelfSlot { slot: 4u16 }
+    slot_m.callees = .SelfToSlot { slot: 4u16 }
     assert MapIds.map_ids(blood.Callee.SelfRef, slot_m)? == blood.Callee.Slot { slot: 4u16 }
     assert MapIds.map_ids(Scalar.Const { target: blood.Callee.SelfRef }, slot_m)? == Scalar.Const { target: blood.Callee.Slot { slot: 4u16 } }
     assert MapIds.map_ids(target, slot_m)? == target

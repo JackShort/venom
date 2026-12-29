@@ -281,8 +281,13 @@ pub enum IntrinsicId {
     /// Reinterprets the raw little-endian bits of a numeric `simd<S, M>` as an equal-width numeric
     /// `simd<D, N>` (power-of-two lane counts in `1..=64`). Appended after `SimdFromBitmask`.
     SimdBitcast,
+    /// Compiler-synthesized `BufDropFrom` for a failure exit out of a consuming `for` over a
+    /// `?Discard` element type parameter (cannot be declared). Ownership rejects it with
+    /// `linear_not_consumed` when the substituted buffer type is still linear. Appended after
+    /// `SimdBitcast` so existing `IntrinsicId` wire ordinals stay unchanged.
+    BufDropFromDiscard,
     /// Lane-wise IEEE-754 square root (`simd<f32|f64, N> -> simd<f32|f64, N>`). Appended after
-    /// `SimdBitcast` so all upstream `IntrinsicId` wire ordinals stay unchanged.
+    /// `BufDropFromDiscard` so all upstream `IntrinsicId` wire ordinals stay unchanged.
     SimdSqrt,
     /// Lane-wise IEEE-754 absolute value (`simd<f32|f64, N> -> simd<f32|f64, N>`).
     SimdAbs,
@@ -584,10 +589,11 @@ priv const ROW_EXPAND_BITS: Row = Row { id: .ExpandBits, total: true, determinis
 priv const ROW_CRC32C_RAW_U64: Row = Row { id: .Crc32cRawU64, total: true, deterministic: true, result: .Absent, args: [.AnyView, .AnyView], types: [.Word { bits: 64 }, .Word { bits: 64 }], ret: .Word { bits: 64 } }
 priv const ROW_SIMD_FROM_BITMASK: Row = Row { id: .SimdFromBitmask, total: true, deterministic: true, result: .Absent, args: [.AnyView], types: [.MaskBits], ret: .SimdMask }
 priv const ROW_SIMD_BITCAST: Row = Row { id: .SimdBitcast, total: true, deterministic: true, result: .Absent, args: [.AnyView], types: [.SimdAny], ret: .SimdAny }
+priv const ROW_BUF_DROP_FROM_DISCARD: Row = Row { id: .BufDropFromDiscard, ..ROW_BUF_DROP_FROM }
 priv const ROW_SIMD_SQRT: Row = Row { id: IntrinsicId.SimdSqrt, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Simd], ret: Want.Simd }
 priv const ROW_SIMD_ABS: Row = Row { id: IntrinsicId.SimdAbs, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Simd], ret: Want.Simd }
 
-pub const ROWS: [Row; 187] = [
+pub const ROWS: [Row; 188] = [
     ROW_SIZE_OF, ROW_ALIGN_OF, ROW_ATOMIC_ADDR, ROW_ATOMIC_COMPARE_EXCHANGE, ROW_ATOMIC_COMPARE_EXCHANGE_AT, ROW_ATOMIC_FENCE,
     ROW_ATOMIC_FETCH_ADD, ROW_ATOMIC_FETCH_ADD_AT, ROW_ATOMIC_FETCH_AND, ROW_ATOMIC_FETCH_AND_AT, ROW_ATOMIC_FETCH_OR, ROW_ATOMIC_FETCH_OR_AT,
     ROW_ATOMIC_FETCH_SUB, ROW_ATOMIC_FETCH_SUB_AT, ROW_ATOMIC_INTO_INNER, ROW_ATOMIC_LOAD, ROW_ATOMIC_LOAD_AT, ROW_ATOMIC_STORE,
@@ -627,6 +633,7 @@ pub const ROWS: [Row; 187] = [
     ROW_COMPRESS_BITS, ROW_EXPAND_BITS, ROW_CRC32C_RAW_U64,
     ROW_SIMD_FROM_BITMASK,
     ROW_SIMD_BITCAST,
+    ROW_BUF_DROP_FROM_DISCARD,
     ROW_SIMD_SQRT, ROW_SIMD_ABS,
     ROW_F32_ROUND, ROW_F64_ROUND, ROW_F32_ROUND_EVEN, ROW_F64_ROUND_EVEN,
 ]
@@ -646,11 +653,11 @@ priv const META_TOTAL: u64 = 1 << 8
 priv const META_DETERMINISTIC: u64 = 1 << 9
 priv const META_TARGET_ABI: u64 = 1 << 10
 
-priv const ROW_META: [u64; 187] = {
-    let out: [u64; 187] = [0; 187]
+priv const ROW_META: [u64; 188] = {
+    let out: [u64; 188] = [0; 188]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
-    for k in 0..187 {
+    for k in 0..188 {
         let r = rows[k]
         let argc = r.args.len()
         let _ = out[if argc <= 10 { 0 } else { out.len }]
@@ -680,8 +687,8 @@ priv const ROW_META: [u64; 187] = {
 
 /// Pure copy 1-byte ordinal-to-id table derived at compile time from `ROWS`, so `from_ordinal`
 /// reads `.rodata` directly without copying or retaining the non-copy `ROWS` array.
-priv const ROW_IDS: [IntrinsicId; 187] = {
-    let out: [IntrinsicId; 187] = [.SizeOf; 187]
+priv const ROW_IDS: [IntrinsicId; 188] = {
+    let out: [IntrinsicId; 188] = [.SizeOf; 188]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
     for k in 0..out.len {
@@ -777,6 +784,7 @@ pub fn row_at(id: IntrinsicId) -> Row {
         .CompressBits => ROW_COMPRESS_BITS, .ExpandBits => ROW_EXPAND_BITS, .Crc32cRawU64 => ROW_CRC32C_RAW_U64,
         .SimdFromBitmask => ROW_SIMD_FROM_BITMASK,
         .SimdBitcast => ROW_SIMD_BITCAST,
+        .BufDropFromDiscard => ROW_BUF_DROP_FROM_DISCARD,
         .SimdSqrt => ROW_SIMD_SQRT, .SimdAbs => ROW_SIMD_ABS,
         .F32Round => ROW_F32_ROUND, .F64Round => ROW_F64_ROUND,
         .F32RoundEven => ROW_F32_ROUND_EVEN, .F64RoundEven => ROW_F64_ROUND_EVEN,
@@ -951,6 +959,10 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
         20 => match text {
             "crypto_sha256_blocks" => Option.Some(IntrinsicId.CryptoSha256Blocks),
             _ => Option.None
+        },
+        21 => match text {
+            "buf_drop_from_discard" => .Some(.BufDropFromDiscard),
+            _ => .None
         },
         23 => match text {
             "atomic_compare_exchange" => Option.Some(IntrinsicId.AtomicCompareExchange), "try_crypto_ghash_blocks" => Option.Some(IntrinsicId.TryCryptoGhashBlocks),
