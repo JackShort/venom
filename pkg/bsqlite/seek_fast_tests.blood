@@ -33,10 +33,10 @@ test "borrowed seek rejects overlapping pointers, nonmonotone keys and cyclic fr
             if damage == 0 { db[523] = 248 }
             if damage == 1 { db[1017] = 3 }
             if damage == 2 {
-                h_put_be16(mut db, 517, 496)
-                h_put_be16(mut db, 513, 500)
-                h_put_be16(mut db, 1012, 500)
-                h_put_be16(mut db, 1014, 4)
+                db.put_u16_be(517, 496)
+                db.put_u16_be(513, 500)
+                db.put_u16_be(1012, 500)
+                db.put_u16_be(1014, 4)
             }
             std.sys.Fs.write("/bad", db)?
             let p = test_pager("/bad", 4)?
@@ -114,7 +114,7 @@ test "patch_page retires the layout and borrowed record before a private page is
         p.edits.live = .Some(p.snap.head)
         p.proof = .Closed(p.lease.id, p.snap.id)
         let version = VersionId { raw: 1 }
-        let copy = fork_frame(mut p, t, version)?
+        let (copy, _) = fork_frame_mode(mut p, t, version, .Copy)?
         assert seek_layout(mut p.pool, copy)?.header.count == 2
         assert proven_layout(p.pool, copy.tag) is .None
         patch_page(mut p, WriteTicket { frame: copy, version }, .Fill(11, 1, 248))?

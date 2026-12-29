@@ -13,9 +13,7 @@ priv fn cdl_manifest_key(dir: str, mpath: str) -> str {
 }
 
 priv fn cdl_read_units_meta(dir: str, key: str, m: CloseManifest) -> Option<Vec<CloseUnitMeta>> needs { std.sys.Fs } {
-    let sum = 0u64
-    for b in 0..m.buckets.len() { sum += m.buckets[b].count.to_u64() }
-    close_read_unit_metas(dir, key, m.buckets.view_of(), sum, QUERY_UNPACK_LIMIT)
+    close_read_unit_metas(dir, key, m.buckets.view_of(), std.u64.MAX, QUERY_UNPACK_LIMIT)
 }
 
 priv fn cdl_write_units_meta(dir: str, key: str, mut m: CloseManifest, units: [CloseUnitMeta]) -> bool needs { std.sys.Fs } {
@@ -591,7 +589,9 @@ test "close delta: conduct_close_full_predecoded restores consumed and unconsume
             let seeds: Vec<blood_core.DefId> = []
             let (pre, _) = prepare_close_predecoded(mut cs.reader.cache, mut wave, ready.units.view_of(), mut seeds, true)?
             let opened = Set.new<blood_core.DefId>()
-            open_layout_closure(mut cs.reader.owner, mut cs.reader.cache, pin, mut wave, mut recorder, mut opened, move seeds)?
+            let read_scope = blood.store_v2.Session.ReadScope.new()
+            defer blood.store_v2.Session.ReadScope.close(move read_scope)
+            open_layout_closure(mut cs.reader.owner, mut read_scope, mut cs.reader.cache, pin, mut wave, mut recorder, mut opened, move seeds)?
             let k_main = DevKey { id: main_id }
             let k_helper = DevKey { id: helper_id }
             let k_extra = DevKey { id: blood_core.DefId { hi: IMAGE_WRITER, lo: 999 } }
@@ -1036,19 +1036,19 @@ test "close delta: malformed manifest total_units/duplicates, finish_nom_has_cel
         variants: [compiler.BirVariantDef { name: "V", fields: [compiler.BirField { name: "x", ty: 99u32 }], field_ranges: [.None] }]
         group: [], types: [], defs: []
     }
-    assert finish_nom_has_cells(oob_ty) is .None
+    assert blood.link.nominal_has_rec_cells(oob_ty) is .None
     let oob_enum_def = blood.link.NominalLayout.Enum {
         id: zero_lid
         variants: [compiler.BirVariantDef { name: "V", fields: [compiler.BirField { name: "x", ty: 0u32 }], field_ranges: [.None] }]
         group: [], types: [compiler.BirTypeNode.Enum { def: 7u32 }], defs: []
     }
-    assert finish_nom_has_cells(oob_enum_def) is .None
+    assert blood.link.nominal_has_rec_cells(oob_enum_def) is .None
     let oob_struct_def = blood.link.NominalLayout.Enum {
         id: zero_lid
         variants: [compiler.BirVariantDef { name: "V", fields: [compiler.BirField { name: "x", ty: 0u32 }], field_ranges: [.None] }]
         group: [], types: [compiler.BirTypeNode.Struct { def: 7u32 }], defs: []
     }
-    assert finish_nom_has_cells(oob_struct_def) is .None
+    assert blood.link.nominal_has_rec_cells(oob_struct_def) is .None
 
     // 2. Manifest `total_units = u64.MAX`, duplicate `key`, duplicate `unit_index`, OOB entry index,
     // and stale `version = 1` return `.None` without trapping; dirty runtime check still misses.
@@ -1462,7 +1462,9 @@ test "close delta: take_sig drains signatures and fields, skips unreachable bind
             let (pre, _) = prepare_close_predecoded(mut cs.reader.cache, mut wave, link.units.view_of(), mut seeds, true)?
             open_for_close(mut cs.reader.cache, mut wave, output_key(member_product(base_id, .Bake), .BakedValue))?
             let opened = Set.new<blood_core.DefId>()
-            open_layout_closure(mut cs.reader.owner, mut cs.reader.cache, pin, mut wave, mut recorder, mut opened, move seeds)?
+            let read_scope = blood.store_v2.Session.ReadScope.new()
+            defer blood.store_v2.Session.ReadScope.close(move read_scope)
+            open_layout_closure(mut cs.reader.owner, mut read_scope, mut cs.reader.cache, pin, mut wave, mut recorder, mut opened, move seeds)?
             let _ = wave.computed.remove(member_product(keep_id, .Contract))
             let _ = wave.memo.signatures.remove(keep_id)
 
@@ -1488,7 +1490,7 @@ test "close delta: take_sig drains signatures and fields, skips unreachable bind
             recorder.demands = []
             for d in batch {
                 match d {
-                    .Input(k) => admit_close_input(mut cs.reader.owner, pin, mut wave, mut recorder, k)?
+                    .Input(k) => admit_close_input(mut cs.reader.owner, mut read_scope, pin, mut wave, mut recorder, k)?
                     .Output(ok) => open_for_close(mut cs.reader.cache, mut wave, ok)?
                 }
             }
@@ -1697,7 +1699,9 @@ test "close delta: direct frame encode round-trip and parallel snapshot parity" 
                 }
             }
             let opened = Set.with_capacity<blood_core.DefId>(link.units.len())
-            open_layout_closure(mut cs.reader.owner, mut cs.reader.cache, pin, mut wave, mut recorder, mut opened, move seeds)?
+            let read_scope = blood.store_v2.Session.ReadScope.new()
+            defer blood.store_v2.Session.ReadScope.close(move read_scope)
+            open_layout_closure(mut cs.reader.owner, mut read_scope, mut cs.reader.cache, pin, mut wave, mut recorder, mut opened, move seeds)?
             recorder.settled = move wave.computed
             recorder.pinned = move wave.parameters
             recorder.memo = move wave.memo
@@ -1846,7 +1850,9 @@ test "prepare_close_predecoded and open_layout_closure stream replays in block o
             let (pre, _) = prepare_close_predecoded(mut warm.reader.cache, mut wave, link.units.view_of(), mut seeds, true)?
             let recorder = WaveRecorder { at: pin.head, product: root, take_sig: true }
             let opened = Set.new<blood_core.DefId>()
-            open_layout_closure(mut warm.reader.owner, mut warm.reader.cache, pin, mut wave, mut recorder, mut opened, move seeds)?
+            let read_scope = blood.store_v2.Session.ReadScope.new()
+            defer blood.store_v2.Session.ReadScope.close(move read_scope)
+            open_layout_closure(mut warm.reader.owner, mut read_scope, mut warm.reader.cache, pin, mut wave, mut recorder, mut opened, move seeds)?
             assert opened.contains(outer_id) && opened.contains(inner_id)
             assert warm.reader.cache.stats.work.blobs_read > blobs_before
             assert warm.reader.cache.objects.len() == objs_before
@@ -2645,13 +2651,11 @@ test "close delta: split dep frames skip on exact_seal, fail closed on non-same-
             let n_raw_sum = 0u64
             let n_plain_sum = 0u64
             let n_max_one = 0u64
-            let n_units = 0u64
             let n_live = 0u64
             for b in 0..CLOSE_BUCKETS {
                 let bref = m0.buckets[b]
                 if bref.count == 0u32 { continue }
                 n_live += 1u64
-                n_units += bref.count.to_u64()
                 let raw = std.sys.Fs.read(close_meta_path("/cache", mkey, b, bref.meta_digest))?
                 let plen = close_frame_plain_len(raw.view_of()) ?? fail NotFound {}
                 n_raw_sum += raw.len()
@@ -2661,8 +2665,10 @@ test "close delta: split dep frames skip on exact_seal, fail closed on non-same-
             assert n_live >= 2u64
             let n_need = std.num.max<u64>(n_raw_sum, n_plain_sum)
             assert n_need - 1u64 >= n_max_one
-            assert close_read_unit_metas("/cache", mkey, m0.buckets.view_of(), n_units, n_need - 1u64) is .None
-            assert close_read_unit_metas("/cache", mkey, m0.buckets.view_of(), n_units, n_need) is .Some(_)
+            let all = std.u64.MAX
+            let bs = m0.buckets.view_of()
+            assert close_read_unit_metas("/cache", mkey, bs, all, n_need - 1u64) is .None
+            assert close_read_unit_metas("/cache", mkey, bs, all, n_need) is .Some(_)
 
             // Seal-only re-stamp (non-same-base, zero dirty units/contracts) writes only `m-`.
             let m_stale = m0.clone()
