@@ -35,6 +35,7 @@ Write read param: `cannot_mutate_immutable_borrow`; move out: `moved_read_param`
 ## Zero-RC buffers
 - 64-bit `buf<T>` is 24B `{ ptr, len, cap }` (`Vec`); `Box<T>` is 8B. `str` is 24B, <=23 inline.
 - No hidden refcounts/CoW. `Shared<T>`, `Channel<T>`/`Sink<T>`, `std.sys.Waker` use atomics. Recursive enum cells are headerless, uniquely owned, deep-copied on `.clone()`.
+- `std.Cow<T>` asks for sharing by name: `.clone()` adds a handle (atomic count, no allocation), `let own = c.edit()` copies `T` first when another handle shares it, `own[0].field = x` then writes. Still a value: no write shows in another copy. Use it for state kept in many versions that differ in few parts; test `std.Cow.shares(a, b)` to skip what cannot have changed.
 - Static (`cap == 0`) and borrowed text are never freed in place.
 - `v[i]`, `v[i].field`, `for x in v`, `Map.get_view` view until last use, never an owner; `Map.get`/`Vec.get` clone, `get_view` borrows.
 

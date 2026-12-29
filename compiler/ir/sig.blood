@@ -24,6 +24,10 @@ pub const STD_VEC_ORIGIN: NominalOrigin = NominalOrigin { a: 0x1385ec30c1fe20da,
 /// layout, ABI, type glue, and primitive lowering give `Box<T>` its 8-byte tagged-pointer layout.
 pub const STD_BOX_ORIGIN: NominalOrigin = NominalOrigin { a: 0x51d3c8f6141f8595, b: 0xee8fa91441729b37 }
 
+/// std.Cow's nominal origin: stamps `STD_COW_FIELD_RANGE` onto `std.Cow<T>`'s `BirStructDef`, so it
+/// gets `Box<T>`'s 8-byte handle with a counted cell: a copy shares the cell instead of copying it.
+pub const STD_COW_ORIGIN: NominalOrigin = NominalOrigin { a: 0x6e179c1e61fed8f6, b: 0x6b979914e413ee19 }
+
 /// std.NonEmptyVec's nominal origin: stamps `STD_NON_EMPTY_VEC_FIELD_RANGE` onto
 /// `std.NonEmptyVec<T>`'s `BirStructDef` so BIR verification proves `len >= 1` and LLVM emits
 /// `!range !{i64 1, i64 CAP_LIMIT}` on live length loads.

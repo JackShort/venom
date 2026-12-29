@@ -19,6 +19,16 @@ priv fn box_free_cap(esa: TypeLayout) -> u64 {
     if esa.size <= 16u64 && align <= 16u64 { std.rt.BOX_FREE_16_CAP } else { std.rt.BOX_FREE_CAP }
 }
 
+/// Bytes in front of a `std.Cow<T>` payload of layout `esa`: the count of its handles, padded to
+/// the payload's alignment. `std.Cow` itself asks `std.rt.shared_off_for` for the same number.
+priv fn cow_cell_header(esa: TypeLayout) -> u64 { std.rt.shared_off_for(if esa.align == 0u64 { 1u64 } else { esa.align }) }
+
+/// Layout of a whole `std.Cow<T>` cell, the count and the payload.
+priv fn cow_cell_layout(esa: TypeLayout) -> TypeLayout {
+    let hdr = cow_cell_header(esa)
+    TypeLayout { size: hdr + esa.size, align: hdr }
+}
+
 /// Stores incoming parameter `param_idx` (`pabi`) into heap cell `dst_ptr` (`esa`).
 priv fn push_box_store_param(
     mut out: str, mut fe: FnEmitter,
@@ -236,15 +246,27 @@ pub fn emit_std_box_primitive(mut e: Emit, mut run: FnEmit, m: BirModule, prim: 
     let ity: str = if is_b32 { "i32" } else { "i64" }
     let pal = ptr_bytes(pw)
 
+    // Emptying or overwriting a counted cell would change the other handles' value.
+    if prim is StdBoxPrimitive.Take { box_ty, .. } | StdBoxPrimitive.IntoInner { box_ty, .. } | StdBoxPrimitive.Set { box_ty, .. } {
+        if memo_is_std_cow(m, e.memo.abi, box_ty) { fail BodyGap { reason: "std.Cow has no take, into_inner or set of its own" } }
+    }
     match prim {
-        StdBoxPrimitive.New { box_ty: _, elem_ty } => {
+        StdBoxPrimitive.New { box_ty, elem_ty } => {
             let esa = layout_or_gap(m, mut e.memo.abi, elem_ty, "std.Box.new element")?
-            let sz = esa.size
-            let eal: u64 = if esa.align == 0u64 { 1u64 } else { esa.align }
+            let counted = memo_is_std_cow(m, e.memo.abi, box_ty)
+            let cell = if counted { cow_cell_layout(esa) } else { esa }
+            let sz = cell.size
+            let eal: u64 = if cell.align == 0u64 { 1u64 } else { cell.align }
             let site = emitter_alloc_site(mut fe)
             e.out.push("  %bx_site = ptrtoint ptr "); e.out.push(site); e.out.push(" to i64"); push_inst_end(mut e.out, fe)
             let asym = rt_symbol_in(m, e.memo, "std.rt.box_alloc_cell")?
-            e.out.push("  %bx_raw64 = call fastcc i64 "); e.out.push(asym); e.out.push("(i64 0, i64 "); e.out.push_u64(sz); e.out.push(", i64 "); e.out.push_u64(eal); e.out.push(", i64 %bx_site)"); push_inst_end(mut e.out, fe)
+            e.out.push(if counted { "  %bx_blk64 = call fastcc i64 " } else { "  %bx_raw64 = call fastcc i64 " }); e.out.push(asym); e.out.push("(i64 0, i64 "); e.out.push_u64(sz); e.out.push(", i64 "); e.out.push_u64(eal); e.out.push(", i64 %bx_site)"); push_inst_end(mut e.out, fe)
+            if counted {
+                // The handle points at the payload, past the count of one.
+                inst_push(mut e.out, fe, "  %bx_blk = inttoptr i64 %bx_blk64 to ptr")
+                inst_push(mut e.out, fe, "  store i64 1, ptr %bx_blk, align 8")
+                e.out.push("  %bx_raw64 = add i64 %bx_blk64, "); e.out.push_u64(cow_cell_header(esa)); push_inst_end(mut e.out, fe)
+            }
             inst_push(mut e.out, fe, "  %bx_cell = inttoptr i64 %bx_raw64 to ptr")
             push_box_store_param(mut e.out, mut fe, c.abi.params[0], 0u64, "%bx_cell", esa, pal)
             match c.abi.ret {

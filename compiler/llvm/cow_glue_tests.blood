@@ -1,0 +1,198 @@
+/// Unit tests for `std.Cow<T>`: the layout it shares with `std.Box<T>`, the count in front of its
+/// payload, and the glue that copies and drops its handles, run as machine code.
+namespace compiler;
+
+/// [[box_zero_test_module]] with 22: Cow<u64>, 23: Cow<Vec<u64>>, 24: Link { Leaf(u64),
+/// Wrap(Cow<Link>) }, 25: buf<Link>, 26: Cow<Link> (cyclic).
+priv fn cow_test_module() -> BirModule {
+    let m = box_zero_test_module()
+    for h in 113u64..117u64 { m.refs.push(tlayout(h)) }
+    m.types.push(.Struct { def: 16 })
+    m.types.push(.Struct { def: 17 })
+    m.types.push(.Enum { def: 18 })
+    m.types.push(.Buf { elem: 24 })
+    m.types.push(.Struct { def: 19 })
+    let slots: [(u32, u32); 3] = [(16, 2), (17, 17), (19, 25)]
+    for (def, slot) in slots {
+        m.structs.push(BirStructDef {
+            def,
+            fields: [BirField { name: "slot", ty: slot, private: true }],
+            field_ranges: [.Some(STD_COW_FIELD_RANGE)],
+        })
+        m.struct_order.push(def)
+    }
+    m.enums.push(BirEnumDef {
+        def: 18,
+        group: [],
+        variants: [
+            BirVariantDef { name: "Leaf", fields: [BirField { name: "v", ty: 1 }], field_ranges: [.None] },
+            BirVariantDef { name: "Wrap", fields: [BirField { name: "next", ty: 26 }], field_ranges: [.None] },
+        ],
+    })
+    m.enum_order.push(18)
+    m
+}
+
+/// Goes on when the word at `from` is `want` and to `%fail` when it isn't.
+priv fn push_cow_expect(mut ll: str, mut step: u64, from: str, want: str) {
+    ll.push("  %g${step} = load volatile i64, ptr ${from}\n  %b${step} = icmp eq i64 %g${step}, ${want}\n")
+    ll.push("  br i1 %b${step}, label %ok${step}, label %fail\nok${step}:\n")
+    step += 1
+}
+
+priv fn cow_fixture(target: LlvmTarget) -> BoxZeroFixture fails { BodyGap } {
+    let m = cow_test_module()
+    let ids: Vec<u32> = [2, 4, 22, 23, 24, 26]
+    let memo = emit_memo_for(m, target)
+    cache_unit_glue_tags(m, mut memo, ids)
+    let tags: Vec<str> = [memo_glue_tag(m, memo, i, ids[i])? for i in 0..ids.len()]
+    let seen = Set.new<str>()
+    let defs = emit_layout_glue_group(m, mut memo, ids, tags, [], [], target, mut seen)?
+    BoxZeroFixture { m, ids, memo, tags, defs }
+}
+
+test "std.Cow<T> has std.Box<T>'s size, niche and ABI and a layout hash of its own" {
+    let m = cow_test_module()
+    let memo64 = abi_memo_at(m, .B64)
+    assert type_layout(m, mut memo64, 22) == .Some(TypeLayout { size: 8, align: 8 })
+    assert type_layout(m, mut memo64, 23) == .Some(TypeLayout { size: 8, align: 8 })
+    let memo32 = abi_memo_at(m, .B32)
+    assert type_layout(m, mut memo32, 22) == .Some(TypeLayout { size: 4, align: 4 })
+    assert return_abi(m, mut memo64, 22) is RetAbi.Scalar { value: AbiValue.Scalar { scalar: BirScalar.U64 } }
+    assert param_abi(m, mut memo64, 22, ParamConvention.Move) is ParamAbi.Scalar { value: AbiValue.Scalar { scalar: BirScalar.U64 } }
+
+    assert memo_is_std_cow(m, memo64, 22) && memo_is_std_cow(m, memo64, 26)
+    assert !memo_is_std_cow(m, memo64, 3) && !memo_is_std_cow(m, memo64, 4) && !memo_is_std_cow(m, memo64, 24)
+
+    // Def 0 is Box<u64>: a program that swaps one for the other relinks.
+    let layouts = compute_nominal_layouts(layout_env_from_module(m))
+    let as_box = layouts.lookup(0)
+    let as_cow = layouts.lookup(16)
+    assert as_box is .Some(_) && as_cow is .Some(_) && as_box != as_cow
+}
+
+test "the count of a std.Cow cell stands where std.Cow looks for it" {
+    for align in [1u64, 2u64, 4u64, 8u64, 16u64, 64u64, 4096u64] {
+        let payload = TypeLayout { size: align * 3, align }
+        let cell = cow_cell_layout(payload)
+        assert cow_cell_header(payload) == std.rt.shared_off_for(align)
+        assert cow_cell_header(payload) >= 8 && cow_cell_header(payload) % align == 0
+        assert cell.size == cow_cell_header(payload) + payload.size && cell.align >= align && cell.align >= 8
+    }
+    assert cow_cell_header(TypeLayout { size: 0, align: 0 }) == std.rt.shared_off_for(1)
+}
+
+test "a copy of a std.Cow handle counts, and only the last drop frees" {
+    for target in [LlvmTarget.X86_64Linux, LlvmTarget.Aarch64MacOs, LlvmTarget.Wasm32Unknown] {
+        let fx = cow_fixture(target)?
+        for bi in [2u64, 3u64, 5u64] {
+            let tag = fx.tags[bi].clone()
+            let seen = 0u64
+            for d in fx.defs {
+                let txt = ir_glue_text(d)
+                if d.sym == "__blood_retain_${tag}" {
+                    seen += 1
+                    assert txt.contains("atomicrmw add ptr %cnt, i64 1 monotonic") && !txt.contains("call ")
+                } else if d.sym == "__blood_drop_${tag}" {
+                    seen += 1
+                    assert txt.contains("atomicrmw sub ptr %cnt, i64 1 release") && txt.contains("load atomic i64, ptr %cnt acquire")
+                    // One that can hold its own kind is only queued, so a long chain needs no deep stack.
+                    assert txt.contains("@__blood_schedule_drop") == (bi == 5)
+                }
+            }
+            assert seen == 2
+        }
+    }
+
+    if std.os.target_os() == 2 { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let target = ir_judge_host_target()
+        let lt: LlvmTarget = if std.os.linux() { .X86_64Linux } else { .Aarch64MacOs }
+        let fx = cow_fixture(lt)?
+        let free_sym = rt_symbol_in(fx.m, fx.memo, "std.rt.buf_free_sized")?
+        let copy_sym = rt_symbol_in(fx.m, fx.memo, "std.rt.buf_copy_val_aligned")?
+        let hdr = cow_cell_header(TypeLayout { size: 8, align: 8 })
+
+        let ll = "target triple = \"${target}\"\n"
+        push_unit_typedefs(mut ll, fx.m, mut fx.memo, fx.ids, [], [])?
+        ll.push("declare void @abort() noreturn nounwind\n@frees = global i64 0\n@freed = global i64 0\n@bytes = global i64 0\n")
+        ll.push("define fastcc i8 ${free_sym}(i64 %a, i64 %c, i64 %s) #0 {\n  %n = load i64, ptr @frees\n  %n1 = add i64 %n, 1\n  store i64 %n1, ptr @frees\n  store i64 %a, ptr @freed\n  store i64 %s, ptr @bytes\n  ret i8 0\n}\n")
+        ll.push("define fastcc { i64, i64, i64 } ${copy_sym}(i64 %d, i64 %a, i64 %l, i64 %s, i64 %al, i64 %st) #0 {\n  call void @abort()\n  unreachable\n}\n")
+        ll.push("define void @__blood_schedule_drop(ptr %r, ptr %d) #0 {\n  call void %d(ptr %r)\n  ret void\n}\n")
+        ll.push("define void @__blood_schedule_clone(ptr %r, ptr %c) #0 {\n  call void @abort()\n  unreachable\n}\n")
+        push_glue_text(mut ll, fx.defs)
+        ll.push("define i32 @main() #0 {\nentry:\n  %slot = alloca i64, align 8\n  %cell = alloca [64 x i64], align 64\n")
+        ll.push("  %base = ptrtoint ptr %cell to i64\n  %pay = add i64 %base, ${hdr}\n")
+        let step: u64 = 0
+        let frees = 0u64
+        for bi in [2u64, 3u64, 5u64] {
+            let tag = fx.tags[bi].clone()
+            // A handle that was moved out of is no handle.
+            ll.push("  store volatile i64 0, ptr %slot\n  call void @__blood_retain_${tag}(ptr nonnull %slot)\n  call void @__blood_drop_${tag}(ptr nonnull %slot)\n")
+            push_cow_expect(mut ll, mut step, "@frees", "${frees}")
+            // One handle, two copies, three drops, over a payload of zeroes.
+            ll.push("  store [64 x i64] zeroinitializer, ptr %cell\n  store volatile i64 1, ptr %cell\n  store volatile i64 %pay, ptr %slot\n")
+            for _ in 0..2 { ll.push("  call void @__blood_retain_${tag}(ptr nonnull %slot)\n") }
+            push_cow_expect(mut ll, mut step, "%cell", "3")
+            for _ in 0..2 { ll.push("  call void @__blood_drop_${tag}(ptr nonnull %slot)\n") }
+            push_cow_expect(mut ll, mut step, "%cell", "1")
+            push_cow_expect(mut ll, mut step, "@frees", "${frees}")
+            ll.push("  call void @__blood_drop_${tag}(ptr nonnull %slot)\n")
+            frees += 1
+            push_cow_expect(mut ll, mut step, "@frees", "${frees}")
+            push_cow_expect(mut ll, mut step, "@freed", "%base")
+            let elem = layout_or_gap(fx.m, mut fx.memo.abi, if bi == 2 { 1u32 } else if bi == 3 { 4u32 } else { 24u32 }, "element")?
+            push_cow_expect(mut ll, mut step, "@bytes", "${cow_cell_layout(elem).size}")
+        }
+        ll.push("  ret i32 0\nfail:\n  ret i32 1\n}\nattributes #0 = { nounwind }\n")
+
+        let dir = std.os.temp_dir("/tmp", "blood-cow-glue")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/cow.ll", ll)?
+        for opt in ["-O0", "-O3"] {
+            let _ = shard_test_command([
+                "-c",
+                "set -e; \"$$1\" $$2 -Wno-override-module -x ir \"$$3/cow.ll\" -o \"$$3/cow\" && \"$$3/cow\"",
+                "sh", cc.clone(), opt.clone(), dir.clone(),
+            ])?
+        }
+    }
+}
+
+test "std.Cow.new stores the count of one and hands out the payload's address" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_buf(1), BirTypeNode.Struct { def: 1 }]
+    m.refs = [tcallee(0xB211), tlayout(0xB212), tcallee(0xB213), tcallee(0xB214)]
+    m.structs = [BirStructDef {
+        def: 1, fields: [BirField { name: "slot", ty: 2, private: true }],
+        field_ranges: [.Some(STD_COW_FIELD_RANGE)],
+    }]
+    m.struct_order = [1]
+    let f = ir_probe_fn(0, [BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Move }],
+        [BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamValue }], 3, [1, 1, 2, 3], [
+            ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1u64 }),
+            ir_probe_inst(BirOp.BufFilled { dst: 2, count: 1, elem_ty: 1, elem: 0 }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 3, struct_hash: 1, fields: [2] }),
+        ], 3)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    ir_probe_rt_args(mut m, 2, "std.rt.box_alloc_cell", 4)
+    m.functions[1].function.return_type = 1
+    ir_probe_rt_args(mut m, 3, "std.rt.buf_free_sized", 3)
+    let target = "x86_64-unknown-linux-gnu"
+    let w = BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    let ir = emit_fn_unit(ir_probe_unit(w, ["std.rt.buf_free_sized", "std.rt.box_alloc_cell"])?)?
+    let memo = emit_memo(w.module)
+    let sym = rt_symbol_in(w.module, memo, "std.rt.box_alloc_cell")?
+    let cell = cow_cell_layout(TypeLayout { size: 8, align: 8 })
+    assert ir.contains("%bx_blk64 = call fastcc i64 ${sym}(i64 0, i64 ${cell.size}, i64 ${cell.align}, i64 %bx_site)")
+    assert ir.contains("store i64 1, ptr %bx_blk, align 8")
+    assert ir.contains("%bx_raw64 = add i64 %bx_blk64, ${cell.size - 8}")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        bf_clang_o3(cc, "cow_new_cell", target, ir)?
+    }
+}
