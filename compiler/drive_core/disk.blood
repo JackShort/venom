@@ -160,9 +160,12 @@ priv fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
 /// Creates a directory at `path` through `std.sys.Fs`, syncing its parent only when newly created.
 /// Accepts `Exists` only when `path` resolves to a directory (including a symlink to an existing
 /// directory); a regular file, symlink to a non-directory, or dangling symlink fails `IoFailed`
-/// with `EEXIST` without modifying it.
+/// with `EEXIST` without modifying it. A trailing `/` does not count: POSIX hosts differ on what
+/// `mkdir` makes of one after a file or a link.
 priv fn fs_make_dir(path: str) needs { std.sys.Fs } fails { IoFailed } {
-    let made: bool = try { std.sys.Fs.create_dir(path)?; true } catch {
+    let end = if std.os.target() is .Windows { 0 } else { std.path.trim_slashes(path) }
+    let bare = if end == 0 { path } else { path[0..end] }
+    let made: bool = try { std.sys.Fs.create_dir(bare)?; true } catch {
         std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.Exists && fs_is_dir(path) {
             false
         } else {

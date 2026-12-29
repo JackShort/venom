@@ -299,7 +299,7 @@ test "real disk disk_make_dir accepts existing dirs and rejects non-directories 
             let r_sf = dt_mkdir_fails(mut d, sym_file, std.os.EEXIST)
             let r_sfa = dt_mkdir_all_fails(mut d, sym_file, std.os.EEXIST)
             let r_sfc = dt_mkdir_all_fails(mut d, "$sym_file/child", std.os.ENOTDIR)
-            let r_dg = dt_mkdir_fails(mut d, dangling, std.os.EEXIST)
+            let r_dg = dt_mkdir_fails(mut d, dangling, std.os.EEXIST) && dt_mkdir_fails(mut d, "$dangling/", std.os.EEXIST)
             let r_dga = dt_mkdir_all_fails(mut d, dangling, std.os.EEXIST)
             let kept_dg: bool = provide { std.sys.SystemFs } {
                 std.sys.Fs.stat(dangling)?.kind is std.sys.FileKind.Symlink
