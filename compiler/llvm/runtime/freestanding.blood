@@ -119,7 +119,7 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
 /// weak fallbacks.
 priv const FREESTANDING_CORE_INTRINSIC_DECLS: [FreestandingIntrinsicDecl; 5] = [
     FreestandingIntrinsicDecl { sym: "@llvm.ctlz.i32", decl: "declare i32 @llvm.ctlz.i32(i32, i1 immarg) nounwind readnone" },
-    FreestandingIntrinsicDecl { sym: "@llvm.cttz.i64", decl: "declare i64 @llvm.cttz.i64(i64, i1 immarg) nounwind readnone" },
+    FreestandingIntrinsicDecl { sym: "@llvm.cttz.i32", decl: "declare i32 @llvm.cttz.i32(i32, i1 immarg) nounwind readnone" },
     FreestandingIntrinsicDecl { sym: "@llvm.umax.i32", decl: "declare i32 @llvm.umax.i32(i32, i32) nounwind readnone" },
     FreestandingIntrinsicDecl { sym: "@llvm.umin.i32", decl: "declare i32 @llvm.umin.i32(i32, i32) nounwind readnone" },
     FreestandingIntrinsicDecl { sym: "@llvm.uadd.with.overflow.i32", decl: "declare { i32, i1 } @llvm.uadd.with.overflow.i32(i32, i32) nounwind readnone" },
@@ -219,8 +219,9 @@ priv fn push_freestanding_alloc_globals(mut out: str, pages: FreestandingPageSou
     out.push("@__blood_wasm_start = private global i32 0, align 4\n")
     out.push("@__blood_wasm_bump = private global i32 0, align 4\n")
     out.push("@__blood_wasm_top_free = private global i32 0, align 4\n")
-    out.push("@__blood_wasm_bins = private global [54 x i32] zeroinitializer, align 4\n")
-    out.push("@__blood_wasm_bmap = private global i64 0, align 8\n")
+    out.push("@__blood_wasm_bins = private global [400 x i32] zeroinitializer, align 4\n")
+    out.push("@__blood_wasm_rows = private global [25 x i32] zeroinitializer, align 4\n")
+    out.push("@__blood_wasm_bmap = private global i32 0, align 4\n")
     out.push("@__blood_wasm_errno = private ${tls} global i32 0, align 4\n")
 }
 
@@ -230,11 +231,23 @@ priv fn push_freestanding_alloc_globals(mut out: str, pages: FreestandingPageSou
 /// Allocated blocks store `FREESTANDING_ALLOC_MAGIC` at `[user - 4]`; when an over-aligned request
 /// leaves an unsplittable 16-byte prefix (`user = blk + 32`), `[user - 16]` holds `4` (`SHIFTED`)
 /// and `[blk + 12]` is cleared. Free blocks store `prev`/`next` block addresses at `+16`/`+20` and
-/// a 4-byte size footer at `[blk + sz - 4]`, indexed into 54 half-octave bins (2 sub-bins per
-/// power of two from 32 B to ~4 GiB) tracked by a 64-bit bitmap.
+/// a 4-byte size footer at `[blk + sz - 4]`.
+///
+/// A bin holds one size below 512 B and 1/16 of a power of two above, so any block that fits is close
+/// to the best one and a search never needs to compare blocks of different bins. `rows` keeps one bit
+/// per bin in rows of 16, `bmap` one bit per row with a block in it.
 priv fn push_freestanding_alloc_helpers(mut out: str, pages: FreestandingPageSource) {
     push_ir_fn(mut out, "define private i32 @__blood_wasm_bin(i32 %sz) readnone #0", [
-        ("entry", ["%lz = call i32 @llvm.ctlz.i32(i32 %sz, i1 true)", "%fl = sub i32 26, %lz", "%sh = add i32 %fl, 4", "%sr = lshr i32 %sz, %sh", "%sl = and i32 %sr, 1", "%fl2 = shl i32 %fl, 1", "%b = or i32 %fl2, %sl", "ret i32 %b"]),
+        ("entry", ["%lz = call i32 @llvm.ctlz.i32(i32 %sz, i1 true)", "%fl = sub i32 31, %lz", "%sh = sub i32 27, %lz", "%sr = lshr i32 %sz, %sh", "%sl = and i32 %sr, 15", "%row = sub i32 %fl, 7", "%r16 = shl i32 %row, 4", "%wide = or i32 %r16, %sl", "%one = lshr i32 %sz, 4", "%small = icmp ult i32 %sz, 256", "%b = select i1 %small, i32 %one, i32 %wide", "ret i32 %b"]),
+    ])
+    // The first bin at or after `from` with a block in it, of the rows in `rows_ok`; -1 if there is none.
+    push_ir_fn(mut out, "define private i32 @__blood_wasm_next_bin(i32 %from, i32 %rows_ok) #0", [
+        ("entry", ["%row = lshr i32 %from, 4", "%map = load i32, ptr @__blood_wasm_bmap, align 4", "%ok = and i32 %map, %rows_ok", "%here = lshr i32 %ok, %row", "%hit = and i32 %here, 1", "%has = icmp ne i32 %hit, 0", "br i1 %has, label %own, label %later"]),
+        ("own", ["%rp = getelementptr inbounds [25 x i32], ptr @__blood_wasm_rows, i32 0, i32 %row", "%bits = load i32, ptr %rp, align 4", "%col = and i32 %from, 15", "%cm = shl i32 -1, %col", "%left = and i32 %bits, %cm", "%any = icmp ne i32 %left, 0", "br i1 %any, label %found, label %later"]),
+        ("later", ["%rm = shl i32 -2, %row", "%more = and i32 %ok, %rm", "%none = icmp eq i32 %more, 0", "br i1 %none, label %empty, label %next_row"]),
+        ("next_row", ["%nr = call i32 @llvm.cttz.i32(i32 %more, i1 true)", "%nrp = getelementptr inbounds [25 x i32], ptr @__blood_wasm_rows, i32 0, i32 %nr", "%nbits = load i32, ptr %nrp, align 4", "br label %found"]),
+        ("found", ["%r = phi i32 [ %row, %own ], [ %nr, %next_row ]", "%b = phi i32 [ %left, %own ], [ %nbits, %next_row ]", "%c = call i32 @llvm.cttz.i32(i32 %b, i1 true)", "%r16 = shl i32 %r, 4", "%bi = or i32 %r16, %c", "ret i32 %bi"]),
+        ("empty", ["ret i32 -1"]),
     ])
     push_ir_fn(mut out, "define private void @__blood_wasm_mark_next(i32 %end, i32 %free_blk) #0", [
         ("entry", ["%top = load i32, ptr @__blood_wasm_bump, align 4", "%at_top = icmp eq i32 %end, %top", "br i1 %at_top, label %set_top, label %set_hdr"]),
@@ -246,14 +259,15 @@ priv fn push_freestanding_alloc_helpers(mut out: str, pages: FreestandingPageSou
         ("fix_n", ["%nxp = inttoptr i32 %next to ptr", "%nx_pp = getelementptr inbounds i8, ptr %nxp, i32 16", "store i32 %prev, ptr %nx_pp, align 4", "br label %chk_p"]),
         ("chk_p", ["%has_p = icmp ne i32 %prev, 0", "br i1 %has_p, label %fix_p, label %fix_head"]),
         ("fix_p", ["%prp = inttoptr i32 %prev to ptr", "%pr_np = getelementptr inbounds i8, ptr %prp, i32 20", "store i32 %next, ptr %pr_np, align 4", "ret void"]),
-        ("fix_head", ["%b = call i32 @__blood_wasm_bin(i32 %sz)", "%slot = getelementptr inbounds [54 x i32], ptr @__blood_wasm_bins, i32 0, i32 %b", "store i32 %next, ptr %slot, align 4", "%empty = icmp eq i32 %next, 0", "br i1 %empty, label %clr_bm, label %done"]),
-        ("clr_bm", ["%b64 = zext i32 %b to i64", "%bit = shl i64 1, %b64", "%nbit = xor i64 %bit, -1", "%bm = load i64, ptr @__blood_wasm_bmap, align 8", "%bm2 = and i64 %bm, %nbit", "store i64 %bm2, ptr @__blood_wasm_bmap, align 8", "ret void"]),
+        ("fix_head", ["%b = call i32 @__blood_wasm_bin(i32 %sz)", "%slot = getelementptr inbounds [400 x i32], ptr @__blood_wasm_bins, i32 0, i32 %b", "store i32 %next, ptr %slot, align 4", "%empty = icmp eq i32 %next, 0", "br i1 %empty, label %clr_bm, label %done"]),
+        ("clr_bm", ["%row = lshr i32 %b, 4", "%col = and i32 %b, 15", "%bit = shl i32 1, %col", "%keep = xor i32 %bit, -1", "%rp = getelementptr inbounds [25 x i32], ptr @__blood_wasm_rows, i32 0, i32 %row", "%bits = load i32, ptr %rp, align 4", "%left = and i32 %bits, %keep", "store i32 %left, ptr %rp, align 4", "%bare = icmp eq i32 %left, 0", "br i1 %bare, label %clr_row, label %done"]),
+        ("clr_row", ["%rbit = shl i32 1, %row", "%rkeep = xor i32 %rbit, -1", "%map = load i32, ptr @__blood_wasm_bmap, align 4", "%map2 = and i32 %map, %rkeep", "store i32 %map2, ptr @__blood_wasm_bmap, align 4", "ret void"]),
         ("done", ["ret void"]),
     ])
     push_ir_fn(mut out, "define private void @__blood_wasm_insert(i32 %blk, i32 %sz) #0", [
-        ("entry", ["%p = inttoptr i32 %blk to ptr", "%tag = or i32 %sz, 2", "store i32 %tag, ptr %p, align 4", "%mp = getelementptr inbounds i8, ptr %p, i32 12", "store i32 0, ptr %mp, align 4", "%foff = sub i32 %sz, 4", "%fa = add i32 %blk, %foff", "%fp = inttoptr i32 %fa to ptr", "store i32 %sz, ptr %fp, align 4", "%b = call i32 @__blood_wasm_bin(i32 %sz)", "%slot = getelementptr inbounds [54 x i32], ptr @__blood_wasm_bins, i32 0, i32 %b", "%old = load i32, ptr %slot, align 4", "%pp = getelementptr inbounds i8, ptr %p, i32 16", "%np = getelementptr inbounds i8, ptr %p, i32 20", "store i32 0, ptr %pp, align 4", "store i32 %old, ptr %np, align 4", "store i32 %blk, ptr %slot, align 4", "%has_o = icmp ne i32 %old, 0", "br i1 %has_o, label %link_o, label %set_bm"]),
+        ("entry", ["%p = inttoptr i32 %blk to ptr", "%tag = or i32 %sz, 2", "store i32 %tag, ptr %p, align 4", "%mp = getelementptr inbounds i8, ptr %p, i32 12", "store i32 0, ptr %mp, align 4", "%foff = sub i32 %sz, 4", "%fa = add i32 %blk, %foff", "%fp = inttoptr i32 %fa to ptr", "store i32 %sz, ptr %fp, align 4", "%b = call i32 @__blood_wasm_bin(i32 %sz)", "%slot = getelementptr inbounds [400 x i32], ptr @__blood_wasm_bins, i32 0, i32 %b", "%old = load i32, ptr %slot, align 4", "%pp = getelementptr inbounds i8, ptr %p, i32 16", "%np = getelementptr inbounds i8, ptr %p, i32 20", "store i32 0, ptr %pp, align 4", "store i32 %old, ptr %np, align 4", "store i32 %blk, ptr %slot, align 4", "%has_o = icmp ne i32 %old, 0", "br i1 %has_o, label %link_o, label %set_bm"]),
         ("link_o", ["%op = inttoptr i32 %old to ptr", "%o_pp = getelementptr inbounds i8, ptr %op, i32 16", "store i32 %blk, ptr %o_pp, align 4", "br label %set_bm"]),
-        ("set_bm", ["%b64 = zext i32 %b to i64", "%bit = shl i64 1, %b64", "%bm = load i64, ptr @__blood_wasm_bmap, align 8", "%bm2 = or i64 %bm, %bit", "store i64 %bm2, ptr @__blood_wasm_bmap, align 8", "%end = add i32 %blk, %sz", "tail call void @__blood_wasm_mark_next(i32 %end, i32 %blk)", "ret void"]),
+        ("set_bm", ["%row = lshr i32 %b, 4", "%col = and i32 %b, 15", "%bit = shl i32 1, %col", "%rp = getelementptr inbounds [25 x i32], ptr @__blood_wasm_rows, i32 0, i32 %row", "%bits = load i32, ptr %rp, align 4", "%bits2 = or i32 %bits, %bit", "store i32 %bits2, ptr %rp, align 4", "%rbit = shl i32 1, %row", "%map = load i32, ptr @__blood_wasm_bmap, align 4", "%map2 = or i32 %map, %rbit", "store i32 %map2, ptr @__blood_wasm_bmap, align 4", "%end = add i32 %blk, %sz", "tail call void @__blood_wasm_mark_next(i32 %end, i32 %blk)", "ret void"]),
     ])
     push_ir_fn(mut out, "define private i1 @__blood_wasm_grow_to(i64 %end64) #0", pages.grow_to_blocks)
     push_ir_fn(mut out, "define private i32 @__blood_wasm_blk_of(ptr %p) #0", [
@@ -272,33 +286,35 @@ priv fn push_freestanding_alloc_helpers(mut out: str, pages: FreestandingPageSou
 
 priv fn push_freestanding_alloc_core(mut out: str, pages: FreestandingPageSource) {
     push_freestanding_alloc_helpers(mut out, pages)
+    // A request of up to 4 KiB takes blocks below 64 KiB (rows 0..8) or fresh memory, and a larger one
+    // (bin 144 on) only when memory cannot grow. In its own bin a request looks at 8 blocks at most: a
+    // block there may be too small. The first block of any later bin fits, unless alignment prevents it.
     push_ir_fn(mut out, "define private noalias ptr @__blood_wasm_alloc(i32 %size, i32 %align) #0", [
         ("entry", ["%al_z = icmp eq i32 %align, 0", "%al_m1 = sub i32 %align, 1", "%al_and = and i32 %align, %al_m1", "%al_np2 = icmp ne i32 %al_and, 0", "%al_hi = icmp ugt i32 %align, 1073741824", "%al_b0 = or i1 %al_z, %al_np2", "%al_bad = or i1 %al_b0, %al_hi", "br i1 %al_bad, label %fail, label %ok_align"]),
         ("ok_align", ["%req = call i32 @llvm.umax.i32(i32 %size, i32 1)", "%eff_al = call i32 @llvm.umax.i32(i32 %align, i32 16)", "%no = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %req, i32 %eff_al)", "%need = extractvalue { i32, i1 } %no, 0", "%ov = extractvalue { i32, i1 } %no, 1", "%hi = icmp uge i32 %need, -2147483648", "%bad_sz = or i1 %ov, %hi", "br i1 %bad_sz, label %fail, label %prep"]),
-        ("prep", ["%rp15 = add i32 %req, 15", "%pay = and i32 %rp15, -16", "%min_sz = add i32 %pay, 16", "%al64 = zext i32 %eff_al to i64", "%alm1 = sub i64 %al64, 1", "%notm = xor i64 %alm1, -1", "%pay64 = zext i32 %pay to i64", "%b0 = call i32 @__blood_wasm_bin(i32 %min_sz)", "%bmap = load i64, ptr @__blood_wasm_bmap, align 8", "%b0_64 = zext i32 %b0 to i64", "%imask = shl i64 -1, %b0_64", "%all_avail = and i64 %bmap, %imask", "%is_small = icmp ule i32 %min_sz, 4096", "%sm_avail = and i64 %all_avail, 4194303", "%iavail = select i1 %is_small, i64 %sm_avail, i64 %all_avail", "%lg_avail = and i64 %all_avail, -4194304", "br label %bin_loop"]),
-        ("bin_loop", ["%avail = phi i64 [ %iavail, %prep ], [ %navail, %bin_next ], [ %lg_avail, %fb_large ]", "%fb = phi i1 [ false, %prep ], [ %fb, %bin_next ], [ true, %fb_large ]", "%no_bin = icmp eq i64 %avail, 0", "br i1 %no_bin, label %no_bin_act, label %bin_pop"]),
+        ("prep", ["%rp15 = add i32 %req, 15", "%pay = and i32 %rp15, -16", "%min_sz = add i32 %pay, 16", "%al64 = zext i32 %eff_al to i64", "%alm1 = sub i64 %al64, 1", "%notm = xor i64 %alm1, -1", "%pay64 = zext i32 %pay to i64", "%b0 = call i32 @__blood_wasm_bin(i32 %min_sz)", "%is_small = icmp ule i32 %min_sz, 4096", "%rows0 = select i1 %is_small, i32 511, i32 -1", "br label %bin_loop"]),
+        ("bin_loop", ["%from = phi i32 [ %b0, %prep ], [ %after, %bin_next ], [ 144, %fb_large ]", "%rows = phi i32 [ %rows0, %prep ], [ %rows, %bin_next ], [ -1, %fb_large ]", "%fb = phi i1 [ false, %prep ], [ %fb, %bin_next ], [ true, %fb_large ]", "%bi = call i32 @__blood_wasm_next_bin(i32 %from, i32 %rows)", "%no_bin = icmp slt i32 %bi, 0", "br i1 %no_bin, label %no_bin_act, label %bin_pop"]),
         ("no_bin_act", ["br i1 %fb, label %fail, label %bump"]),
-        ("bin_pop", ["%tz = call i64 @llvm.cttz.i64(i64 %avail, i1 true)", "%bi = trunc i64 %tz to i32", "%slot = getelementptr inbounds [54 x i32], ptr @__blood_wasm_bins, i32 0, i32 %bi", "%head = load i32, ptr %slot, align 4", "br label %scan"]),
-        ("scan", ["%cand = phi i32 [ %head, %bin_pop ], [ %cnext, %scan_next ]", "%steps = phi i32 [ 0, %bin_pop ], [ %nsteps, %scan_next ]", "%best_c = phi i32 [ 0, %bin_pop ], [ %nbest_c, %scan_next ]", "%best_s = phi i32 [ -1, %bin_pop ], [ %nbest_s, %scan_next ]", "%best_u = phi i64 [ 0, %bin_pop ], [ %nbest_u, %scan_next ]", "%dc = icmp eq i32 %cand, 0", "%ds = icmp uge i32 %steps, 64", "%stop = or i1 %dc, %ds", "br i1 %stop, label %scan_done, label %scan_chk"]),
+        ("bin_pop", ["%slot = getelementptr inbounds [400 x i32], ptr @__blood_wasm_bins, i32 0, i32 %bi", "%head = load i32, ptr %slot, align 4", "br label %scan"]),
+        ("scan", ["%cand = phi i32 [ %head, %bin_pop ], [ %cnext, %scan_next ]", "%steps = phi i32 [ 0, %bin_pop ], [ %nsteps, %scan_next ]", "%dc = icmp eq i32 %cand, 0", "%ds = icmp uge i32 %steps, 8", "%stop = or i1 %dc, %ds", "br i1 %stop, label %bin_next, label %scan_chk"]),
         ("scan_chk", ["%cp = inttoptr i32 %cand to ptr", "%ctag = load i32, ptr %cp, align 4", "%csz = and i32 %ctag, -16", "%sz_ok = icmp uge i32 %csz, %min_sz", "br i1 %sz_ok, label %scan_al, label %scan_next"]),
-        ("scan_al", ["%c64 = zext i32 %cand to i64", "%csz64 = zext i32 %csz to i64", "%cend64 = add i64 %c64, %csz64", "%cu0 = add i64 %c64, 16", "%cu1 = add i64 %cu0, %alm1", "%cua64 = and i64 %cu1, %notm", "%creq = add i64 %cua64, %pay64", "%fits = icmp ule i64 %creq, %cend64", "%better = icmp ult i32 %csz, %best_s", "%upd = and i1 %fits, %better", "%bc2 = select i1 %upd, i32 %cand, i32 %best_c", "%bs2 = select i1 %upd, i32 %csz, i32 %best_s", "%bu2 = select i1 %upd, i64 %cua64, i64 %best_u", "%crem = sub i32 %csz, %min_sz", "%exact = icmp ult i32 %crem, 32", "%fast_hit = and i1 %fits, %exact", "br i1 %fast_hit, label %take_free, label %scan_next"]),
-        ("scan_next", ["%nbest_c = phi i32 [ %best_c, %scan_chk ], [ %bc2, %scan_al ]", "%nbest_s = phi i32 [ %best_s, %scan_chk ], [ %bs2, %scan_al ]", "%nbest_u = phi i64 [ %best_u, %scan_chk ], [ %bu2, %scan_al ]", "%cnp = getelementptr inbounds i8, ptr %cp, i32 20", "%cnext = load i32, ptr %cnp, align 4", "%nsteps = add i32 %steps, 1", "br label %scan"]),
-        ("scan_done", ["%has_best = icmp ne i32 %best_c, 0", "br i1 %has_best, label %take_free, label %bin_next"]),
-        ("bin_next", ["%am1 = sub i64 %avail, 1", "%navail = and i64 %avail, %am1", "br label %bin_loop"]),
-        ("take_free", ["%tc = phi i32 [ %cand, %scan_al ], [ %best_c, %scan_done ]", "%tsz = phi i32 [ %csz, %scan_al ], [ %best_s, %scan_done ]", "%tua64 = phi i64 [ %cua64, %scan_al ], [ %best_u, %scan_done ]", "call void @__blood_wasm_unlink(i32 %tc, i32 %tsz)", "%cua = trunc i64 %tua64 to i32", "%cend = add i32 %tc, %tsz", "br label %carve"]),
+        ("scan_al", ["%c64 = zext i32 %cand to i64", "%csz64 = zext i32 %csz to i64", "%cend64 = add i64 %c64, %csz64", "%cu0 = add i64 %c64, 16", "%cu1 = add i64 %cu0, %alm1", "%cua64 = and i64 %cu1, %notm", "%creq = add i64 %cua64, %pay64", "%fits = icmp ule i64 %creq, %cend64", "br i1 %fits, label %take_free, label %scan_next"]),
+        ("scan_next", ["%cnp = getelementptr inbounds i8, ptr %cp, i32 20", "%cnext = load i32, ptr %cnp, align 4", "%nsteps = add i32 %steps, 1", "br label %scan"]),
+        ("bin_next", ["%after = add i32 %bi, 1", "%end_bin = icmp uge i32 %after, 400", "br i1 %end_bin, label %no_bin_act, label %bin_loop"]),
+        ("take_free", ["call void @__blood_wasm_unlink(i32 %cand, i32 %csz)", "%cua = trunc i64 %cua64 to i32", "%cend = add i32 %cand, %csz", "br label %carve"]),
         ("bump", ["%cur_top = load i32, ptr @__blood_wasm_bump, align 4", "%uninit = icmp eq i32 %cur_top, 0", "br i1 %uninit, label %do_init, label %have_top"]),
         ("do_init", ["%hb = ptrtoint ptr ${pages.heap_base_sym} to i32", "%hb64 = zext i32 %hb to i64", "%hb_lt = icmp ult i64 %hb64, 16", "%hb_min = select i1 %hb_lt, i64 16, i64 %hb64", "%hb_p15 = add i64 %hb_min, 15", "%hb_al64 = and i64 %hb_p15, -16", "%hb_hi = icmp ugt i64 %hb_al64, 4294967280", "br i1 %hb_hi, label %fail, label %init_ok"]),
         ("init_ok", ["%hb_al = trunc i64 %hb_al64 to i32", "br label %have_top"]),
         ("have_top", ["%top = phi i32 [ %cur_top, %bump ], [ %hb_al, %init_ok ]", "%tf = load i32, ptr @__blood_wasm_top_free, align 4", "%has_tf = icmp ne i32 %tf, 0", "%base = select i1 %has_tf, i32 %tf, i32 %top", "%base64 = zext i32 %base to i64", "%bu0 = add i64 %base64, 16", "%bu1 = add i64 %bu0, %alm1", "%bua64 = and i64 %bu1, %notm", "%bend64 = add i64 %bua64, %pay64", "%top64 = zext i32 %top to i64", "%grows = icmp ugt i64 %bend64, %top64", "br i1 %grows, label %do_grow, label %commit_top"]),
         ("do_grow", ["%gok = call i1 @__blood_wasm_grow_to(i64 %bend64)", "br i1 %gok, label %commit_top, label %grow_fail"]),
-        ("grow_fail", ["%has_lg = icmp ne i64 %lg_avail, 0", "%can_fb = and i1 %is_small, %has_lg", "br i1 %can_fb, label %fb_large, label %fail"]),
+        ("grow_fail", ["br i1 %is_small, label %fb_large, label %fail"]),
         ("fb_large", ["br label %bin_loop"]),
         ("commit_top", ["%ntop64 = phi i64 [ %bend64, %do_grow ], [ %top64, %have_top ]", "br i1 %uninit, label %store_start, label %chk_unlink_tf"]),
         ("store_start", ["store i32 %top, ptr @__blood_wasm_start, align 4", "br label %chk_unlink_tf"]),
         ("chk_unlink_tf", ["br i1 %has_tf, label %unlink_tf, label %set_top"]),
         ("unlink_tf", ["%tf_sz = sub i32 %top, %tf", "call void @__blood_wasm_unlink(i32 %tf, i32 %tf_sz)", "br label %set_top"]),
         ("set_top", ["%ntop = trunc i64 %ntop64 to i32", "store i32 %ntop, ptr @__blood_wasm_bump, align 4", "store i32 0, ptr @__blood_wasm_top_free, align 4", "%bua = trunc i64 %bua64 to i32", "br label %carve"]),
-        ("carve", ["%blk = phi i32 [ %tc, %take_free ], [ %base, %set_top ]", "%end = phi i32 [ %cend, %take_free ], [ %ntop, %set_top ]", "%ua = phi i32 [ %cua, %take_free ], [ %bua, %set_top ]", "%hdr = sub i32 %ua, 16", "%prefix = sub i32 %hdr, %blk", "%split_pre = icmp uge i32 %prefix, 32", "%ab = select i1 %split_pre, i32 %hdr, i32 %blk", "%req_end = add i32 %ua, %pay", "%rem = sub i32 %end, %req_end", "%split_suf = icmp uge i32 %rem, 32", "%ab_end = select i1 %split_suf, i32 %req_end, i32 %end", "%ab_sz = sub i32 %ab_end, %ab", "%pused = select i1 %split_pre, i32 1, i32 3", "%ab_tag = or i32 %ab_sz, %pused", "%abp = inttoptr i32 %ab to ptr", "store i32 %ab_tag, ptr %abp, align 4", "%is_sh16 = icmp eq i32 %prefix, 16", "br i1 %is_sh16, label %mark_sh, label %write_mag"]),
+        ("carve", ["%blk = phi i32 [ %cand, %take_free ], [ %base, %set_top ]", "%end = phi i32 [ %cend, %take_free ], [ %ntop, %set_top ]", "%ua = phi i32 [ %cua, %take_free ], [ %bua, %set_top ]", "%hdr = sub i32 %ua, 16", "%prefix = sub i32 %hdr, %blk", "%split_pre = icmp uge i32 %prefix, 32", "%ab = select i1 %split_pre, i32 %hdr, i32 %blk", "%req_end = add i32 %ua, %pay", "%rem = sub i32 %end, %req_end", "%split_suf = icmp uge i32 %rem, 32", "%ab_end = select i1 %split_suf, i32 %req_end, i32 %end", "%ab_sz = sub i32 %ab_end, %ab", "%pused = select i1 %split_pre, i32 1, i32 3", "%ab_tag = or i32 %ab_sz, %pused", "%abp = inttoptr i32 %ab to ptr", "store i32 %ab_tag, ptr %abp, align 4", "%is_sh16 = icmp eq i32 %prefix, 16", "br i1 %is_sh16, label %mark_sh, label %write_mag"]),
         ("mark_sh", ["%ab_mp = getelementptr inbounds i8, ptr %abp, i32 12", "store i32 0, ptr %ab_mp, align 4", "%hp_sh = inttoptr i32 %hdr to ptr", "store i32 4, ptr %hp_sh, align 4", "br label %write_mag"]),
         ("write_mag", ["%hp = inttoptr i32 %hdr to ptr", "%hmp = getelementptr inbounds i8, ptr %hp, i32 12", "store i32 $FREESTANDING_ALLOC_MAGIC, ptr %hmp, align 4", "br i1 %split_pre, label %ins_pre, label %chk_suf"]),
         ("ins_pre", ["call void @__blood_wasm_insert(i32 %blk, i32 %prefix)", "br label %chk_suf"]),
