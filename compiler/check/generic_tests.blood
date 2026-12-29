@@ -985,6 +985,43 @@ fn f(t: Table, r: Row) -> bool { t.all()[0u64] == r }
     assert eq_probe.verdict == "not_copyable"
 }
 
+/// Multi-arg read-only calls, non-quiet indices, and explicit `view` lends through a returned
+/// `view Vec<T>` project the indexed element in place (`BufGet == 0`) and pass full BIR planning
+/// & verification, while a later argument mutating the lender or an owned `Vec` stays on `Hold`.
+test "temporary view Vec indexing borrows in place across multi-arg calls, non-quiet indices, and view lends" {
+    let pre = """
+fn Program.all(p: Program) -> view std.Vec<BoundFile> { p.files }
+fn owned_files() -> std.Vec<BoundFile> { std.Vec.new<BoundFile>() }
+fn take_parsed(p: ParsedFile) -> u32 { p.diagnostics.errors }
+fn take_two_parsed(p: ParsedFile, d: Diagnostics, k: u64) -> u32 { p.diagnostics.errors + d.errors }
+fn take_parsed_u64(p: ParsedFile, k: u64) -> u32 { p.diagnostics.errors }
+"""
+    let zero_buf_get = [
+        "fn f(prog: Program, i: u64, file: u32) -> u32 { take_two_parsed(prog.all()[i].parsed, prog.all()[i].parsed.diagnostics, ix(file)) }",
+        "fn f(prog: Program, file: u32) -> u32 { take_parsed(prog.all()[ix(file)].parsed) }",
+        "fn f(i: u64, file: u32) -> u32 { let prog = Program { files: std.Vec.new<BoundFile>() }; take_two_parsed(prog.all()[i].parsed, prog.all()[i].parsed.diagnostics, ix(file)) }",
+        "fn f(prog: Program, i: u64) -> u32 { let bf: view BoundFile = prog.all()[i]; take_parsed(bf.parsed) }",
+        "fn f(prog: Program, file: u32) -> u32 { let pf: view ParsedFile = prog.all()[ix(file)].parsed; take_parsed(pf) }",
+        "fn f(i: u64) -> u32 { let prog = Program { files: std.Vec.new<BoundFile>() }; let pf: view ParsedFile = prog.all()[i].parsed; take_parsed(pf) }",
+    ]
+    for body in zero_buf_get {
+        let p = gt_view_probe("${pre}${body}")?
+        assert p.verdict == "accepted"
+        assert gt_count_intrinsic(p.cfg, .BufGet) == 0
+        let checked = blood.own.check_body_full(p.cfg.clone(), p.env, p.callees, .None)?
+        let _ = blood.link.plan_unit(checked, [], p.env)?
+    }
+    // Later argument mutating the view's lender falls back to `Hold` (`BufGet == 1`) and is
+    // still refused as `live_view` because the returned view's loan stays live across `grow`.
+    let mut_after = gt_view_probe("${pre}fn f(mut prog: Program) -> u32 { take_parsed_u64(prog.all()[0u64].parsed, grow(mut prog)) }")?
+    assert mut_after.verdict == "live_view"
+    assert gt_count_intrinsic(mut_after.cfg, .BufGet) == 1
+    // Owned temporary `Vec` stays on `Hold` (`BufGet == 1`).
+    let owned = gt_view_probe("${pre}fn f(file: u32) -> u32 { take_parsed_u64(owned_files()[0u64].parsed, ix(file)) }")?
+    assert owned.verdict == "accepted"
+    assert gt_count_intrinsic(owned.cfg, .BufGet) == 1
+}
+
 test "infer_bind_node rejects out-of-bounds actual and resolved types as Malformed" {
     let sig = gs_vec_sig()
     let env = fx_env([std.meta.ExprNode.Unit], sig)

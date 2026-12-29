@@ -8,6 +8,8 @@
 ///   `?`, `try`, or `??`.
 /// * `NeedlessGetCloned` — a standard container's `get_cloned(k)` whose result is only matched
 ///   and whose bound payload is only borrowed or read, so `get_view(k)` avoids the clone.
+/// * `TempViewClone` — indexing or projecting a heap-owning value through a temporary view/slice
+///   returned by a call, which materializes a deep clone instead of borrowing in place.
 namespace blood.lint;
 
 @derive(Copy)
@@ -440,7 +442,8 @@ priv fn check_perf_rules(subject: LintSubject, allowed_mask: RuleMask, mut out: 
         && !rule_on(allowed_mask, RuleId.DiscardedAllocatingCall)
         && !rule_on(allowed_mask, RuleId.RemoveFrontInLoop)
         && !rule_on(allowed_mask, RuleId.EagerFrontCompact)
-        && !rule_on(allowed_mask, RuleId.NeedlessGetCloned) { return .None }
+        && !rule_on(allowed_mask, RuleId.NeedlessGetCloned)
+        && !rule_on(allowed_mask, RuleId.TempViewClone) { return .None }
     if subject.def.kind is blood.DefKind.Test || uw_is_test_file(subject.path) { return .None }
     if rule_on(allowed_mask, RuleId.CheckedArithInWrapHelper) {
         match subject.def.kind {
@@ -451,6 +454,7 @@ priv fn check_perf_rules(subject: LintSubject, allowed_mask: RuleMask, mut out: 
         }
     }
     if rule_on(allowed_mask, RuleId.NeedlessGetCloned) { check_get_cloned_borrowed(subject, mut out) }
+    if rule_on(allowed_mask, RuleId.TempViewClone) { check_temp_view_clone(subject, mut out) }
     let need_walk = rule_on(allowed_mask, RuleId.LoopTransientBuffer) || rule_on(allowed_mask, RuleId.DiscardedAllocatingCall) || rule_on(allowed_mask, RuleId.RemoveFrontInLoop)
     let check_eager = rule_on(allowed_mask, RuleId.EagerFrontCompact) && efc_may_contain_pair(subject)
     if !need_walk && !check_eager { return .None }

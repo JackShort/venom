@@ -3303,3 +3303,101 @@ test "lint NeedlessClone: last-use stays quiet when a field of the local is writ
         ("clean_last", 3u32, 1u64, "${hdr} fn f() -> OwnerBox { $init let b = o.clone(); b }"),
     ])?
 }
+
+test "lint TempViewClone: flags silent deep-clones through temporary views and stays quiet on view bindings and Copy fields" {
+    assert RuleId.code(RuleId.TempViewClone) == "temp_view_clone"
+    assert RuleId.from_code("temp_view_clone") is Option.Some(r) && r.eq(RuleId.TempViewClone)
+
+    let hdr = """
+    namespace std;
+    struct Vec<T> { items: buf<T> }
+    struct Cow<T> { slot: buf<T> }
+    fn Cow.view<T>(c: Cow<T>) -> view T from { c } { c.slot[0u64] }
+    enum Opt<T> { None, Some { value: T } }
+    struct Heavy { bytes: buf<u8>, tag: u32 }
+    struct Item { info: Heavy, label: str, count: u32, weight: f32, active: bool }
+    enum Shape { Box { r: f32 }, Mesh { verts: buf<u64>, tris: buf<u64> } }
+    struct Body { shape: Shape, layer: u32, flag: bool }
+    struct Outer { inner: Cow<Body> }
+    struct Store { items: buf<Body> }
+    fn Store.at(s: Store, i: u64) -> view Body from { s } { s.items[i] }
+    struct BoxLike<T> { slot: Vec<T> }
+    fn BoxLike.view_of<T>(b: BoxLike<T>) -> [T] from { b } { b.slot[0u64..1u64] }
+    fn use_heavy(h: Heavy) -> u32 { h.tag }
+    fn use_item(it: Item) -> u32 { it.count }
+    fn use_shape(s: Shape) -> u64 { match s { .Box { .. } => 0u64, .Mesh { .. } => 1u64 } }
+    fn use_heavy_u32(h: Heavy, k: u32) -> u32 { h.tag + k }
+    fn touch_cow(mut c: Cow<Vec<Item>>) -> u32 { 1u32 }
+    fn use_u64_buf(b: buf<u64>) -> u64 { 1u64 }
+    """
+    let target = 19u32
+
+    assert_checked_cases(.TempViewClone, [
+        // Positive: untyped let indexing through temporary `.view()` emits owned staged `BufGet`.
+        ("pos_let_elem_temp_view", target, 1u64,
+            "${hdr}fn f(c: Cow<Vec<Item>>, i: u64) -> u32 { let it = c.view()[i]; use_item(it) }"),
+        // Positive: `c.view()[i].field` into untyped `let` on local Cow copies the heap-owning field.
+        ("pos_local_idx_field_let", target, 1u64,
+            "${hdr}fn f(c: Cow<Vec<Item>>, i: u64) -> u32 { let lc = c.clone(); let h = lc.view()[i].info; use_heavy(h) }"),
+        // Positive: `c.view()[i].field` passed before a mutating later arg falls back to staged `BufGet`.
+        ("pos_idx_field_before_mut", target, 1u64,
+            "${hdr}fn f(c: Cow<Vec<Item>>, i: u64) -> u32 { let lc = c.clone(); use_heavy_u32(lc.view()[i].info, touch_cow(mut lc)) }"),
+        // Positive: `let x = c.view().heavy_field` on local Cow clones `Shape`.
+        ("pos_local_cow_field_let", target, 1u64,
+            "${hdr}fn f(c: Cow<Body>) -> u64 { let lc = c.clone(); let s = lc.view().shape; use_shape(s) }"),
+        // Positive: `let x = c.view().heavy_field` on `mut` param Cow clones `Shape`.
+        ("pos_mut_cow_field_let", target, 1u64,
+            "${hdr}fn f(mut c: Cow<Body>) -> u64 { let s = c.view().shape; use_shape(s) }"),
+        // Positive: pattern destructuring through temporary `.view().field` on local Cow clones `Shape`.
+        ("pos_local_cow_let_pat", target, 1u64,
+            "${hdr}fn f(c: Cow<Body>) -> u64 { let lc = c.clone(); let .Mesh { verts, .. } = lc.view().shape else { return 0u64 }; use_u64_buf(verts) }"),
+        // Positive: chained `.view().inner.view().shape` clones `Shape`.
+        ("pos_chained_cow_field_let", target, 1u64,
+            "${hdr}fn f(o: Cow<Outer>) -> u64 { let s = o.view().inner.view().shape; use_shape(s) }"),
+        // Positive: arbitrary view-returning method `.at(i).field` on local clones `Shape`.
+        ("pos_custom_at_field_let", target, 1u64,
+            "${hdr}fn f(s: Store) -> u64 { let ls = s.clone(); let sh = ls.at(0u64).shape; use_shape(sh) }"),
+        // Positive: pattern-bound `BoxLike.view_of()[0u64]` clones `Heavy`.
+        ("pos_opt_box_view_of_0", target, 1u64,
+            "${hdr}fn f(o: Opt<BoxLike<Heavy>>) -> u32 { match o { .Some(b) => { let h = b.view_of()[0u64]; use_heavy(h) }, .None => 0u32 } }"),
+
+        // Negative: binding `let v: view Vec<Item> = c.view()` first borrows `v[i].info` with zero copies.
+        ("neg_bound_view_idx_field", target, 0u64,
+            "${hdr}fn f(c: Cow<Vec<Item>>, i: u64) -> u32 { let lc = c.clone(); let v: view Vec<Item> = lc.view(); let h = v[i].info; use_heavy(h) }"),
+        // Negative: binding `let v: view Vec<Item> = c.view()` first borrows `let it = v[i]` with zero copies.
+        ("neg_bound_view_idx_elem", target, 0u64,
+            "${hdr}fn f(c: Cow<Vec<Item>>, i: u64) -> u32 { let v: view Vec<Item> = c.view(); let it = v[i]; use_item(it) }"),
+        // Negative: binding `let b: view Body = lc.view()` before projecting/destructuring borrows with zero copies.
+        ("neg_bound_view_field", target, 0u64,
+            "${hdr}fn f(c: Cow<Body>) -> u64 { let lc = c.clone(); let b: view Body = lc.view(); let s = b.shape; use_shape(s) }"),
+        ("neg_bound_view_let_pat", target, 0u64,
+            "${hdr}fn f(c: Cow<Body>) -> u64 { let lc = c.clone(); let b: view Body = lc.view(); let .Mesh { verts, .. } = b.shape else { return 0u64 }; use_u64_buf(verts) }"),
+        // Negative: two-step `let sl = b.view_of(); let h: view Heavy = sl[0u64]` borrows with zero copies.
+        ("neg_opt_box_two_step", target, 0u64,
+            "${hdr}fn f(o: Opt<BoxLike<Heavy>>) -> u32 { match o { .Some(b) => { let sl = b.view_of(); let h: view Heavy = sl[0u64]; use_heavy(h) }, .None => 0u32 } }"),
+        // Negative: plain `Copy` fields (`u32`, `f32`, `bool`) never trigger `temp_view_clone`.
+        ("neg_copy_fields_u32_f32_bool", target, 0u64,
+            "${hdr}fn f(c: Cow<Vec<Item>>, b: Cow<Body>, i: u64) -> u32 { let lc = c.clone(); let lb = b.clone(); let n = lc.view()[i].count; let w = lc.view()[i].weight; let ok = lc.view()[i].active; let ly = lb.view().layer; let fl = lb.view().flag; if ok && fl && w > 0.0f32 { n + ly } else { 0u32 } }"),
+        // Negative: read-only multi-arg call `use_heavy_u32(c.view()[i].info, 1u32)` borrows in place without cloning.
+        ("neg_read_only_multi_arg_in_place", target, 0u64,
+            "${hdr}fn f(c: Cow<Vec<Item>>, i: u64) -> u32 { use_heavy_u32(c.view()[i].info, 1u32) }"),
+        // Negative: direct `let v = lc.view()` binds the thin view itself without cloning.
+        ("neg_direct_let_view", target, 0u64,
+            "${hdr}fn f(c: Cow<Body>) -> u64 { let lc = c.clone(); let v = lc.view(); use_shape(v.shape) }"),
+    ])?
+
+    // Check actionable diagnostic message, suggestion, and `blood-lint.json` `allow` suppression.
+    let bad_src = "${hdr}fn f(c: Cow<Body>) -> u64 { let lc = c.clone(); let s = lc.view().shape; use_shape(s) }"
+    let rep = lint_checked_snippet(bad_src, target, LintConfig.empty())?
+    let found = for f in rep.findings {
+        if f.rule.eq(.TempViewClone) { break Option.Some(f.clone()) }
+    } else { Option<LintFinding>.None }
+    assert found is Option.Some(f)
+        && f.severity is Severity.Advice
+        && f.message.contains("deep clone")
+        && f.suggestion is Option.Some(hint)
+        && hint.contains("let v: view")
+    let suppressed = LintConfig.with_allowed([RuleId.TempViewClone])
+    let quiet = lint_checked_snippet(bad_src, target, suppressed)?
+    assert LintReport.count_rule(quiet, .TempViewClone) == 0u64
+}

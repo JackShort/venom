@@ -82,3 +82,9 @@ priv fn visit_pattern_roots(
 ) {
     each_checked_cfg(checked, { g => visit_graph_pattern_roots(g, 0, visit) })
 }
+
+/// Number of ops in one checked CFG (`g.ops.rows.len()`), so rule files can walk ops via
+/// `g.op_view(blood.Ordinal.of(oi))` without indexing raw `ops.rows` directly.
+priv fn cfg_facts_op_count(g: blood.cfg.Cfg) -> u64 {
+    g.ops.rows.len()
+}

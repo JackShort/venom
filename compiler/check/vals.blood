@@ -189,15 +189,29 @@ pub fn v_quiet(s: State, n: u32) -> bool {
 
 pub fn v_get_forming(s: State, at: u32) -> VForming { if v_quiet(s, at) { VForming.Read } else { VForming.Hold } }
 
+/// Whether `p` projects directly through a computed `view` temp (crossing only `Project` and
+/// non-copying `View` uses, without entering `v_lent_get` so there is no mutual recursion).
+priv fn v_view_temp_base(s: State, p: u32) -> bool {
+    loop (q: u32 = p, steps: u64 = 0) {
+        if steps >= s.vals.len() || q.to_u64() >= s.vals.len() { break false }
+        match s.vals[q.to_u64()].shape {
+            VShape.Temp => break steps > 0 && v_view_elem(s, v_ty(s, q)) is .Some
+            VShape.Project { base, .. } => continue(base, steps + 1)
+            VShape.Use { place, access: blood.Binder.View, copy: false } => continue(place, steps + 1)
+            _ => break false
+        }
+    }
+}
+
 /// `n` as a `buf_get` whose element a projection reads in place: through a buffer rooted at a
-/// local, or at a quiet index.
+/// local or computed `view` temp, or at a quiet index.
 pub fn v_lent_get(s: State, n: u32) -> Option<VGet> {
     let VShape.Get { buffer, at } = s.vals[n.to_u64()].shape else { return Option.None }
     match s.vals[buffer.to_u64()].shape {
-        VShape.Use { place, access, copy } => if access is blood.Binder.View && !copy && (v_local_root(s, place) || v_quiet(s, at)) {
+        VShape.Use { place, access, copy } => if access is blood.Binder.View && !copy && (v_local_root(s, place) || v_view_temp_base(s, place) || v_quiet(s, at)) {
             Option.Some(VGet { buffer: Option.Some(buffer), place, at })
         } else { Option.None }
-        VShape.Project => if v_local_root(s, buffer) || v_quiet(s, at) { Option.Some(VGet { buffer: Option.None, place: buffer, at }) } else { Option.None }
+        VShape.Project => if v_local_root(s, buffer) || v_view_temp_base(s, buffer) || v_quiet(s, at) { Option.Some(VGet { buffer: Option.None, place: buffer, at }) } else { Option.None }
         _ => Option.None
     }
 }
@@ -576,20 +590,28 @@ pub fn v_lend_site(mut s: State, place: blood.cfg.PlaceId, view_ty: blood.TyId) 
     s.b.intrinsic(view_ty, blood.intrinsics.IntrinsicId.Lend, [blood.cfg.Arg.Site { site }], [])?
 }
 
-/// A field beyond the dereference of a computed view still lives in the lender.
-/// Keep the view as the root of the lend; spilling the field would copy its bytes.
+/// A field or indexed buffer element beyond the dereference of a computed view still lives in the
+/// lender. Keep the view as the root of the lend; spilling the element or field would copy it.
 priv fn v_view_field(env: Env, s: State, value: u32) -> bool {
     loop (cur: u32 = value, steps: u64 = 0) {
         if steps >= s.vals.len() || cur.to_u64() >= s.vals.len() { break false }
-        let VShape.Project { base, path } = s.vals[cur.to_u64()].shape else { break false }
-        if path.len() == 0 {
-            break steps > 0 && base.to_u64() < s.vals.len()
-                && s.vals[base.to_u64()].shape is VShape.Temp
-                && v_view_elem(s, v_ty(s, base)) is .Some(elem)
-                && v_same_ty(env, s, elem, v_ty(s, cur))
+        match s.vals[cur.to_u64()].shape {
+            VShape.Project { base, path } => {
+                if path.len() == 0 {
+                    break steps > 0 && base.to_u64() < s.vals.len()
+                        && s.vals[base.to_u64()].shape is VShape.Temp
+                        && v_view_elem(s, v_ty(s, base)) is .Some(elem)
+                        && v_same_ty(env, s, elem, v_ty(s, cur))
+                }
+                if !path.all({ step => step is .Field }) { break false }
+                continue(base, steps + 1)
+            }
+            VShape.Get => match v_lent_get(s, cur) {
+                .Some(get) => continue(get.place, steps + 1)
+                .None => break false
+            }
+            _ => break false
         }
-        if !path.all({ step => step is .Field }) { break false }
-        continue(base, steps + 1)
     }
 }
 

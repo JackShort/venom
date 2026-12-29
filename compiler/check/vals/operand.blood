@@ -388,19 +388,83 @@ pub fn v_later_mutates(s: State, args: Vec<CArg>, after: u64, root: u32) -> bool
     v_code_mutates(s, CMark { block: args[after + 1].block, op: args[after + 1].mark }, root)
 }
 
-/// Whether `n` reads in place through a computed `view` temp (such as a returned `view Vec<T>`),
-/// crossing only non-copying view uses, projections, and `v_lent_get` buffer elements.
-priv fn v_view_temp_root(s: State, n: u32) -> bool {
+/// The computed `view` temp that `n` reads through (such as a returned `view Vec<T>`), crossing
+/// only non-copying view uses, projections, and `v_lent_get` buffer elements.
+priv fn v_view_temp_of(s: State, n: u32) -> Option<blood.cfg.TempId> {
     loop (cur: u32 = n, steps: u64 = 0) {
-        if steps >= s.vals.len() || cur.to_u64() >= s.vals.len() { break false }
+        if steps >= s.vals.len() || cur.to_u64() >= s.vals.len() { break .None }
         match s.vals[cur.to_u64()].shape {
-            .Temp => break steps > 0 && v_view_elem(s, v_ty(s, cur)) is .Some
+            .Temp { temp } => break if steps > 0 && v_view_elem(s, v_ty(s, cur)) is .Some { .Some(temp) } else { .None }
             .Project { base, .. } => continue(base, steps + 1)
             .Use { place, access: .View, copy: false } => continue(place, steps + 1)
-            .Get => match v_lent_get(s, cur) { .Some(g) => continue(g.place, steps + 1), .None => break false }
-            _ => break false
+            .Get => match v_lent_get(s, cur) { .Some(g) => continue(g.place, steps + 1), .None => break .None }
+            _ => break .None
         }
     }
+}
+
+priv fn v_def_op_of_temp(g: blood.cfg.Cfg, temp: blood.cfg.TempId) -> Option<u64> {
+    let i = g.ops.rows.len()
+    while i > 0u64 {
+        i -= 1u64
+        if g.ops.rows[i].defined_temp() is .Some(dst) && dst == temp { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether every explicit lender passed to `root_temp`'s defining direct `Op.Call` is a local (or
+/// chained view call) that no operand after `idx` mutates or moves. Excludes 0-arg calls (such as
+/// service-backed views), indirect calls, `mut` arguments, and non-scalar non-view temps so
+/// unknown lenders stay on `VForming.Hold`.
+priv fn v_view_lenders_unmutated(s: State, args: Vec<CArg>, idx: u64, root_temp: blood.cfg.TempId, depth: u64) -> bool {
+    if depth == 0u64 || idx + 1u64 >= args.len() { return false }
+    if args[idx + 1u64].block == 0u64 { return false }
+    let .Some(oi) = v_def_op_of_temp(s.b.g, root_temp) else { return false }
+    let blood.cfg.Op.Call { callee, args: call_args, conventions, .. } = s.b.g.ops.rows[oi] else { return false }
+    if callee is blood.Callee.Local || call_args.len() == 0u64 || conventions.len() != call_args.len() { return false }
+    let saw_lender = false
+    for j in 0u64..call_args.len() {
+        if conventions[j] is blood.Binder.Mut { return false }
+        match call_args[j] {
+            blood.cfg.Arg.Site { site } => {
+                let si = blood.Ordinal.index(site)
+                if si >= s.b.uses.len() { return false }
+                let u = s.b.uses[si]
+                if u.how is blood.cfg.Use.Mut | blood.cfg.Use.Move { return false }
+                let pi = blood.Ordinal.index(u.place)
+                if pi >= s.b.g.places.rows.len() { return false }
+                match s.b.g.places.rows[pi].root {
+                    blood.cfg.Root.Local { local } => {
+                        let li = blood.Ordinal.index(local).to_u32()
+                        if v_later_mutates(s, args, idx, li) { return false }
+                        if v_alias_root(s, li) is .Some(at) && at != li && v_later_mutates(s, args, idx, at) { return false }
+                        saw_lender = true
+                    }
+                    blood.cfg.Root.Temp { temp: inner } => {
+                        if v_view_elem(s, s.b.g.temp_ty(inner)) is .Some {
+                            if !v_view_lenders_unmutated(s, args, idx, inner, depth - 1u64) { return false }
+                            saw_lender = true
+                        } else {
+                            return false
+                        }
+                    }
+                    blood.cfg.Root.Arena => return false
+                }
+            }
+            blood.cfg.Arg.Temp { temp: inner } => {
+                let ti = blood.Ordinal.index(s.b.g.temp_ty(inner))
+                if ti < s.b.g.types.nodes.len() && v_node_small(s.b.g.types.nodes[ti]) {
+                    ()
+                } else if v_view_elem(s, s.b.g.temp_ty(inner)) is .Some {
+                    if !v_view_lenders_unmutated(s, args, idx, inner, depth - 1u64) { return false }
+                    saw_lender = true
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    saw_lender
 }
 
 /// Whether every operand after `idx` is already settled with no code or gap between `idx` and the
@@ -425,10 +489,13 @@ priv fn v_later_immediate(s: State, args: Vec<CArg>, idx: u64, end: CMark) -> bo
 /// Whether operand `k` (argument `idx`) may be read where it stands: nothing after it writes a
 /// local it names, directly or through the element a `for x in mut xs` binder names. A value that
 /// names no local stays as it is when it is last, or when it projects a computed `view` temp ahead
-/// of already-settled immediate operands (ownership checking still keeps the view's loan live).
+/// of already-settled immediate operands or whose call lenders are untouched by later operands
+/// (ownership checking still keeps the view's loan live).
 priv fn v_operand_stays(s: State, args: Vec<CArg>, idx: u64, k: u32, end: CMark) -> bool {
     let Option.Some(local) = v_place_root(s, k) else {
-        return idx + 1 >= args.len() || (v_view_temp_root(s, k) && v_later_immediate(s, args, idx, end))
+        if idx + 1 >= args.len() { return true }
+        let Option.Some(view_temp) = v_view_temp_of(s, k) else { return false }
+        return v_later_immediate(s, args, idx, end) || v_view_lenders_unmutated(s, args, idx, view_temp, 4u64)
     }
     if v_later_mutates(s, args, idx, local) { return false }
     !(v_alias_root(s, local) is Option.Some(at) && at != local && v_later_mutates(s, args, idx, at))

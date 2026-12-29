@@ -1,0 +1,491 @@
+/// `TempViewClone` lint rule (`check_temp_view_clone`): flags implicit deep clones of heap-owning
+/// (`CopyKind.Owner`) values materialized by indexing or projecting through a temporary `view` or
+/// slice returned by a call (e.g. `let x = c.view()[i]`, `let x = c.view().field`,
+/// `match o { .Some(b) => let d = b.view_of()[0u64] }`, or non-in-place `c.view()[i].field`).
+/// Binding the temporary view/slice to a local first (`let v: view T = c.view()`) keeps the
+/// projection rooted at a slot so ownership planning borrows it in place with zero copies.
+namespace blood.lint;
+
+priv const TV_NONE: u8 = 0u8
+priv const TV_THIN_VIEW: u8 = 1u8
+priv const TV_SLICE: u8 = 2u8
+priv const TV_PAIR_VIEW: u8 = 3u8
+
+priv fn tv_mark_place_temps(g: blood.cfg.Cfg, pid: blood.cfg.PlaceId, mut used: Vec<bool>) {
+    let pi = blood.Ordinal.index(pid)
+    if pi >= g.places.rows.len() { return }
+    let pl = g.places.rows[pi]
+    if pl.root is blood.cfg.Root.Temp { temp } {
+        let ti = blood.Ordinal.index(temp)
+        if ti < used.len() { used[ti] = true }
+    }
+    for st in pl.steps {
+        if st is blood.cfg.Step.Element { at } {
+            let ai = blood.Ordinal.index(at)
+            if ai < used.len() { used[ai] = true }
+        }
+    }
+}
+
+priv fn tv_mark_site_temps(g: blood.cfg.Cfg, site: blood.cfg.UseId, mut used: Vec<bool>) {
+    let si = blood.Ordinal.index(site)
+    if si < g.uses.rows.len() { tv_mark_place_temps(g, g.uses.rows[si].place, mut used) }
+}
+
+priv fn tv_mark_arg_temps(g: blood.cfg.Cfg, arg: blood.cfg.Arg, mut used: Vec<bool>) {
+    match arg {
+        blood.cfg.Arg.Temp { temp } => {
+            let ti = blood.Ordinal.index(temp)
+            if ti < used.len() { used[ti] = true }
+        }
+        blood.cfg.Arg.Site { site } => tv_mark_site_temps(g, site, mut used)
+    }
+}
+
+priv fn tv_mark_temp(temp: blood.cfg.TempId, mut flags: Vec<bool>) {
+    let ti = blood.Ordinal.index(temp)
+    if ti < flags.len() { flags[ti] = true }
+}
+
+/// Which temps are actually consumed by any op, terminator, edge argument, or spliced call.
+/// Unused `Op.Read` destinations (such as eager call-argument reservations) are lowered as
+/// non-copying `TempOwn.Borrowed` loads by `plan_reg_temp_own`, so skipping them avoids false
+/// positives.
+priv fn tv_used_temps(g: blood.cfg.Cfg) -> Vec<bool> {
+    let used = Vec.filled(g.temps.rows.len(), false)
+    let op_n = cfg_facts_op_count(g)
+    for oi in 0u64..op_n {
+        let op: view blood.cfg.Op = g.op_view(blood.Ordinal.of(oi))
+        match op {
+            blood.cfg.Op.Read { site, .. }
+            | blood.cfg.Op.Bind { site, .. }
+            | blood.cfg.Op.SpliceMut { site } => tv_mark_site_temps(g, site, mut used)
+            blood.cfg.Op.Fill { dst, src } => {
+                tv_mark_place_temps(g, dst, mut used)
+                tv_mark_temp(src, mut used)
+            }
+            blood.cfg.Op.Call { args, .. }
+            | blood.cfg.Op.Intrinsic { args, .. }
+            | blood.cfg.Op.Pure { args, .. } => {
+                for a in args { tv_mark_arg_temps(g, a, mut used) }
+            }
+            blood.cfg.Op.Make { parts, .. } => {
+                for p in parts { tv_mark_temp(p, mut used) }
+            }
+            blood.cfg.Op.Assert { cond } => tv_mark_temp(cond, mut used)
+            blood.cfg.Op.Closure { captures, .. } => {
+                for c in captures { tv_mark_site_temps(g, c, mut used) }
+            }
+            _ => ()
+        }
+    }
+    for blk in g.blocks.rows {
+        match blk.term {
+            blood.cfg.Term.Branch { cond, .. } => tv_mark_temp(cond, mut used)
+            blood.cfg.Term.Switch { on, .. } => tv_mark_temp(on, mut used)
+            blood.cfg.Term.Return { value }
+            | blood.cfg.Term.Raise { value, .. } => tv_mark_temp(value, mut used)
+            blood.cfg.Term.Nonlocal { value: Option.Some(v), .. } => tv_mark_temp(v, mut used)
+            blood.cfg.Term.Fallible { failures, .. } => {
+                for f in failures { tv_mark_temp(f.error, mut used) }
+            }
+            _ => ()
+        }
+        for ea in blk.edge_args {
+            for a in ea.args { tv_mark_temp(a, mut used) }
+        }
+    }
+    for sc in g.spliced_calls {
+        for sa in sc.args {
+            if sa.temp is Option.Some(t) { tv_mark_temp(t, mut used) }
+            if sa.place is Option.Some(pid) { tv_mark_place_temps(g, pid, mut used) }
+        }
+    }
+    used
+}
+
+priv fn tv_returned_temps(g: blood.cfg.Cfg) -> Vec<bool> {
+    let ret = Vec.filled(g.temps.rows.len(), false)
+    for blk in g.blocks.rows {
+        match blk.term {
+            blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value, .. } => tv_mark_temp(value, mut ret)
+            _ => ()
+        }
+    }
+    ret
+}
+
+/// Whether `ty` is a loan-free scalar (`Unit`, `Int`, `Float`) matching `plan_loan_free_bits`
+/// (note `bool` is tracked by `verify_bir_own` and is not loan-free).
+priv fn tv_loan_free_bits(types: blood.Types, ty: blood.TyId) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= types.nodes.len() { return false }
+    types.nodes[ti] is blood.TyNode.Unit | blood.TyNode.Int | blood.TyNode.Float
+}
+
+/// Classify a call destination type as a thin `view T`, a `[T]` slice, a pair `view`, or neither.
+priv fn tv_classify_call_ty(types: blood.Types, ty: blood.TyId) -> u8 {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= types.nodes.len() { return TV_NONE }
+    match types.nodes[ti] {
+        blood.TyNode.View { elem } => {
+            let ei = blood.Ordinal.index(elem)
+            if ei >= types.nodes.len() { return TV_NONE }
+            match types.nodes[ei] {
+                blood.TyNode.Str => TV_NONE
+                blood.TyNode.Slice => TV_PAIR_VIEW
+                _ => TV_THIN_VIEW
+            }
+        }
+        blood.TyNode.Slice => TV_SLICE
+        _ => TV_NONE
+    }
+}
+
+/// Whether `ty` is a concrete heap-owning value (never a `view`, `mut`, slice, type param, or
+/// plain `Copy`/`Bits` type).
+priv fn tv_ty_clones_heap(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    ty: blood.TyId,
+    mut copy_cache: PerfCopyCache,
+) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= g.types.nodes.len() { return false }
+    if g.types.nodes[ti] is blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Slice
+        | blood.TyNode.Param | blood.TyNode.Infer { return false }
+    perf_copy_ty_is_owner(subject, g, ty, mut copy_cache)
+}
+
+/// Whether `ty` directly or syntactically holds a borrow (`view`, `mut`, slice, or closure).
+priv fn tv_ty_has_borrow(types: blood.Types, ty: blood.TyId, depth: u64) -> bool {
+    if depth == 0u64 { return true }
+    let ti = blood.Ordinal.index(ty)
+    if ti >= types.nodes.len() { return true }
+    match types.nodes[ti] {
+        blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Slice | blood.TyNode.Closure => true
+        blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } => tv_ty_has_borrow(types, elem, depth - 1u64)
+        blood.TyNode.Tuple { items } => {
+            for it in items { if tv_ty_has_borrow(types, it, depth - 1u64) { return true } }
+            false
+        }
+        blood.TyNode.Named { args, .. } => {
+            for a in args { if tv_ty_has_borrow(types, a, depth - 1u64) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Per-local write / bind / closure-capture summary mirroring `plan_root_stands` and
+/// `plan_slot_loan_clean` in `compiler/own/plan/borrows/lent.blood`.
+priv struct TvLocalFlags {
+    priv written: Vec<bool>
+    priv bound: Vec<bool>
+    priv closure_mut: Vec<bool>
+}
+
+priv fn tv_local_flags(g: blood.cfg.Cfg) -> TvLocalFlags {
+    let nl = g.locals.rows.len()
+    let written = Vec.filled(nl, false)
+    let bound = Vec.filled(nl, false)
+    let closure_mut = Vec.filled(nl, false)
+    let pn = g.places.rows.len()
+    let un = g.uses.rows.len()
+    for u in g.uses.rows {
+        if u.how is blood.cfg.Use.Mut | blood.cfg.Use.Move {
+            let pi = blood.Ordinal.index(u.place)
+            if pi < pn && g.places.rows[pi].root is blood.cfg.Root.Local { local } {
+                let li = blood.Ordinal.index(local)
+                if li < nl { written[li] = true }
+            }
+        }
+    }
+    let op_n = cfg_facts_op_count(g)
+    for oi in 0u64..op_n {
+        let op: view blood.cfg.Op = g.op_view(blood.Ordinal.of(oi))
+        match op {
+            blood.cfg.Op.Fill { dst, .. } => {
+                let pi = blood.Ordinal.index(dst)
+                if pi < pn && g.places.rows[pi].root is blood.cfg.Root.Local { local } {
+                    let li = blood.Ordinal.index(local)
+                    if li < nl { written[li] = true }
+                }
+            }
+            blood.cfg.Op.Bind { local, .. } => {
+                let li = blood.Ordinal.index(local)
+                if li < nl { written[li] = true; bound[li] = true }
+            }
+            blood.cfg.Op.Call { args, conventions, .. } => {
+                for j in 0u64..args.len() {
+                    if j < conventions.len() && !(conventions[j] is blood.Binder.View) {
+                        if args[j] is blood.cfg.Arg.Site { site } {
+                            let si = blood.Ordinal.index(site)
+                            if si < un {
+                                let pi = blood.Ordinal.index(g.uses.rows[si].place)
+                                if pi < pn && g.places.rows[pi].root is blood.cfg.Root.Local { local } {
+                                    let li = blood.Ordinal.index(local)
+                                    if li < nl { written[li] = true }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            blood.cfg.Op.Closure { captures, .. } => {
+                for cs in captures {
+                    let si = blood.Ordinal.index(cs)
+                    if si < un {
+                        let u = g.uses.rows[si]
+                        if !(u.how is blood.cfg.Use.View) {
+                            let pi = blood.Ordinal.index(u.place)
+                            if pi < pn && g.places.rows[pi].root is blood.cfg.Root.Local { local } {
+                                let li = blood.Ordinal.index(local)
+                                if li < nl { written[li] = true; closure_mut[li] = true }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    TvLocalFlags { written, bound, closure_mut }
+}
+
+/// Whether `def_oi`'s call result is admitted as an in-place lent view/slice by `plan_lent_views`
+/// (`TV_THIN_VIEW`) or `plan_mark_lent_slices` (`TV_SLICE`). Pair views (`TV_PAIR_VIEW`) are
+/// never admitted by `plan_staged_shared_view_deref`.
+priv fn tv_call_lent_safe(
+    g: blood.cfg.Cfg,
+    scope: CopyBodyScope,
+    lflags: TvLocalFlags,
+    kind: u8,
+    def_oi: u64,
+) -> bool {
+    if kind == TV_PAIR_VIEW || def_oi >= cfg_facts_op_count(g) { return false }
+    let op: view blood.cfg.Op = g.op_view(blood.Ordinal.of(def_oi))
+    let blood.cfg.Op.Call { callee, args, evidence, conventions, .. } = op else { return false }
+    if callee is blood.Callee.Local || evidence.len() > 0u64 || conventions.len() != args.len() { return false }
+    let pn = g.places.rows.len()
+    let un = g.uses.rows.len()
+    let nl = g.locals.rows.len()
+    for j in 0u64..args.len() {
+        let conv = conventions[j]
+        match args[j] {
+            blood.cfg.Arg.Temp { temp } => {
+                if conv is blood.Binder.Mut { return false }
+                let ti = blood.Ordinal.index(temp)
+                if ti >= g.temps.rows.len() || !tv_loan_free_bits(g.types, g.temps.rows[ti]) { return false }
+            }
+            blood.cfg.Arg.Site { site } => {
+                let si = blood.Ordinal.index(site)
+                if si >= un { return false }
+                let u = g.uses.rows[si]
+                let pi = blood.Ordinal.index(u.place)
+                if pi >= pn { return false }
+                let pl = g.places.rows[pi]
+                if tv_loan_free_bits(g.types, pl.ty) {
+                    if conv is blood.Binder.Mut { return false }
+                    continue
+                }
+                if !(conv is blood.Binder.View) || u.how is blood.cfg.Use.Mut | blood.cfg.Use.Move { return false }
+                let blood.cfg.Root.Local { local } = pl.root else { return false }
+                let li = blood.Ordinal.index(local)
+                if li >= nl { return false }
+                let is_standing_view_param = copy_scope_is_param(g, scope, li)
+                    && g.locals.rows[li].binder is blood.Binder.View
+                    && !lflags.written[li]
+                if is_standing_view_param { continue }
+                if kind == TV_SLICE {
+                    // Mirror `plan_slice_site_seen`: non-standing slice site is admitted only for
+                    // non-view-param, non-`Op.Bind`, closure-clean, borrow-free locals.
+                    let is_view_param = copy_scope_is_param(g, scope, li) && g.locals.rows[li].binder is blood.Binder.View
+                    if is_view_param || lflags.bound[li] || lflags.closure_mut[li]
+                        || tv_ty_has_borrow(g.types, g.locals.rows[li].ty, 8u64) { return false }
+                    continue
+                }
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn tv_scan_cfg(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    move scope: CopyBodyScope,
+    mut seen: Set<u32>,
+    mut out: LintReport,
+    depth: u64,
+) {
+    if depth >= MAX_LINT_DEPTH { return }
+    let nt = g.temps.rows.len()
+    let op_n = cfg_facts_op_count(g)
+    let has_tv = for oi in 0u64..op_n {
+        let op: view blood.cfg.Op = g.op_view(blood.Ordinal.of(oi))
+        if op is blood.cfg.Op.Call { dst, .. } {
+            let di = blood.Ordinal.index(dst)
+            if di < nt && tv_classify_call_ty(g.types, g.temps.rows[di]) != TV_NONE {
+                break true
+            }
+        }
+    } else { false }
+    if has_tv {
+        let tv_kind = Vec.filled(nt, TV_NONE)
+        let tv_def = Vec.filled(nt, std.u32.MAX)
+        for oi in 0u64..op_n {
+            let op: view blood.cfg.Op = g.op_view(blood.Ordinal.of(oi))
+            if op is blood.cfg.Op.Call { dst, .. } {
+                let di = blood.Ordinal.index(dst)
+                if di < nt {
+                    let k = tv_classify_call_ty(g.types, g.temps.rows[di])
+                    if k != TV_NONE {
+                        tv_kind[di] = k
+                        tv_def[di] = oi.to_u32()
+                    }
+                }
+            }
+        }
+        let used = tv_used_temps(g)
+        let ret = tv_returned_temps(g)
+        let lflags = tv_local_flags(g)
+        let copy_cache = PerfCopyCache {}
+        let un = g.uses.rows.len()
+        let pn = g.places.rows.len()
+        let seen_unspanned = Set.new<u32>()
+
+        for oi in 0u64..op_n {
+            let op: view blood.cfg.Op = g.op_view(blood.Ordinal.of(oi))
+            match op {
+                // Case 1: `BufGet` indexing through a computed view/slice temp always stages into an
+                // owned `TempOwn.Owned` register and deep-clones the entire indexed element.
+                blood.cfg.Op.Intrinsic { dst, row: blood.intrinsics.IntrinsicId.BufGet, args, .. } => {
+                    if args.len() != 2u64 { continue }
+                    let blood.cfg.Arg.Site { site } = args[0] else { continue }
+                    let si = blood.Ordinal.index(site)
+                    let di = blood.Ordinal.index(dst)
+                    if si >= un || di >= nt || ret[di] { continue }
+                    let pi = blood.Ordinal.index(g.uses.rows[si].place)
+                    if pi >= pn { continue }
+                    let blood.cfg.Root.Temp { temp: root_t } = g.places.rows[pi].root else { continue }
+                    let ri = blood.Ordinal.index(root_t)
+                    if ri >= nt || tv_kind[ri] == TV_NONE { continue }
+                    let dst_ty = g.temps.rows[di]
+                    if !tv_ty_clones_heap(subject, g, dst_ty, mut copy_cache) { continue }
+                    let span_opt = perf_op_span(g, oi)
+                    let at: blood.Site = match span_opt {
+                        Option.Some(sp) => {
+                            if !seen.insert(sp) { continue }
+                            blood.Site.Expr { id: sp }
+                        }
+                        Option.None => {
+                            if !seen_unspanned.insert(oi.to_u32()) { continue }
+                            blood.Site.Whole
+                        }
+                    }
+                    let name = copy_ty_name(subject, g.types, dst_ty)
+                    flag_finding(
+                        mut out,
+                        RuleId.TempViewClone,
+                        subject.def_name,
+                        at,
+                        "indexing through a temporary view materializes a deep clone of `$name`",
+                        "bind the view to a local first (`let v: view ... = ...`) and index `v[i]` so `$name` is borrowed without cloning",
+                    )
+                }
+                // Case 2: staged `Op.Read` projecting through a non-standing temporary view/slice
+                // temp into a used heap-owning register copies the projected value (`LoadPlace(Copy)`).
+                blood.cfg.Op.Read { dst, site } => {
+                    let si = blood.Ordinal.index(site)
+                    let di = blood.Ordinal.index(dst)
+                    if si >= un || di >= nt || !used[di] || ret[di] { continue }
+                    let u = g.uses.rows[si]
+                    if !(u.how is blood.cfg.Use.Value | blood.cfg.Use.View) { continue }
+                    let pi = blood.Ordinal.index(u.place)
+                    if pi >= pn { continue }
+                    let pl = g.places.rows[pi]
+                    if pl.steps.len() == 0u64 || !(pl.steps[0] is blood.cfg.Step.Deref | blood.cfg.Step.Element) { continue }
+                    let blood.cfg.Root.Temp { temp: root_t } = pl.root else { continue }
+                    let ri = blood.Ordinal.index(root_t)
+                    if ri >= nt || tv_kind[ri] == TV_NONE { continue }
+                    if tv_call_lent_safe(g, scope, lflags, tv_kind[ri], tv_def[ri].to_u64()) { continue }
+                    let dst_ty = g.temps.rows[di]
+                    if !tv_ty_clones_heap(subject, g, dst_ty, mut copy_cache) { continue }
+                    let span_opt = perf_op_span(g, oi)
+                    let at: blood.Site = match span_opt {
+                        Option.Some(sp) => {
+                            if !seen.insert(sp) { continue }
+                            blood.Site.Expr { id: sp }
+                        }
+                        Option.None => {
+                            if !seen_unspanned.insert(oi.to_u32()) { continue }
+                            blood.Site.Whole
+                        }
+                    }
+                    let name = copy_ty_name(subject, g.types, dst_ty)
+                    flag_finding(
+                        mut out,
+                        RuleId.TempViewClone,
+                        subject.def_name,
+                        at,
+                        "projecting through a temporary view materializes a deep clone of `$name`",
+                        "bind the view to a local first (`let v: view ... = ...`) before projecting fields or indexing so `$name` is borrowed without cloning",
+                    )
+                }
+                // Case 3: `Op.Bind` destructuring through a non-standing temporary view/slice temp
+                // copies the bound heap-owning payload when `plan_reg_binds` cannot borrow the temp.
+                blood.cfg.Op.Bind { site, .. } => {
+                    let si = blood.Ordinal.index(site)
+                    if si >= un { continue }
+                    let u = g.uses.rows[si]
+                    if u.how is blood.cfg.Use.Copy | blood.cfg.Use.Move { continue }
+                    let pi = blood.Ordinal.index(u.place)
+                    if pi >= pn { continue }
+                    let pl = g.places.rows[pi]
+                    if pl.steps.len() == 0u64 || !(pl.steps[0] is blood.cfg.Step.Deref | blood.cfg.Step.Element) { continue }
+                    let blood.cfg.Root.Temp { temp: root_t } = pl.root else { continue }
+                    let ri = blood.Ordinal.index(root_t)
+                    if ri >= nt || tv_kind[ri] == TV_NONE { continue }
+                    if tv_call_lent_safe(g, scope, lflags, tv_kind[ri], tv_def[ri].to_u64()) { continue }
+                    if !tv_ty_clones_heap(subject, g, pl.ty, mut copy_cache) { continue }
+                    let span_opt = perf_op_span(g, oi)
+                    let at: blood.Site = match span_opt {
+                        Option.Some(sp) => {
+                            if !seen.insert(sp) { continue }
+                            blood.Site.Expr { id: sp }
+                        }
+                        Option.None => {
+                            if !seen_unspanned.insert(oi.to_u32()) { continue }
+                            blood.Site.Whole
+                        }
+                    }
+                    let name = copy_ty_name(subject, g.types, pl.ty)
+                    flag_finding(
+                        mut out,
+                        RuleId.TempViewClone,
+                        subject.def_name,
+                        at,
+                        "binding through a temporary view materializes a deep clone of `$name`",
+                        "bind the view to a local first (`let v: view ... = ...`) before matching or destructuring so `$name` is borrowed without cloning",
+                    )
+                }
+                _ => ()
+            }
+        }
+    }
+    for ci in 0u64..g.closures.rows.len() {
+        tv_scan_cfg(subject, g.closures.rows[ci].body, copy_scope_for_closure(g.closures.rows[ci]), mut seen, mut out, depth + 1u64)
+    }
+}
+
+priv fn check_temp_view_clone(subject: LintSubject, mut out: LintReport) {
+    let Option.Some(c) = subject.checked else { return }
+    let seen = Set.new<u32>()
+    each_checked_cfg(c, |g| {
+        if g.blocks.rows.len() != 0u64 || g.closures.rows.len() != 0u64 {
+            tv_scan_cfg(subject, g, CopyBodyScope {}, mut seen, mut out, 0u64)
+        }
+    })
+}
