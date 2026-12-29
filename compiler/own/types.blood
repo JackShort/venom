@@ -247,6 +247,8 @@ pub struct TypeMemo {
     keys: Vec<FrameKey>
     ids: Map<FrameKey, u32>
     opened: Map<ArgKey, u32>
+    /// How deep each frame's type arguments nest in one another (`tm_grows`).
+    priv nest: Vec<u32> = []
     frame_base: Vec<u32>
     frame_len: Vec<u32>
     ans: Vec<u32>

@@ -21,6 +21,7 @@ pub fn type_memo_new() -> TypeMemo {
         keys: [root],
         ids,
         opened: Map.new(),
+        nest: [0u32],
         frame_base: [std.u32.MAX],
         frame_len: [0u32],
         ans: [],
@@ -34,12 +35,26 @@ pub fn type_memo_new() -> TypeMemo {
 
 priv fn tm_intern_insert(mut m: TypeMemo, move key: FrameKey) -> u32 {
     let id = m.keys.len().to_u32()
+    let nest = 0u32
+    // A signature's own frame names itself as the home of its parameters (`intern_sig_self_frame`).
+    for a in key.args { if a.home != id { nest = std.num.max(nest, m.nest[a.home.to_u64()] + 1u32) } }
+    m.nest.push(nest)
     m.ids.insert(key.clone(), id)
     m.keys.push(move key)
     m.frame_base.push(std.u32.MAX)
     m.frame_len.push(0u32)
     id
 }
+
+/// Type arguments that nest in one another deeper than this were made by a type that grows at every
+/// step of its own recursion, as `struct G<T> { next: view G<Vec<T>> }` does. A program writes its
+/// arguments out, so that all else stays far below, however many types it has and however they are
+/// linked.
+priv const MAX_ARG_NEST: u32 = 128
+
+/// Whether frame `id` belongs to a type that grows without end.
+@inline
+priv fn tm_grows(m: TypeMemo, id: u32) -> bool { m.nest[id.to_u64()] > MAX_ARG_NEST }
 
 priv fn tm_intern_owned(mut m: TypeMemo, move key: FrameKey) -> u32 {
     if m.ids.get_cloned(key) is Option.Some(value) { value } else { tm_intern_insert(mut m, move key) }

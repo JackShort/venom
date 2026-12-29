@@ -14,6 +14,17 @@ priv fn check_note(g: blood.cfg.Cfg, mut out: CheckResult, id: blood.cfg.OpId, c
     check_note_at(mut out, g.op_site(id), code, path, d)
 }
 
+/// Refuses at `site` what leaves a linear value of type `ty` behind. A type that could not be
+/// classified counts as linear, too: there the program breaks no rule, so the gap is the reason given
+/// unless the body is refused for another one already.
+priv fn check_note_linear(mut out: CheckResult, site: blood.Site, ty: blood.TyId, path: Option<OwnPathId>, d: BodyDomains) fails { blood.Unsupported } {
+    if d.type_own[blood.Ordinal.index(ty)].kind_refused is .Some(feature) {
+        if out.diags.len() == 0 { fail blood.Unsupported { site, feature } }
+        return
+    }
+    check_note_at(mut out, site, blood.Code.LinearNotConsumed, path, d)
+}
+
 /// Resolve where an unconsumed linear value dies: an op, a terminator, a non-entry exit/branch
 /// block's entry, or — for an unused parameter dying at `g.entry` — a `Return` terminator (never
 /// falling back to `OpId(0)`).

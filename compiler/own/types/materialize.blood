@@ -241,7 +241,7 @@ priv fn classify_projected_path(
     let contains_scope_frame = scope_frame || (sf_on && match root_sf {
         .Some(known) => known
         .None => match eff {
-            .Some(k) => key_has_origin(dh, g.types, env, mut memo, mut origin_memo, k, ScopeOriginKind.ScopeFrame, 0)
+            .Some(k) => key_has_origin(dh, g.types, env, mut memo, mut origin_memo, k, ScopeOriginKind.ScopeFrame)
             .None => is_collapsed
         }
     })
@@ -249,7 +249,7 @@ priv fn classify_projected_path(
     let contains_closure = closure || (check_cl && match root_cl {
         .Some(known) => known
         .None => match base {
-            .Some(k) => key_has_origin(dh, g.types, env, mut memo, mut origin_memo, k, ScopeOriginKind.Closure, 0)
+            .Some(k) => key_has_origin(dh, g.types, env, mut memo, mut origin_memo, k, ScopeOriginKind.Closure)
             .None => false
         }
     })

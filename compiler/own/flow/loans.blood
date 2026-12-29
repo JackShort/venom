@@ -996,7 +996,7 @@ priv fn row_keeps(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cac
     let visits: u64 = 0
     if !sg_key_has_unstorable_param(g, env, mut memo, at, mut seen, 0, mut visits) { return .Nothing }
     if sg_key_may_be_scope_frame(dh, g.types, env, mut memo, mut cache, at)
-        || key_has_origin(dh, g.types, env, mut memo, mut cache, at, .Task, 0) { .Callback } else { .Borrows }
+        || key_has_origin(dh, g.types, env, mut memo, mut cache, at, .Task) { .Callback } else { .Borrows }
 }
 
 /// Notes the loans of the captures closure `arg` never lets out, for escape row `row` and input

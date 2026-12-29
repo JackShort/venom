@@ -98,6 +98,7 @@ test "unsupported_fix names guidance for Region, Ownership and Closure, and Unsu
     assert unsupported_fix(Feature.Region).contains(".to_owned()") && unsupported_fix(Feature.Region).contains(".to_vec()") && unsupported_fix(Feature.Region).contains(".clone()") && !unsupported_fix(Feature.Region).contains("from {}")
     assert unsupported_fix(Feature.Ownership).contains("-> view T")
     assert unsupported_fix(.Closure).contains("captures nothing")
+    assert unsupported_fix(.Budget).contains("levels deep")
     assert unsupported_fix(Feature.Construct { what: Construct.ByteSlice }) == ""
     let field_def = unsupported_fix(Feature.Construct { what: Construct.FieldDefault })
     assert field_def.contains("closed value") && field_def.contains("helper `fn`")

@@ -143,9 +143,7 @@ priv fn callee_steps_open(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Calle
     }
     let memo = type_memo_new()
     let .Some(a) = project_callee_formal(g, env, mut memo, formal, steps.view_of()) else { return true }
-    let seen: Vec<u32> = []
-    let visits: u64 = 0
-    sg_key_has_param(g.header.hash, g.types, env, mut memo, a, mut seen, 0, mut visits)
+    sg_key_has_param(g.header.hash, g.types, env, mut memo, a)
 }
 
 /// Fail-closed truncation marker for `EscapeRow.into_steps` at `prefix`: unwraps leading `mut` and
@@ -225,45 +223,33 @@ priv fn sg_trace_steps(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut 
     SgStepTrace { info, first_repeat, unproj_at, end_key: at }
 }
 
-priv fn sg_key_has_param(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, start: ArgKey, mut seen: Vec<u32>, depth: u32, mut visits: u64) -> bool {
-    if depth >= MAX_TYPE_DEPTH || visits >= ORIGIN_VISIT_LIMIT { return true }
-    visits += 1u64
-    let .Some(a) = own_unwrap_refined(dh, types, env, mut memo, start) else { return true }
-    let node_opt: Option<blood.TyNode> = try { .Some(tm_node(dh, types, env, 0, memo, a.home, a.ty)?) } catch { blood.Unsupported { .. } => .None }
-    let .Some(node) = node_opt else { return true }
-    match node {
-        blood.TyNode.Param | blood.TyNode.Infer | blood.TyNode.Fn | blood.TyNode.Closure => true
-        blood.TyNode.View { elem } | blood.TyNode.Mut { elem } | blood.TyNode.Slice { elem } | blood.TyNode.Buf { elem } | blood.TyNode.Array { elem, .. } =>
-            sg_key_has_param(dh, types, env, mut memo, ArgKey { home: a.home, ty: elem }, mut seen, depth + 1u32, mut visits)
-        blood.TyNode.Tuple { items } => for item in items {
-            if sg_key_has_param(dh, types, env, mut memo, ArgKey { home: a.home, ty: item }, mut seen, depth + 1u32, mut visits) { break true }
-        } else { false }
-        blood.TyNode.Named | blood.TyNode.Variant => {
-            let id_opt: Option<u32> = try { .Some(tm_open(dh, types, env, 0, mut memo, a)?) } catch { blood.Unsupported { .. } => .None }
-            let .Some(id) = id_opt else { return true }
-            if seen.contains(id) { return false }
-            let TypeTable.Sig { row } = memo.keys[id.to_u64()].table else { return true }
-            let r = row.to_u64()
-            if r >= env.sig_count() { return true }
-            let sig = env.sig_view(r)
-            if memo.keys[id.to_u64()].args.len() != sig.generics.len() { return true }
-            seen.push(id)
-            match sig.node {
-                blood.SigNode.Struct { fields, .. } => for f in fields {
-                    if sg_key_has_param(dh, types, env, mut memo, ArgKey { home: id, ty: f.ty }, mut seen, depth + 1u32, mut visits) { break true }
-                } else { false }
-                blood.SigNode.Enum { variants, .. } => for v in variants {
-                    let hit = for f in v.fields {
-                        if sg_key_has_param(dh, types, env, mut memo, ArgKey { home: id, ty: f.ty }, mut seen, depth + 1u32, mut visits) { break true }
-                    } else { false }
-                    if hit { break true }
-                } else { false }
-                blood.SigNode.Refined { base } => sg_key_has_param(dh, types, env, mut memo, ArgKey { home: id, ty: base }, mut seen, depth + 1u32, mut visits)
-                _ => true
+/// Whether `start` holds an open type or a callable, or a type that can't be read. Goes on with a
+/// worklist, as `key_origin` does: a long path through many types is no deep type.
+priv fn sg_key_has_param(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, start: ArgKey) -> bool {
+    let seen = Set.new<ArgKey>()
+    let work: Vec<ArgKey> = [start]
+    while work.try_pop() is .Some(at) {
+        if !seen.insert(at) { continue }
+        if seen.len() > ORIGIN_VISIT_LIMIT { return true }
+        let .Some(a) = own_unwrap_refined(dh, types, env, mut memo, at) else { return true }
+        let node = try { tm_node(dh, types, env, 0, memo, a.home, a.ty)? } catch { blood.Unsupported { .. } => return true }
+        match node {
+            blood.TyNode.Param | blood.TyNode.Infer | blood.TyNode.Fn | blood.TyNode.Closure => return true
+            blood.TyNode.View { elem } | blood.TyNode.Mut { elem } | blood.TyNode.Slice { elem } | blood.TyNode.Buf { elem } | blood.TyNode.Array { elem, .. } =>
+                work.push(ArgKey { home: a.home, ty: elem })
+            blood.TyNode.Tuple { items } => { for item in items { work.push(ArgKey { home: a.home, ty: item }) } }
+            blood.TyNode.Named | blood.TyNode.Variant => {
+                let id = try { tm_open(dh, types, env, 0, mut memo, a)? } catch { blood.Unsupported { .. } => return true }
+                let TypeTable.Sig { row } = memo.keys[id.to_u64()].table else { return true }
+                if row.to_u64() >= env.sig_count() { return true }
+                let sig = env.sig_view(row.to_u64())
+                if memo.keys[id.to_u64()].args.len() != sig.generics.len() || !sig_holds_data(sig) { return true }
+                if !tm_held_types(env, memo, id, mut work) { return true }
             }
+            _ => ()
         }
-        _ => false
     }
+    false
 }
 
 /// Fail-closed check whether `start` is, holds, or may be instantiated to a `ScopeFrame` (bare
@@ -278,10 +264,8 @@ priv fn sg_key_may_be_scope_frame(dh: blood.Hash, types: blood.Types, env: blood
         blood.TyNode.Unit | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Str => return false
         _ => ()
     }
-    if key_has_origin(dh, types, env, mut memo, mut cache, end_a, ScopeOriginKind.ScopeFrame, 0u32) { return true }
-    let seen: Vec<u32> = []
-    let visits: u64 = 0u64
-    sg_key_has_param(dh, types, env, mut memo, end_a, mut seen, 0u32, mut visits)
+    if key_has_origin(dh, types, env, mut memo, mut cache, end_a, ScopeOriginKind.ScopeFrame) { return true }
+    sg_key_has_param(dh, types, env, mut memo, end_a)
 }
 
 /// Whether a completed `sg_trace_steps(..., true)` trace failed to project, crossed a handle or

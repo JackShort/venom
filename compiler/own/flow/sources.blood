@@ -652,62 +652,42 @@ priv fn flow_ty_match(
     }
 }
 /// Whether `target` may contain a `view`/`mut` pointing to a slot of type `want` (or an open
-/// `Param` / `Closure` / unopenable type that could hold one). Fails closed on depth caps or
-/// unknown types.
-priv fn flow_ty_holds_ref_to(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, target: ArgKey, want: ArgKey, mut seen: Vec<u32>, depth: u32) -> bool {
-    if depth >= MAX_TYPE_DEPTH { return true }
-    let Option.Some(ut) = own_unwrap_refined(dh, types, env, mut memo, target) else { return true }
-    let node = try { tm_node(dh, types, env, 0, memo, ut.home, ut.ty)? } catch { blood.Unsupported { .. } => return true }
-    match node {
-        blood.TyNode.Unit
-        | blood.TyNode.Never
-        | blood.TyNode.Bool
-        | blood.TyNode.Int
-        | blood.TyNode.Float
-        | blood.TyNode.Str
-        | blood.TyNode.Simd
-        | blood.TyNode.Fn => false
-        blood.TyNode.Param | blood.TyNode.Infer | blood.TyNode.Closure => true
-        blood.TyNode.View { elem } | blood.TyNode.Mut { elem } => {
-            let ek = ArgKey { home: ut.home, ty: elem }
-            if flow_ty_match(dh, types, env, mut memo, ek, want, .May, 0) { return true }
-            flow_ty_holds_ref_to(dh, types, env, mut memo, ek, want, mut seen, depth + 1)
-        }
-        blood.TyNode.Slice { elem } | blood.TyNode.Buf { elem } | blood.TyNode.Array { elem } =>
-            flow_ty_holds_ref_to(dh, types, env, mut memo, ArgKey { home: ut.home, ty: elem }, want, mut seen, depth + 1)
-        blood.TyNode.Tuple { items } => {
-            for it in items {
-                if flow_ty_holds_ref_to(dh, types, env, mut memo, ArgKey { home: ut.home, ty: it }, want, mut seen, depth + 1) { return true }
+/// `Param` / `Closure` / unopenable type that could hold one). Fails closed on a type that grows
+/// without end and on unknown types; `seen` keeps what earlier targets went through.
+priv fn flow_ty_holds_ref_to(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, target: ArgKey, want: ArgKey, mut seen: Set<ArgKey>) -> bool {
+    let work: Vec<ArgKey> = [target]
+    while work.try_pop() is .Some(at) {
+        if !seen.insert(at) { continue }
+        if seen.len() > ORIGIN_VISIT_LIMIT { return true }
+        let Option.Some(ut) = own_unwrap_refined(dh, types, env, mut memo, at) else { return true }
+        let node = try { tm_node(dh, types, env, 0, memo, ut.home, ut.ty)? } catch { blood.Unsupported { .. } => return true }
+        match node {
+            blood.TyNode.Unit
+            | blood.TyNode.Never
+            | blood.TyNode.Bool
+            | blood.TyNode.Int
+            | blood.TyNode.Float
+            | blood.TyNode.Str
+            | blood.TyNode.Simd
+            | blood.TyNode.Fn => ()
+            blood.TyNode.Param | blood.TyNode.Infer | blood.TyNode.Closure => return true
+            blood.TyNode.View { elem } | blood.TyNode.Mut { elem } => {
+                let ek = ArgKey { home: ut.home, ty: elem }
+                if flow_ty_match(dh, types, env, mut memo, ek, want, .May, 0) { return true }
+                work.push(ek)
             }
-            false
-        }
-        blood.TyNode.Named | blood.TyNode.Variant => {
-            let id = try { tm_open(dh, types, env, 0, mut memo, ut)? } catch { blood.Unsupported { .. } => return true }
-            if seen.contains(id) { return false }
-            seen.push(id)
-            let TypeTable.Sig { row } = memo.keys[id.to_u64()].table else { return true }
-            let r = row.to_u64()
-            if r >= env.sig_count() { return true }
-            let sig = env.sig_view(r)
-            match sig.node {
-                blood.SigNode.Struct { fields, .. } => {
-                    for f in fields {
-                        if flow_ty_holds_ref_to(dh, types, env, mut memo, ArgKey { home: id, ty: f.ty }, want, mut seen, depth + 1) { return true }
-                    }
-                    false
-                }
-                blood.SigNode.Enum { variants, .. } => {
-                    for v in variants {
-                        for f in v.fields {
-                            if flow_ty_holds_ref_to(dh, types, env, mut memo, ArgKey { home: id, ty: f.ty }, want, mut seen, depth + 1) { return true }
-                        }
-                    }
-                    false
-                }
-                _ => true
+            blood.TyNode.Slice { elem } | blood.TyNode.Buf { elem } | blood.TyNode.Array { elem } =>
+                work.push(ArgKey { home: ut.home, ty: elem })
+            blood.TyNode.Tuple { items } => { for it in items { work.push(ArgKey { home: ut.home, ty: it }) } }
+            blood.TyNode.Named | blood.TyNode.Variant => {
+                let id = try { tm_open(dh, types, env, 0, mut memo, ut)? } catch { blood.Unsupported { .. } => return true }
+                let TypeTable.Sig { row } = memo.keys[id.to_u64()].table else { return true }
+                if row.to_u64() >= env.sig_count() || !sig_holds_data(env.sig_view(row.to_u64())) { return true }
+                if !tm_held_types(env, memo, id, mut work) { return true }
             }
         }
     }
+    false
 }
 /// Whether any of `targets` (projected by `target_steps`) can hold a `view`/`mut` pointing to the
 /// slot at `(src_ty, src_steps)`. Checks the instantiated caller types rather than uninstantiated
@@ -723,12 +703,12 @@ priv fn flow_targets_hold_ref_to(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomai
     if !any_may_hold { return false }
     let memo = type_memo_new()
     let Option.Some(want) = own_project_key(g.header.hash, g.types, env, mut memo, src_ty, src_steps) else { return true }
-    let seen: Vec<u32> = []
+    let seen = Set.new<ArgKey>()
     for ty in targets {
         let ti = blood.Ordinal.index(ty)
         if ti < d.type_own.len() && !d.type_own[ti].holds_ref && !d.type_own[ti].has_param { continue }
         let Option.Some(target) = own_project_key(g.header.hash, g.types, env, mut memo, ty, target_steps) else { return true }
-        if flow_ty_holds_ref_to(g.header.hash, g.types, env, mut memo, target, want, mut seen, 0) { return true }
+        if flow_ty_holds_ref_to(g.header.hash, g.types, env, mut memo, target, want, mut seen) { return true }
     }
     false
 }
@@ -740,7 +720,7 @@ priv enum HandedOut {
     Any
 }
 /// Position of a type relative to the handles enclosing it (`flow_handle_reach`).
-@derive(Eq, Copy)
+@derive(Eq, std.Hash, Copy)
 priv enum ReachDepth {
     /// Not behind any handle.
     Outer
@@ -759,7 +739,6 @@ priv struct HandleReach {
     priv inner_elems: Vec<ArgKey> = []
     priv inner_text: bool = false
     priv inner_bytes: bool = false
-    priv seen: Vec<(u32, ReachDepth)> = []
     priv cut: bool = false
 }
 /// Whether `key` may be `u8` (after unwrapping refinements), failing closed on unreadable nodes.
@@ -774,34 +753,37 @@ priv fn flow_ty_may_be_u8(
         _ => false
     }
 }
-/// Walks `at` into `out`, failing closed (`out.cut = true`) on depth limits, open/closure types,
-/// and unreadable or unknown nominal signatures.
+/// Walks `start` into `out`, failing closed (`out.cut = true`) on a type that grows without end,
+/// open/closure types, and unreadable or unknown nominal signatures.
 priv fn flow_handle_reach(
-    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, at: ArgKey, stage: ReachDepth,
-    depth: u32, mut out: HandleReach,
+    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, start: ArgKey, mut out: HandleReach,
 ) {
-    if out.cut { return }
-    if depth >= MAX_TYPE_DEPTH {
-        out.cut = true
-        return
+    let seen = Set.new<(ArgKey, ReachDepth)>()
+    let held: Vec<ArgKey> = []
+    let work: Vec<(ArgKey, ReachDepth)> = [(start, .Outer)]
+    while work.try_pop() is .Some((at, stage)) {
+        if !seen.insert((at, stage)) { continue }
+        out.cut = seen.len() > ORIGIN_VISIT_LIMIT || !flow_handle_reach_step(g, env, mut memo, at, stage, mut out, mut held, mut work)
+        if out.cut { return }
+        let next_stage: ReachDepth = if stage is .Outer { .Outer } else { .Inside }
+        while held.try_pop() is .Some(next) { work.push((next, next_stage)) }
     }
+}
+/// One type of `flow_handle_reach`: what a handle leads to goes onto `work`, and what the type
+/// itself holds into `held`. False where the walk has to give up.
+priv fn flow_handle_reach_step(
+    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, at: ArgKey, stage: ReachDepth,
+    mut out: HandleReach, mut held: Vec<ArgKey>, mut work: Vec<(ArgKey, ReachDepth)>,
+) -> bool {
     let dh = g.header.hash
-    let .Some(ut) = own_unwrap_refined(dh, g.types, env, mut memo, at) else {
-        out.cut = true
-        return
-    }
-    let node = try { tm_node(dh, g.types, env, 0, memo, ut.home, ut.ty)? } catch {
-        blood.Unsupported => {
-            out.cut = true
-            return
-        }
-    }
+    let .Some(ut) = own_unwrap_refined(dh, g.types, env, mut memo, at) else { return false }
+    let node = try { tm_node(dh, g.types, env, 0, memo, ut.home, ut.ty)? }
+        catch { blood.Unsupported => return false }
     let behind = !(stage is .Outer)
-    let next_stage: ReachDepth = if behind { .Inside } else { .Outer }
     if stage is .Inside { out.inner.push(ut) }
     match node {
         .Unit | .Never | .Bool | .Int | .Float | .Simd | .Fn => ()
-        .Param | .Infer | .Closure => out.cut = true
+        .Param | .Infer | .Closure => return false
         .Str => {
             if behind {
                 // A `str` behind a handle can lend both a `str` slice and `[u8]`/`view u8` bytes.
@@ -816,66 +798,33 @@ priv fn flow_handle_reach(
             out.slices.push(e)
             // A `view T` to `s[i]` is invalidated when another copy of `s` overwrites `s[i]`.
             out.inner.push(e)
-            flow_handle_reach(g, env, mut memo, e, .Target, depth + 1, mut out)
+            work.push((e, .Target))
         }
         .View { elem } | .Mut { elem } => {
             let e = ArgKey { home: ut.home, ty: elem }
             out.refs.push(e)
-            flow_handle_reach(g, env, mut memo, e, .Target, depth + 1, mut out)
+            work.push((e, .Target))
         }
         .Buf { elem } | .Array { elem, .. } => {
             let e = ArgKey { home: ut.home, ty: elem }
             if behind { out.inner_elems.push(e) }
-            flow_handle_reach(g, env, mut memo, e, next_stage, depth + 1, mut out)
+            held.push(e)
         }
-        .Tuple { items } => {
-            for it in items {
-                let k = ArgKey { home: ut.home, ty: it }
-                flow_handle_reach(g, env, mut memo, k, next_stage, depth + 1, mut out)
-            }
-        }
+        .Tuple { items } => { for it in items { held.push(ArgKey { home: ut.home, ty: it }) } }
         .Named | .Variant => {
-            let id = try { tm_open(dh, g.types, env, 0, mut memo, ut)? } catch {
-                blood.Unsupported => {
-                    out.cut = true
-                    return
-                }
-            }
-            if out.seen.contains((id, stage)) { return }
-            out.seen.push((id, stage))
-            let .Sig { row } = memo.keys[id.to_u64()].table else {
-                out.cut = true
-                return
-            }
-            if row.to_u64() >= env.sig_count() {
-                out.cut = true
-                return
-            }
+            let id = try { tm_open(dh, g.types, env, 0, mut memo, ut)? }
+                catch { blood.Unsupported => return false }
+            let .Sig { row } = memo.keys[id.to_u64()].table else { return false }
+            if row.to_u64() >= env.sig_count() { return false }
             let sig = env.sig_view(row.to_u64())
             if (sig_origin(sig) is .Some(origin) && is_scope_ref_origin(origin))
-                || memo.keys[id.to_u64()].args.len() != sig.generics.len() {
-                out.cut = true
-                return
+                || memo.keys[id.to_u64()].args.len() != sig.generics.len() || !sig_holds_data(sig) {
+                return false
             }
-            match sig.node {
-                .Struct { fields, .. } => {
-                    for f in fields {
-                        let k = ArgKey { home: id, ty: f.ty }
-                        flow_handle_reach(g, env, mut memo, k, next_stage, depth + 1, mut out)
-                    }
-                }
-                .Enum { variants, .. } => {
-                    for v in variants {
-                        for f in v.fields {
-                            let k = ArgKey { home: id, ty: f.ty }
-                            flow_handle_reach(g, env, mut memo, k, next_stage, depth + 1, mut out)
-                        }
-                    }
-                }
-                _ => out.cut = true
-            }
+            return tm_held_types(env, memo, id, mut held)
         }
     }
+    true
 }
 /// Whether a value of type `ty` can hold a borrow into what one of its own handles points at:
 /// e.g. `([Vec<u64>], [u64])`, `enum E { R([str]), V(view str) }`, `([str], [u8])`, or `[Node]`
@@ -884,7 +833,7 @@ priv fn flow_ty_looks_inside(
     g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, ty: ArgKey,
 ) -> bool {
     let reach = HandleReach {}
-    flow_handle_reach(g, env, mut memo, ty, .Outer, 0, mut reach)
+    flow_handle_reach(g, env, mut memo, ty, mut reach)
     if reach.cut || (reach.text && reach.inner_text) { return true }
     let dh = g.header.hash
     for s in reach.slices {

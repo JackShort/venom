@@ -146,9 +146,9 @@ priv fn ffo_env(sigs: Vec<blood.Sig>, edges: Vec<Vec<Option<u32>>>) -> blood.Sig
     blood.Sigs { slot, defs, sigs: sigs.clone(), edges: edges.clone(), names }
 }
 
-priv fn ffo_pure(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cache: FoldsOpenMemo, ty: u64, depth: u32) -> bool {
+priv fn ffo_pure(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cache: FoldsOpenMemo, ty: u64) -> bool {
     let empty_seen: Vec<u32> = []
-    flow_folds_open_pure_entry(g, env, mut memo, mut cache, empty_seen, ArgKey { home: 0u32, ty: blood.Ordinal.of(ty) }, depth)
+    flow_folds_open_pure_entry(g, env, mut memo, mut cache, empty_seen, ArgKey { home: 0u32, ty: blood.Ordinal.of(ty) })
 }
 
 priv fn ffo_enum_dag_src(depth: u64) -> str {
@@ -183,10 +183,10 @@ test "flow folds open: depth-40 tuple, struct, and enum DAGs with Param leaf" {
     let tenv = ffo_env([], [])
     let tm = type_memo_new()
     let tc = folds_open_memo_new()
-    assert !ffo_pure(tg, tenv, mut tm, mut tc, 40u64, 0u32)
+    assert !ffo_pure(tg, tenv, mut tm, mut tc, 40u64)
     assert tc.total_visits == 40u64
     assert ffo_no_visiting(tc, [ArgKey { home: 0u32, ty: blood.Ordinal.of(40u64) }])
-    assert ffo_pure(tg, tenv, mut tm, mut tc, 42u64, 0u32)
+    assert ffo_pure(tg, tenv, mut tm, mut tc, 42u64)
     assert tc.total_visits == 41u64
     assert closed_memo_get_node(tc.nodes, ArgKey { home: 0u32, ty: blood.Ordinal.of(42u64) }) == ClosedState.Unknown
 
@@ -209,11 +209,11 @@ test "flow folds open: depth-40 tuple, struct, and enum DAGs with Param leaf" {
     ])
     let sm = type_memo_new()
     let sc = folds_open_memo_new()
-    assert !ffo_pure(sg, senv, mut sm, mut sc, 2u64, 0u32)
+    assert !ffo_pure(sg, senv, mut sm, mut sc, 2u64)
     assert sc.total_visits == 41u64
-    assert !ffo_pure(sg, senv, mut sm, mut sc, 3u64, 0u32)
+    assert !ffo_pure(sg, senv, mut sm, mut sc, 3u64)
     assert sc.total_visits == 42u64
-    assert ffo_pure(sg, senv, mut sm, mut sc, 4u64, 0u32)
+    assert ffo_pure(sg, senv, mut sm, mut sc, 4u64)
     assert ffo_no_visiting(sc, [])
 
     // 3. Generic enum DAG: E0<T> { V(T) }, E_i<T> { L(E_{i-1}<T>), R(E_{i-1}<T>) }, E41<T> { L(E40<u64>), R(E40<T>) }
@@ -249,65 +249,58 @@ test "flow folds open: depth-40 tuple, struct, and enum DAGs with Param leaf" {
     ])
     let em = type_memo_new()
     let ec = folds_open_memo_new()
-    assert !ffo_pure(eg, eenv, mut em, mut ec, 2u64, 0u32)
+    assert !ffo_pure(eg, eenv, mut em, mut ec, 2u64)
     assert ec.total_visits == 41u64
-    assert ffo_pure(eg, eenv, mut em, mut ec, 3u64, 0u32)
+    assert ffo_pure(eg, eenv, mut em, mut ec, 3u64)
     assert ffo_no_visiting(ec, [])
 }
 
-test "flow folds open: MAX_TYPE_DEPTH cutoff rolls back and cached closed subgraphs stay absent" {
-    // Nominal chain N0 { x: u64 }, N_i { n: N_{i-1} } for i=1..=10 (height 11).
+test "flow folds open: a chain of any length is walked to its end, and closed subgraphs stay absent" {
+    // Nominal chain N0 { x: u64 }, N_i { n: N_{i-1} }, and a tuple chain ending in u64 or in Param(0).
+    let n: u64 = 200u64
     let sigs: Vec<blood.Sig> = [ffo_struct_sig(0u64, 0u64, [ffo_u64()], [ffo_field("x", 0u64)])]
     let edges: Vec<Vec<Option<u32>>> = [[]]
-    for i in 1..11 {
+    for i in 1..(n + 1u64) {
         sigs.push(ffo_struct_sig(i, 0u64, [ffo_named(0u32, [])], [ffo_field("n", 0u64)]))
         edges.push([Option.Some((i - 1u64).to_u32())])
     }
     let env = ffo_env(sigs, edges)
-    // Tuple chain of height 10 ending in u64 (ty 2..=12), and ending in Param(0) (ty 13..=22).
-    let nodes: Vec<blood.TyNode> = [ffo_named(10u32, []), blood.TyNode.Param { index: 0u32 }, ffo_u64()]
-    for i in 0..10 {
-        nodes.push(blood.TyNode.Tuple { items: [blood.Ordinal.of(2u64 + i)] })
+    let nodes: Vec<blood.TyNode> = [ffo_named(n.to_u32(), []), blood.TyNode.Param { index: 0u32 }, ffo_u64()]
+    let closed = 2u64
+    for _ in 0..n {
+        nodes.push(blood.TyNode.Tuple { items: [blood.Ordinal.of(closed)] })
+        closed = nodes.len() - 1u64
     }
-    for i in 0..10 {
-        let prev = if i == 0u64 { 1u64 } else { 12u64 + i }
-        nodes.push(blood.TyNode.Tuple { items: [blood.Ordinal.of(prev)] })
+    let open = 1u64
+    for _ in 0..n {
+        nodes.push(blood.TyNode.Tuple { items: [blood.Ordinal.of(open)] })
+        open = nodes.len() - 1u64
     }
     let g = ffo_cfg(nodes)
     let memo = type_memo_new()
     let cache = folds_open_memo_new()
 
-    // Uncached first visit at depth 53 (53 + 11 == 64) fails closed and rolls back VISITING -> UNKNOWN.
-    assert ffo_pure(g, env, mut memo, mut cache, 0u64, 53u32)
-    assert ffo_no_visiting(cache, []) && ffo_all_frames_state(cache, ClosedState.Unknown)
-
-    // Shallow visit at depth 52 (52 + 11 == 63 < 64) succeeds and commits the closed subgraph to ABSENT.
-    assert !ffo_pure(g, env, mut memo, mut cache, 0u64, 52u32)
+    assert !ffo_pure(g, env, mut memo, mut cache, 0u64)
     assert ffo_no_visiting(cache, [])
-    let Option.Some(n10_id) = ffo_open_id(g, env, mut memo, 0u64) else { assert false; return }
-    assert ffo_frame_state(cache, n10_id) == ClosedState.Absent
+    let Option.Some(top_id) = ffo_open_id(g, env, mut memo, 0u64) else { assert false; return }
+    assert ffo_frame_state(cache, top_id) == ClosedState.Absent
 
-    // Revisiting a proven-absent closed subgraph at depth 53 or 63 returns false with zero extra visits.
+    // A proven-absent closed subgraph costs no further visits.
     let v_after = cache.total_visits
-    assert !ffo_pure(g, env, mut memo, mut cache, 0u64, 53u32)
-    assert !ffo_pure(g, env, mut memo, mut cache, 0u64, 63u32)
+    assert !ffo_pure(g, env, mut memo, mut cache, 0u64)
     assert cache.total_visits == v_after
-    assert ffo_pure(g, env, mut memo, mut cache, 0u64, 64u32)
 
-    // Same for compound Tuple chain (ty 12, height 10): 54 cuts and rolls back, 53 commits, 54 reuses ABSENT.
-    let t12 = ArgKey { home: 0u32, ty: blood.Ordinal.of(12u64) }
-    assert ffo_pure(g, env, mut memo, mut cache, 12u64, 54u32)
-    assert closed_memo_get_node(cache.nodes, t12) == ClosedState.Unknown
-    assert !ffo_pure(g, env, mut memo, mut cache, 12u64, 53u32)
-    assert closed_memo_get_node(cache.nodes, t12) == ClosedState.Absent
+    let t_closed = ArgKey { home: 0u32, ty: blood.Ordinal.of(closed) }
+    assert !ffo_pure(g, env, mut memo, mut cache, closed)
+    assert closed_memo_get_node(cache.nodes, t_closed) == ClosedState.Absent
     let v_tup = cache.total_visits
-    assert !ffo_pure(g, env, mut memo, mut cache, 12u64, 54u32)
+    assert !ffo_pure(g, env, mut memo, mut cache, closed)
     assert cache.total_visits == v_tup
 
-    // Found (ty 22) returns true and rolls back VISITING -> UNKNOWN (never caches FOUND).
-    let t22 = ArgKey { home: 0u32, ty: blood.Ordinal.of(22u64) }
-    assert ffo_pure(g, env, mut memo, mut cache, 22u64, 0u32)
-    assert ffo_no_visiting(cache, [t22]) && closed_memo_get_node(cache.nodes, t22) == ClosedState.Unknown
+    // Found returns true and rolls back VISITING -> UNKNOWN (never caches FOUND).
+    let t_open = ArgKey { home: 0u32, ty: blood.Ordinal.of(open) }
+    assert ffo_pure(g, env, mut memo, mut cache, open)
+    assert ffo_no_visiting(cache, [t_open]) && closed_memo_get_node(cache.nodes, t_open) == ClosedState.Unknown
 }
 
 test "flow folds open: rollback on Found, Cut, malformed nominal, and hit_some" {
@@ -337,15 +330,15 @@ test "flow folds open: rollback on Found, Cut, malformed nominal, and hit_some" 
     let g_a = ffo_cfg([ffo_named(0u32, []), ffo_named(1u32, [])])
     let ma = type_memo_new()
     let ca = folds_open_memo_new()
-    assert !ffo_pure(g_a, env_a, mut ma, mut ca, 0u64, 0u32)
+    assert !ffo_pure(g_a, env_a, mut ma, mut ca, 0u64)
     let va = ca.total_visits
-    assert !ffo_pure(g_a, env_a, mut ma, mut ca, 1u64, 0u32)
-    assert !ffo_pure(g_a, env_a, mut ma, mut ca, 1u64, 50u32)
-    assert !ffo_pure(g_a, env_a, mut ma, mut ca, 1u64, 63u32)
+    assert !ffo_pure(g_a, env_a, mut ma, mut ca, 1u64)
     assert ca.total_visits == va && ffo_no_visiting(ca, [])
 
+    // Exhausted visits: Cut, rolled back.
     let ca_fresh = folds_open_memo_new()
-    assert ffo_pure(g_a, env_a, mut ma, mut ca_fresh, 1u64, 50u32)
+    ca_fresh.total_visits = ORIGIN_VISIT_LIMIT - 3u64
+    assert ffo_pure(g_a, env_a, mut ma, mut ca_fresh, 1u64)
     assert ffo_no_visiting(ca_fresh, []) && ffo_all_frames_state(ca_fresh, ClosedState.Unknown)
 
     // Part B: A<T> { b: buf<B<T>>, d: buf<D<T>>, p: T }, B<T> { a: buf<A<T>> }, D<T> { b: buf<B<T>> }.
@@ -383,11 +376,11 @@ test "flow folds open: rollback on Found, Cut, malformed nominal, and hit_some" 
     ])
     let mb = type_memo_new()
     let cb = folds_open_memo_new()
-    assert ffo_pure(g_b, env_b, mut mb, mut cb, 1u64, 0u32)
+    assert ffo_pure(g_b, env_b, mut mb, mut cb, 1u64)
     assert ffo_no_visiting(cb, []) && ffo_all_frames_state(cb, ClosedState.Unknown)
-    assert ffo_pure(g_b, env_b, mut mb, mut cb, 3u64, 0u32)
-    assert ffo_pure(g_b, env_b, mut mb, mut cb, 2u64, 0u32)
-    assert ffo_pure(g_b, env_b, mut mb, mut cb, 4u64, 0u32)
+    assert ffo_pure(g_b, env_b, mut mb, mut cb, 3u64)
+    assert ffo_pure(g_b, env_b, mut mb, mut cb, 2u64)
+    assert ffo_pure(g_b, env_b, mut mb, mut cb, 4u64)
     assert ffo_no_visiting(cb, [ArgKey { home: 0u32, ty: blood.Ordinal.of(4u64) }])
 
     // Part C: hit_some rollback — Root<T> { a: buf<A<T>>, p: T }, A<T> { r: buf<Root<T>> },
@@ -445,9 +438,9 @@ test "flow folds open: rollback on Found, Cut, malformed nominal, and hit_some" 
     let mc = type_memo_new()
     let cc = folds_open_memo_new()
     let sc: Vec<u32> = []
-    assert !flow_folds_open_at(g_c, env_c, d_root, mut mc, mut cc, root, root, ArgKey { home: 0u32, ty: blood.Ordinal.of(1u64) }, mut sc, 0u32)
+    assert !flow_folds_open_at(g_c, env_c, d_root, mut mc, mut cc, root, root, ArgKey { home: 0u32, ty: blood.Ordinal.of(1u64) }, mut sc)
     assert cc.total_visits > 0u64 && ffo_no_visiting(cc, []) && ffo_all_frames_state(cc, ClosedState.Unknown)
-    assert ffo_pure(g_c, env_c, mut mc, mut cc, 2u64, 0u32)
+    assert ffo_pure(g_c, env_c, mut mc, mut cc, 2u64)
 
     // Single-call sibling case: Outer.root visits A under some_seen=[Outer, Root] and rolls back,
     // then Outer.a visits A with some_seen=[Outer] and reaches Root.p -> true.
@@ -473,7 +466,7 @@ test "flow folds open: rollback on Found, Cut, malformed nominal, and hit_some" 
     let mo = type_memo_new()
     let co = folds_open_memo_new()
     let so: Vec<u32> = []
-    assert flow_folds_open_at(g_c, env_c, d_outer, mut mo, mut co, outer, outer, ArgKey { home: 0u32, ty: blood.Ordinal.of(3u64) }, mut so, 0u32)
+    assert flow_folds_open_at(g_c, env_c, d_outer, mut mo, mut co, outer, outer, ArgKey { home: 0u32, ty: blood.Ordinal.of(3u64) }, mut so)
     assert ffo_no_visiting(co, [])
 
     // Part D: non-Sig (TypeTable.Body) nominal fails closed before touching visit counter or cache.
@@ -482,11 +475,11 @@ test "flow folds open: rollback on Found, Cut, malformed nominal, and hit_some" 
     mbad.opened.insert(bad_key, 0u32)
     let gbad = ffo_cfg([ffo_named(0u32, [])])
     let cbad = folds_open_memo_new()
-    assert ffo_pure(gbad, ffo_env([], []), mut mbad, mut cbad, 0u64, 0u32)
+    assert ffo_pure(gbad, ffo_env([], []), mut mbad, mut cbad, 0u64)
     assert cbad.total_visits == 0u64 && cbad.frames.len() == 0u64
 }
 
-test "flow folds open: ascending C0..C40 cyclic DAG at depth 21 commits closed component" {
+test "flow folds open: ascending C0..C40 cyclic DAG commits closed component" {
     let n: u64 = 41u64
     let sigs: Vec<blood.Sig> = []
     let edges: Vec<Vec<Option<u32>>> = []
@@ -505,22 +498,15 @@ test "flow folds open: ascending C0..C40 cyclic DAG at depth 21 commits closed c
     let memo = type_memo_new()
     let cache = folds_open_memo_new()
     for i in 0..n {
-        assert !ffo_pure(g, env, mut memo, mut cache, i, 21u32)
+        assert !ffo_pure(g, env, mut memo, mut cache, i)
     }
     assert cache.total_visits == 41u64 && ffo_no_visiting(cache, [])
     let Option.Some(id0) = ffo_open_id(g, env, mut memo, 0u64) else { assert false; return }
     assert ffo_frame_state(cache, id0) == ClosedState.Absent
-    // Revisiting committed closed cycle at deeper depths (< 64) returns false with zero extra visits.
-    assert !ffo_pure(g, env, mut memo, mut cache, 0u64, 23u32)
-    assert !ffo_pure(g, env, mut memo, mut cache, 40u64, 63u32)
+    // Revisiting the committed closed cycle costs no further visits.
+    assert !ffo_pure(g, env, mut memo, mut cache, 0u64)
+    assert !ffo_pure(g, env, mut memo, mut cache, 40u64)
     assert cache.total_visits == 41u64
-
-    // Fresh memo starting at depth 23 (23 + 41 == 64) fails closed and rolls back, then depth 21 succeeds.
-    let cf = folds_open_memo_new()
-    assert ffo_pure(g, env, mut memo, mut cf, 0u64, 23u32)
-    assert ffo_no_visiting(cf, []) && ffo_all_frames_state(cf, ClosedState.Unknown)
-    assert !ffo_pure(g, env, mut memo, mut cf, 0u64, 21u32)
-    assert ffo_frame_state(cf, id0) == ClosedState.Absent
 }
 
 test "flow folds open: 9-level 4-way nested cyclic diamond stays O(V+E)" {
@@ -573,7 +559,7 @@ test "flow folds open: 9-level 4-way nested cyclic diamond stays O(V+E)" {
     let g = ffo_cfg([ffo_named(0u32, []), ffo_named(9u32, []), ffo_named(28u32, [])])
     let memo = type_memo_new()
     let cache = folds_open_memo_new()
-    assert !ffo_pure(g, env, mut memo, mut cache, 0u64, 0u32)
+    assert !ffo_pure(g, env, mut memo, mut cache, 0u64)
     assert cache.total_visits == 190u64 && cache.total_visits < 1000u64
     let check_nodes: Vec<ArgKey> = []
     for i in 0..3 {
@@ -583,8 +569,8 @@ test "flow folds open: 9-level 4-way nested cyclic diamond stays O(V+E)" {
         }
     }
     assert ffo_no_visiting(cache, check_nodes)
-    assert !ffo_pure(g, env, mut memo, mut cache, 1u64, 0u32)
-    assert !ffo_pure(g, env, mut memo, mut cache, 2u64, 0u32)
+    assert !ffo_pure(g, env, mut memo, mut cache, 1u64)
+    assert !ffo_pure(g, env, mut memo, mut cache, 2u64)
     assert cache.total_visits == 190u64
 }
 
@@ -614,7 +600,7 @@ test "flow folds open: 10-struct mutual-recursion clique K10 stays O(V+E)" {
     let g = ffo_cfg(gnodes)
     let memo = type_memo_new()
     let cache = folds_open_memo_new()
-    assert !ffo_pure(g, env, mut memo, mut cache, 0u64, 0u32)
+    assert !ffo_pure(g, env, mut memo, mut cache, 0u64)
     assert cache.total_visits == 100u64 && cache.total_visits < 500u64
     let check_nodes: Vec<ArgKey> = []
     for i in 0..10 {
@@ -626,17 +612,18 @@ test "flow folds open: 10-struct mutual-recursion clique K10 stays O(V+E)" {
     }
     assert ffo_no_visiting(cache, check_nodes)
     for i in 1..10 {
-        assert !ffo_pure(g, env, mut memo, mut cache, i, 0u32)
+        assert !ffo_pure(g, env, mut memo, mut cache, i)
     }
     assert cache.total_visits == 100u64
 }
 
 test "flow folds open: visit limit fails closed with no leaked VISITING" {
-    // 0 = u64, 1..=4100 = distinct 1-tuples (u64,), 4101 = (1..=4100), 4102 = (1..=100).
+    // 0 = u64, 1..=n = distinct 1-tuples (u64,), n + 1 = (1..=n), n + 2 = (1..=100).
+    let n: u64 = ORIGIN_VISIT_LIMIT + 4u64
     let nodes: Vec<blood.TyNode> = [ffo_u64()]
     let big_items: Vec<blood.TyId> = []
     let small_items: Vec<blood.TyId> = []
-    for i in 1..4101 {
+    for i in 1..(n + 1u64) {
         nodes.push(blood.TyNode.Tuple { items: [blood.Ordinal.of(0u64)] })
         let tid: blood.TyId = blood.Ordinal.of(i)
         big_items.push(tid)
@@ -648,23 +635,23 @@ test "flow folds open: visit limit fails closed with no leaked VISITING" {
     let env = ffo_env([], [])
     let memo = type_memo_new()
     let cache = folds_open_memo_new()
-    assert ffo_pure(g, env, mut memo, mut cache, 4101u64, 0u32)
-    assert cache.total_visits == FLOW_FOLDS_OPEN_VISIT_LIMIT
+    assert ffo_pure(g, env, mut memo, mut cache, n + 1u64)
+    assert cache.total_visits == ORIGIN_VISIT_LIMIT
     assert cache.local_frames.len() == 0u64 && cache.local_nodes.len() == 0u64
     let clean = true
-    for i in 1..4102 {
+    for i in 1..(n + 2u64) {
         if closed_memo_get_node(cache.nodes, ArgKey { home: 0u32, ty: blood.Ordinal.of(i) }) != ClosedState.Unknown { clean = false }
     }
     assert clean
     // Exhausted cache fails closed immediately on an uncached node.
-    assert ffo_pure(g, env, mut memo, mut cache, 1u64, 0u32)
-    assert cache.total_visits == FLOW_FOLDS_OPEN_VISIT_LIMIT
+    assert ffo_pure(g, env, mut memo, mut cache, 1u64)
+    assert cache.total_visits == ORIGIN_VISIT_LIMIT
 
     // Under the limit, the 100-tuple commits all 101 nodes to ABSENT.
     let small_cache = folds_open_memo_new()
-    assert !ffo_pure(g, env, mut memo, mut small_cache, 4102u64, 0u32)
+    assert !ffo_pure(g, env, mut memo, mut small_cache, n + 2u64)
     assert small_cache.total_visits == 101u64
-    assert closed_memo_get_node(small_cache.nodes, ArgKey { home: 0u32, ty: blood.Ordinal.of(4102u64) }) == ClosedState.Absent
+    assert closed_memo_get_node(small_cache.nodes, ArgKey { home: 0u32, ty: blood.Ordinal.of(n + 2u64) }) == ClosedState.Absent
 }
 
 priv fn ffo_slots_parity(src: str, want: str, expect_any_open: bool) -> bool fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
@@ -1669,32 +1656,32 @@ test "flow folds open: ClosedState.Found fails closed in enter_node, pure_walk, 
     w_found.frames = Vec.filled(fk + 1u64, ClosedState.Unknown)
     w_found.frames[fk] = ClosedState.Found
     let seen_found: Vec<u32> = []
-    let r_found = flow_folds_open_pure_walk(g, env, mut memo, mut w_found, seen_found, ArgKey { home: 0u32, ty: blood.Ordinal.of(0u64) }, 0u32)
+    let r_found = flow_folds_open_pure_walk(g, env, mut memo, mut w_found, seen_found, ArgKey { home: 0u32, ty: blood.Ordinal.of(0u64) })
     assert r_found is FoldsOpenRes.Found
 
     let w_absent = folds_open_memo_new()
     w_absent.frames = Vec.filled(fk + 1u64, ClosedState.Unknown)
     w_absent.frames[fk] = ClosedState.Absent
     let seen_absent: Vec<u32> = []
-    let r_absent = flow_folds_open_pure_walk(g, env, mut memo, mut w_absent, seen_absent, ArgKey { home: 0u32, ty: blood.Ordinal.of(0u64) }, 0u32)
+    let r_absent = flow_folds_open_pure_walk(g, env, mut memo, mut w_absent, seen_absent, ArgKey { home: 0u32, ty: blood.Ordinal.of(0u64) })
     assert ffo_is_miss_false(r_absent)
 
     let w_visiting = folds_open_memo_new()
     w_visiting.frames = Vec.filled(fk + 1u64, ClosedState.Unknown)
     w_visiting.frames[fk] = ClosedState.Visiting
     let seen_visiting: Vec<u32> = []
-    let r_visiting = flow_folds_open_pure_walk(g, env, mut memo, mut w_visiting, seen_visiting, ArgKey { home: 0u32, ty: blood.Ordinal.of(0u64) }, 0u32)
+    let r_visiting = flow_folds_open_pure_walk(g, env, mut memo, mut w_visiting, seen_visiting, ArgKey { home: 0u32, ty: blood.Ordinal.of(0u64) })
     assert ffo_is_miss_false(r_visiting)
 
     // pure_entry maps Found to the fail-closed boolean (true), Absent to false.
     let e_found_cache = folds_open_memo_new()
     e_found_cache.frames = Vec.filled(fk + 1u64, ClosedState.Unknown)
     e_found_cache.frames[fk] = ClosedState.Found
-    assert ffo_pure(g, env, mut memo, mut e_found_cache, 0u64, 0u32)
+    assert ffo_pure(g, env, mut memo, mut e_found_cache, 0u64)
     let e_absent_cache = folds_open_memo_new()
     e_absent_cache.frames = Vec.filled(fk + 1u64, ClosedState.Unknown)
     e_absent_cache.frames[fk] = ClosedState.Absent
-    assert !ffo_pure(g, env, mut memo, mut e_absent_cache, 0u64, 0u32)
+    assert !ffo_pure(g, env, mut memo, mut e_absent_cache, 0u64)
 
     // Top-level flow_folds_open maps Found (unstorable Param) to true, Storable Param to false.
     let pu = compile_probe_closed("${STRICT_STD}${P0_STD}fn f<T: std.Copy>(a: T) { let _ = a }\n", ".f")?

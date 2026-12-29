@@ -2770,12 +2770,11 @@ test "own types: collect_view_paths cut flag, unused-type vpath skip, and seed_o
     assert !tt_has_catch_all(d_skip, blood.Ordinal.of(0))
     assert !tt_has_catch_all(d_skip, blood.Ordinal.of(1))
 
-    // Unused Cycle<view u64> (3) still warms pre_cl_om so a 62-deep wrapper does not cut at
-    // MAX_TYPE_DEPTH into a catch-all root, while a used Cycle<Closure> (5) stays a catch-all.
+    // A 62-deep wrapper of Cycle<view u64> is no catch-all root, while a used Cycle<Closure> (5) is.
     let g_deep = tt_empty_cfg_with_locals(move deep_nodes, [deep_ty, 5])?
     let m_cold = type_memo_new()
     let om_cold = origin_memo_new()
-    assert key_has_origin(blood.zero_hash(), g_deep.types, env, mut m_cold, mut om_cold, ArgKey { home: 0u32, ty: blood.Ordinal.of(deep_ty) }, ScopeOriginKind.Closure, 0u32)
+    assert !key_has_origin(blood.zero_hash(), g_deep.types, env, mut m_cold, mut om_cold, ArgKey { home: 0u32, ty: blood.Ordinal.of(deep_ty) }, ScopeOriginKind.Closure)
     let d_deep = build_body_domains(g_deep, env)?
     assert !tt_has_catch_all(d_deep, blood.Ordinal.of(0))
     assert tt_has_catch_all(d_deep, blood.Ordinal.of(1))

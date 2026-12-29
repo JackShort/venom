@@ -1405,12 +1405,12 @@ test "R4 P0-5: sg_key_may_be_scope_frame fails closed on Fn, Closure, non-data S
         blood.TyNode.Named { slot: blood.SlotPath { slots: [1] }, args: [] }, // 7: Svc (non-data)
         blood.TyNode.Int { signed: true, bits: 64 },                          // 8: i64 (control)
     ]
-    // Build a 16-level shared-node tuple DAG (2^16 = 65536 > ORIGIN_VISIT_LIMIT = 4096) at index 9..24.
-    for lv in 0..16u64 {
+    // A 40-level tuple DAG of i64 (control: 2^40 paths, but 41 types) at index 9..48.
+    for lv in 0..40u64 {
         let prev: blood.TyId = blood.Ordinal.of(8 + lv)
         r_nodes.push(blood.TyNode.Tuple { items: [prev, prev] })
     }
-    let dag_ty: blood.TyId = blood.Ordinal.of(24)
+    let dag_ty: blood.TyId = blood.Ordinal.of(48)
     let r_sig = blood.Sig {
         hash: blood.zero_hash(), generics: [],
         types: blood.Types { nodes: r_nodes },
@@ -1431,20 +1431,22 @@ test "R4 P0-5: sg_key_may_be_scope_frame fails closed on Fn, Closure, non-data S
     }
     let env = blood.Sigs { slot: [0], defs: [blood.zero_hash(), blood.zero_hash(), blood.zero_hash()], sigs: [r_sig, svc_sig, cw_sig], edges: [[.Some(0), .Some(1), .Some(2)], [], []] }
     let g = sw_min_cfg([blood.TyNode.Unit, blood.TyNode.Named { slot: blood.SlotPath { slots: [0] }, args: [] }], [1], 0)
-    // Fields 1..5 (fn_d, fn_w, cl_d, cl_w, svc) and 7 (dag) must all preserve trailing Deref.
-    for fi in [1u32, 2u32, 3u32, 4u32, 5u32, 7u32] {
+    // Fields 1..5 (fn_d, fn_w, cl_d, cl_w, svc) must all preserve trailing Deref.
+    for fi in [1u32, 2u32, 3u32, 4u32, 5u32] {
         let ws = sg_widen_state(g)
         let nxt = empty_sig(1)
         nxt.escapes = [blood.EscapeRow { into_param: 0, into_steps: [sw_f(0), sw_e(), sw_f(fi)], kind: blood.LoanKind.View, sources: [blood.OriginSource.Held { input: 0, steps: [] }] }]
         let j = sg_join(g, env, empty_sig(1), nxt, false, true, mut ws)
         assert j.escapes.len() == 1 && j.escapes[0].into_steps == [sw_f(0), sw_e(), sw_d()]
     }
-    // Plain i64 (field 6) drops cleanly without trailing Deref.
-    let ws_ok = sg_widen_state(g)
-    let nxt_ok = empty_sig(1)
-    nxt_ok.escapes = [blood.EscapeRow { into_param: 0, into_steps: [sw_f(0), sw_e(), sw_f(6)], kind: blood.LoanKind.View, sources: [blood.OriginSource.Held { input: 0, steps: [] }] }]
-    let j_ok = sg_join(g, env, empty_sig(1), nxt_ok, false, true, mut ws_ok)
-    assert j_ok.escapes.len() == 1 && j_ok.escapes[0].into_steps == [sw_f(0), sw_e()]
+    // Plain i64 (field 6) and the tuples of it (field 7) drop cleanly without trailing Deref.
+    for fi in [6u32, 7u32] {
+        let ws_ok = sg_widen_state(g)
+        let nxt_ok = empty_sig(1)
+        nxt_ok.escapes = [blood.EscapeRow { into_param: 0, into_steps: [sw_f(0), sw_e(), sw_f(fi)], kind: blood.LoanKind.View, sources: [blood.OriginSource.Held { input: 0, steps: [] }] }]
+        let j_ok = sg_join(g, env, empty_sig(1), nxt_ok, false, true, mut ws_ok)
+        assert j_ok.escapes.len() == 1 && j_ok.escapes[0].into_steps == [sw_f(0), sw_e()]
+    }
 }
 
 test "R4 P1-8: 3-way and 4-way parameter rotations stay exact and keep sibling views live" {

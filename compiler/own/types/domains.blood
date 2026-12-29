@@ -490,7 +490,7 @@ priv fn push_view_slot(op: OwnPathId, is_cross: bool, mut slots: ViewSlotTable) 
 }
 
 /// Phase 4: compute pruned per-type view paths for referenced local/temp types (reusing the
-/// single-walk cut flag and a dedicated `OriginMemo` for closure-cut replay) and register local,
+/// single-walk cut flag and a dedicated `OriginMemo` for closure cuts) and register local,
 /// temp, and extra slots.
 priv fn register_view_slots(ctx: DomainCtx, flags: EnvOriginFlags, locals: LocalDomains, cross_temps: Vec<bool>, extra_view_paths: Vec<OwnPathId>, mut m: TypeMemo, mut tree: OwnPathTree) -> ViewSlotTable {
     let nt = ctx.g.types.nodes.len()
@@ -511,12 +511,8 @@ priv fn register_view_slots(ctx: DomainCtx, flags: EnvOriginFlags, locals: Local
     let ty_cut_slots: Vec<Vec<Vec<blood.PathStep>>> = []
     let sf_cut_types: Vec<bool> = []
     let probe_cl: Vec<u64> = []
-    let first_skip = nt
     for ti in 0..nt {
-        if !need_vp[ti] {
-            if flags.has_closure && first_skip == nt && own_may_hold_view(ctx.type_own[ti]) { first_skip = ti }
-            continue
-        }
+        if !need_vp[ti] { continue }
         let own = ctx.type_own[ti]
         let ty: blood.TyId = blood.Ordinal.of(ti)
         let may_hold = own_may_hold_view(own)
@@ -547,33 +543,8 @@ priv fn register_view_slots(ctx: DomainCtx, flags: EnvOriginFlags, locals: Local
     }
     if probe_cl.len() > 0 {
         let pre_cl_om = origin_memo_new()
-        let replay_end = nt
         for ti in probe_cl {
-            let ty: blood.TyId = blood.Ordinal.of(ti)
-            let cl_cut = key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut pre_cl_om, ArgKey { home: 0, ty }, ScopeOriginKind.Closure, 0)
-            ty_cut[ti] = cl_cut
-            if cl_cut && ti > first_skip { replay_end = ti }
-        }
-        // `key_has_origin` caches `ClosedState.Absent` across queries, so skipping an earlier unused
-        // cut type can turn a deep used type's `Miss` into a depth-64 `Cut` (`true`). Replay on a
-        // fresh memo with unused cut types up to `replay_end` when a `true` follows a skipped type.
-        if replay_end < nt {
-            let warm_om = origin_memo_new()
-            let pi: u64 = 0
-            for ti in 0..(replay_end + 1) {
-                let ty: blood.TyId = blood.Ordinal.of(ti)
-                if pi < probe_cl.len() && probe_cl[pi] == ti {
-                    pi += 1
-                    ty_cut[ti] = key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut warm_om, ArgKey { home: 0, ty }, ScopeOriginKind.Closure, 0)
-                } else if !need_vp[ti] && own_may_hold_view(ctx.type_own[ti]) {
-                    let (paths, cut) = collect_view_paths(dh, ctx.g.types, ctx.env, ctx.type_own, mut m, ty)
-                    if paths.len() < MAX_VIEW_PATHS && cut {
-                        let _ = key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut warm_om, ArgKey { home: 0, ty }, ScopeOriginKind.Closure, 0)
-                    }
-                }
-            }
-        }
-        for ti in probe_cl {
+            ty_cut[ti] = key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut pre_cl_om, ArgKey { home: 0, ty: blood.Ordinal.of(ti) }, ScopeOriginKind.Closure)
             if ty_cut[ti] && !ty_vpaths[ti].contains(Vec.new<blood.PathStep>()) { ty_vpaths[ti].push(Vec.new<blood.PathStep>()) }
         }
     }
@@ -719,16 +690,16 @@ priv fn collect_origin_tables(ctx: DomainCtx, flags: EnvOriginFlags, tree: OwnPa
             let own = ctx.type_own[ti]
             let ty: blood.TyId = blood.Ordinal.of(ti)
             if flags.has_sf {
-                type_scope_frame[ti] = own.is_scope_frame || (own.holds_ref && key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut origin_memo, ArgKey { home: 0, ty }, ScopeOriginKind.ScopeFrame, 0))
+                type_scope_frame[ti] = own.is_scope_frame || (own.holds_ref && key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut origin_memo, ArgKey { home: 0, ty }, ScopeOriginKind.ScopeFrame))
             }
             if flags.has_task {
-                type_task[ti] = own.is_task || (own.holds_ref && key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut origin_memo, ArgKey { home: 0, ty }, ScopeOriginKind.Task, 0))
+                type_task[ti] = own.is_task || (own.holds_ref && key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut origin_memo, ArgKey { home: 0, ty }, ScopeOriginKind.Task))
             }
             if flags.has_closure {
                 if own.holds_ref || ctx.g.types.nodes[ti] is blood.TyNode.Closure {
                     let is_c = is_closure_opt(dh, ctx.g.types, ctx.env, mut m, Option.Some(ArgKey { home: 0, ty }))
                     type_is_closure[ti] = is_c
-                    let has_c = is_c || key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut origin_memo, ArgKey { home: 0, ty }, ScopeOriginKind.Closure, 0)
+                    let has_c = is_c || key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut origin_memo, ArgKey { home: 0, ty }, ScopeOriginKind.Closure)
                     type_closure[ti] = has_c
                     if has_c { any_closure = true }
                 }

@@ -2,10 +2,6 @@
 /// `flow_folds_open*` traversal helpers for `flow.blood`.
 namespace blood.own;
 
-/// Per-call visit cap for pure (`at is None`) `flow_folds_open` walks (bounds polymorphic
-/// recursion and repeated `some_seen`-dependent rollbacks across sibling tree branches).
-priv const FLOW_FOLDS_OPEN_VISIT_LIMIT: u64 = 4096u64
-
 @derive(Copy)
 priv enum FoldsOpenRes { Found, Cut, Miss { hit_some: bool } }
 
@@ -40,7 +36,7 @@ priv fn FoldTarget.matches_param(t: FoldTarget) -> bool {
 /// Per-call closed-component memo for pure (`at is None`) subtrees in `flow_folds_open`
 /// (`O(V + E)`). Each opened nominal frame or compound `ArgKey` holds a `ClosedState`:
 /// `Unknown`, `Absent` (permanently `Absent` — part of a closed subtree free of unstorable
-/// `Param`s, unreadable nodes, cuts, and `some_seen` back-edges at every depth), or
+/// `Param`s, unreadable nodes, cuts, and `some_seen` back-edges), or
 /// `Visiting` (visiting in the active pure entry, committed to `Absent` on
 /// `Miss { hit_some: false }` or rolled back to `Unknown` on `Found`, `Cut`, or
 /// `Miss { hit_some: true }`). `Found` is rolled back rather than promoted so reused memos
@@ -65,7 +61,7 @@ priv fn folds_open_enter_node(mut cache: FoldsOpenMemo, key: ArgKey) -> Option<F
         ClosedState.Absent | ClosedState.Visiting => return .Some(FoldsOpenRes.Miss { hit_some: false })
         ClosedState.Found => return .Some(FoldsOpenRes.Found)
     }
-    if cache.total_visits >= FLOW_FOLDS_OPEN_VISIT_LIMIT { return .Some(FoldsOpenRes.Cut) }
+    if cache.total_visits >= ORIGIN_VISIT_LIMIT { return .Some(FoldsOpenRes.Cut) }
     cache.total_visits = cache.total_visits + 1u64
     cache.nodes.insert(key, ClosedState.Visiting)
     cache.local_nodes.push(key)
@@ -74,8 +70,7 @@ priv fn folds_open_enter_node(mut cache: FoldsOpenMemo, key: ArgKey) -> Option<F
 
 /// Shared `flow_folds_open` prologue: resolve `key`'s argument and unwrapped type node.
 /// `.None` is a cut or unreadable node, which each caller maps to its own fallback.
-priv fn fold_open_node(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, key: ArgKey, depth: u32) -> Option<(ArgKey, blood.TyNode)> {
-    if depth >= MAX_TYPE_DEPTH { return .None }
+priv fn fold_open_node(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, key: ArgKey) -> Option<(ArgKey, blood.TyNode)> {
     let dh = g.header.hash
     let raw = try { tm_arg(dh, g.types, env, 0, memo, key.home, key.ty)? } catch { blood.Unsupported { .. } => return .None }
     let a = own_unwrap_refined(dh, g.types, env, mut memo, raw) ?? return .None
@@ -83,12 +78,13 @@ priv fn fold_open_node(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, ke
     .Some((a, node))
 }
 
-/// The `env` sig row of an opened memo frame, validated against its generic argument count.
+/// The `env` sig row of an opened memo frame, validated against its generic argument count. None
+/// for a type that grows without end, too.
 priv fn fold_open_sig(env: blood.Sigs, memo: TypeMemo, fk: u64) -> Option<u64> {
     let TypeTable.Sig { row } = memo.keys[fk].table else { return .None }
     let r = row.to_u64()
     if r >= env.sig_count() { return .None }
-    if memo.keys[fk].args.len() != env.sig_view(r).generics.len() { return .None }
+    if memo.keys[fk].args.len() != env.sig_view(r).generics.len() || tm_grows(memo, fk.to_u32()) { return .None }
     .Some(r)
 }
 
@@ -97,52 +93,61 @@ priv fn fold_variant_in_scope(scope: VariantScope, vi: u64) -> bool {
     scope is VariantScope.Any || (scope is VariantScope.One { index: v } && v == vi)
 }
 
-priv fn flow_folds_open_pure_walk(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cache: FoldsOpenMemo, some_seen: Vec<u32>, key: ArgKey, depth: u32, target: FoldTarget = .Open) -> FoldsOpenRes {
+priv fn flow_folds_open_pure_walk(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cache: FoldsOpenMemo, some_seen: Vec<u32>, key: ArgKey, target: FoldTarget = .Open) -> FoldsOpenRes {
     let behind = folds_open_memo_new()
-    flow_folds_open_pure_walk_in(g, env, mut memo, mut cache, mut behind, some_seen, key, depth, target)
+    flow_folds_open_pure_walk_in(g, env, mut memo, mut cache, mut behind, some_seen, key, target)
 }
 
 /// `behind` holds the separate closed-component memo for `target.enter_view()` (sharing
 /// `total_visits` with `cache`) so a nominal seen outside a `view` as `Absent` is still checked
-/// when reached behind a `view` (e.g. `struct B { a: A, va: view A }`).
-priv fn flow_folds_open_pure_walk_in(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cache: FoldsOpenMemo, mut behind: FoldsOpenMemo, some_seen: Vec<u32>, key: ArgKey, depth: u32, target: FoldTarget) -> FoldsOpenRes {
-    let .Some((a, node)) = fold_open_node(g, env, mut memo, key, depth) else { return FoldsOpenRes.Cut }
+/// when reached behind a `view` (e.g. `struct B { a: A, va: view A }`). Goes on with a worklist, as
+/// `key_origin` does: a long path through many types is no deep type.
+priv fn flow_folds_open_pure_walk_in(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cache: FoldsOpenMemo, mut behind: FoldsOpenMemo, some_seen: Vec<u32>, key: ArgKey, target: FoldTarget) -> FoldsOpenRes {
+    let none_seen: Vec<u32> = []
+    let hit_some = false
+    let held: Vec<(ArgKey, FoldTarget)> = []
+    let work: Vec<(ArgKey, FoldTarget)> = [(key, target)]
+    while work.try_pop() is .Some((at, t)) {
+        let res = if t == target {
+            flow_folds_open_pure_step(g, env, mut memo, mut cache, some_seen, at, t, mut held)
+        } else {
+            behind.total_visits = cache.total_visits
+            let r = flow_folds_open_pure_step(g, env, mut memo, mut behind, none_seen, at, t, mut held)
+            cache.total_visits = behind.total_visits
+            r
+        }
+        match res {
+            FoldsOpenRes.Miss { hit_some: hs } => { hit_some = hit_some || hs }
+            FoldsOpenRes.Found | FoldsOpenRes.Cut => return res
+        }
+        while held.try_pop() is .Some(next) { work.push(next) }
+    }
+    FoldsOpenRes.Miss { hit_some }
+}
+
+/// One type of `flow_folds_open_pure_walk_in`. `Miss` leaves what is still to be looked at in
+/// `held`, each with the target to look for there.
+priv fn flow_folds_open_pure_step(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cache: FoldsOpenMemo, some_seen: Vec<u32>, key: ArgKey, target: FoldTarget, mut held: Vec<(ArgKey, FoldTarget)>) -> FoldsOpenRes {
+    let .Some((a, node)) = fold_open_node(g, env, mut memo, key) else { return FoldsOpenRes.Cut }
     match node {
         // This body's rigid frame is `type_memo_new`'s first: a parameter there is the body's own.
-        blood.TyNode.Param { index } => if target.matches_param() && !(a.home == 0 && type_param_storable(g.types, env, g.evidence, index)) { FoldsOpenRes.Found } else { FoldsOpenRes.Miss { hit_some: false } }
+        blood.TyNode.Param { index } => if target.matches_param() && !(a.home == 0 && type_param_storable(g.types, env, g.evidence, index)) { return FoldsOpenRes.Found }
         blood.TyNode.View { elem } => {
             if folds_open_enter_node(mut cache, a) is .Some(value) { return value }
-            let next = ArgKey { home: a.home, ty: elem }
-            let next_t = target.enter_view()
-            if next_t != target {
-                let empty: Vec<u32> = []
-                behind.total_visits = cache.total_visits
-                let hit = flow_folds_open_pure_entry(g, env, mut memo, mut behind, empty, next, depth + 1u32, next_t)
-                cache.total_visits = behind.total_visits
-                return if hit { FoldsOpenRes.Found } else { FoldsOpenRes.Miss { hit_some: false } }
-            }
-            flow_folds_open_pure_walk_in(g, env, mut memo, mut cache, mut behind, some_seen, next, depth + 1u32, target)
+            held.push((ArgKey { home: a.home, ty: elem }, target.enter_view()))
         }
         blood.TyNode.Slice { elem } | blood.TyNode.Mut { elem } => {
             if target is .HandleOrOpen { return FoldsOpenRes.Found }
             if folds_open_enter_node(mut cache, a) is .Some(value) { return value }
-            flow_folds_open_pure_walk_in(g, env, mut memo, mut cache, mut behind, some_seen, ArgKey { home: a.home, ty: elem }, depth + 1u32, target)
+            held.push((ArgKey { home: a.home, ty: elem }, target))
         }
         blood.TyNode.Buf { elem } | blood.TyNode.Array { elem, .. } => {
             if folds_open_enter_node(mut cache, a) is .Some(value) { return value }
-            flow_folds_open_pure_walk_in(g, env, mut memo, mut cache, mut behind, some_seen, ArgKey { home: a.home, ty: elem }, depth + 1u32, target)
+            held.push((ArgKey { home: a.home, ty: elem }, target))
         }
         blood.TyNode.Tuple { items } => {
             if folds_open_enter_node(mut cache, a) is .Some(value) { return value }
-            let hit_some = false
-            for i in 0..items.len() {
-                match flow_folds_open_pure_walk_in(g, env, mut memo, mut cache, mut behind, some_seen, ArgKey { home: a.home, ty: items[i] }, depth + 1u32, target) {
-                    FoldsOpenRes.Miss { hit_some: hs } => { if hs { hit_some = true } }
-                    FoldsOpenRes.Found => return FoldsOpenRes.Found
-                    FoldsOpenRes.Cut => return FoldsOpenRes.Cut
-                }
-            }
-            FoldsOpenRes.Miss { hit_some }
+            for item in items { held.push((ArgKey { home: a.home, ty: item }, target)) }
         }
         blood.TyNode.Named | blood.TyNode.Variant => {
             let dh = g.header.hash
@@ -157,60 +162,48 @@ priv fn flow_folds_open_pure_walk_in(g: blood.cfg.Cfg, env: blood.Sigs, mut memo
             }
             let r = fold_open_sig(env, memo, fk) ?? return FoldsOpenRes.Cut
             let sig = env.sig_view(r)
-            if cache.total_visits >= FLOW_FOLDS_OPEN_VISIT_LIMIT { return FoldsOpenRes.Cut }
+            if cache.total_visits >= ORIGIN_VISIT_LIMIT { return FoldsOpenRes.Cut }
             cache.total_visits = cache.total_visits + 1u64
             closed_memo_write_frame(mut cache.frames, fk, ClosedState.Visiting)
             cache.local_frames.push(fk)
             let scope = memo.keys[fk].scope
-            let hit_some = false
             match sig.node {
-                blood.SigNode.Struct { fields, .. } => {
-                    for i in 0..fields.len() {
-                        match flow_folds_open_pure_walk_in(g, env, mut memo, mut cache, mut behind, some_seen, ArgKey { home: id, ty: fields[i].ty }, depth + 1u32, target) {
-                            FoldsOpenRes.Miss { hit_some: hs } => { if hs { hit_some = true } }
-                            FoldsOpenRes.Found => return FoldsOpenRes.Found
-                            FoldsOpenRes.Cut => return FoldsOpenRes.Cut
-                        }
-                    }
-                }
+                blood.SigNode.Struct { fields, .. } => { for f in fields { held.push((ArgKey { home: id, ty: f.ty }, target)) } }
                 blood.SigNode.Enum { variants, .. } => {
                     for vi in 0..variants.len() {
                         if !fold_variant_in_scope(scope, vi) { continue }
-                        for fi in 0..variants[vi].fields.len() {
-                            match flow_folds_open_pure_walk_in(g, env, mut memo, mut cache, mut behind, some_seen, ArgKey { home: id, ty: variants[vi].fields[fi].ty }, depth + 1u32, target) {
-                                FoldsOpenRes.Miss { hit_some: hs } => { if hs { hit_some = true } }
-                                FoldsOpenRes.Found => return FoldsOpenRes.Found
-                                FoldsOpenRes.Cut => return FoldsOpenRes.Cut
-                            }
-                        }
+                        for f in variants[vi].fields { held.push((ArgKey { home: id, ty: f.ty }, target)) }
                     }
                 }
                 _ => if !(target is .Open) { return FoldsOpenRes.Cut }
             }
-            FoldsOpenRes.Miss { hit_some }
         }
-        blood.TyNode.Infer => if target is .Open { FoldsOpenRes.Miss { hit_some: false } } else { FoldsOpenRes.Cut }
-        _ => FoldsOpenRes.Miss { hit_some: false }
+        blood.TyNode.Infer => if !(target is .Open) { return FoldsOpenRes.Cut }
+        _ => ()
     }
+    FoldsOpenRes.Miss { hit_some: false }
 }
 
 /// Outermost entry into a pure (`at is None`) subtree (once past every path in `d.tree`).
 /// Commits `local_frames`/`local_nodes` to `ClosedState.Absent` iff the closed component returns
 /// `Miss { hit_some: false }`; otherwise rolls back every `ClosedState.Visiting` entry to
 /// `ClosedState.Unknown`.
-priv fn flow_folds_open_pure_entry(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cache: FoldsOpenMemo, some_seen: Vec<u32>, key: ArgKey, depth: u32, target: FoldTarget = .Open) -> bool {
+priv fn flow_folds_open_pure_entry(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cache: FoldsOpenMemo, some_seen: Vec<u32>, key: ArgKey, target: FoldTarget = .Open) -> bool {
     let behind = folds_open_memo_new()
-    flow_folds_open_pure_entry_in(g, env, mut memo, mut cache, mut behind, some_seen, key, depth, target)
+    flow_folds_open_pure_entry_in(g, env, mut memo, mut cache, mut behind, some_seen, key, target)
 }
 
-priv fn flow_folds_open_pure_entry_in(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cache: FoldsOpenMemo, mut behind: FoldsOpenMemo, some_seen: Vec<u32>, key: ArgKey, depth: u32, target: FoldTarget) -> bool {
-    let res = flow_folds_open_pure_walk_in(g, env, mut memo, mut cache, mut behind, some_seen, key, depth, target)
+priv fn flow_folds_open_pure_entry_in(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cache: FoldsOpenMemo, mut behind: FoldsOpenMemo, some_seen: Vec<u32>, key: ArgKey, target: FoldTarget) -> bool {
+    let res = flow_folds_open_pure_walk_in(g, env, mut memo, mut cache, mut behind, some_seen, key, target)
     let commit = match res {
         FoldsOpenRes.Miss { hit_some } => !hit_some
         FoldsOpenRes.Found | FoldsOpenRes.Cut => false
     }
     closed_memo_finish_frames(mut cache.frames, mut cache.local_frames, commit)
     closed_memo_finish_nodes(mut cache.nodes, mut cache.local_nodes, commit)
+    // Nothing behind a `view` was skipped for `some_seen`, so a miss there is closed in itself.
+    closed_memo_finish_frames(mut behind.frames, mut behind.local_frames, res is .Miss)
+    closed_memo_finish_nodes(mut behind.nodes, mut behind.local_nodes, res is .Miss)
     match res {
         FoldsOpenRes.Miss { .. } => false
         FoldsOpenRes.Found | FoldsOpenRes.Cut => true
@@ -237,7 +230,7 @@ priv fn flow_folds_target(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, pat
     let key = own_project_key(g.header.hash, g.types, env, mut memo, ty, steps) ?? return may_hold
     let cache = folds_open_memo_new()
     let some_seen: Vec<u32> = []
-    flow_folds_open_at(g, env, d, mut memo, mut cache, path, path, key, mut some_seen, 0u32, target)
+    flow_folds_open_at(g, env, d, mut memo, mut cache, path, path, key, mut some_seen, target)
 }
 
 /// Whether any strict prefix of already-expanded `full` (from `rty`) is a `TyNode.View` (or fails
@@ -248,7 +241,7 @@ priv fn flow_steps_cross_view(g: blood.cfg.Cfg, env: blood.Sigs, rty: blood.TyId
     let dh = g.header.hash
     let cur = ArgKey { home: 0, ty: rty }
     for step in full {
-        let .Some((_, node)) = fold_open_node(g, env, mut memo, cur, 0u32) else { return true }
+        let .Some((_, node)) = fold_open_node(g, env, mut memo, cur) else { return true }
         if node is blood.TyNode.View { return true }
         cur = own_project_step(dh, g.types, env, mut memo, cur, step) ?? return true
     }
@@ -289,14 +282,14 @@ priv fn flow_slot_folds_view(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, 
 /// re-checked in pure mode with an empty `some_seen` because a slotted field on the outer copy does
 /// not slot a cut recursive inner copy. Stepping outside `d.tree` delegates to
 /// `flow_folds_open_pure_entry_in`.
-priv fn flow_folds_open_at(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mut memo: TypeMemo, mut cache: FoldsOpenMemo, slot: OwnPathId, at: OwnPathId, key: ArgKey, mut some_seen: Vec<u32>, depth: u32, target: FoldTarget = .Open) -> bool {
+priv fn flow_folds_open_at(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mut memo: TypeMemo, mut cache: FoldsOpenMemo, slot: OwnPathId, at: OwnPathId, key: ArgKey, mut some_seen: Vec<u32>, target: FoldTarget = .Open) -> bool {
     let behind = folds_open_memo_new()
-    flow_folds_open_at_in(g, env, d, mut memo, mut cache, mut behind, slot, at, key, mut some_seen, depth, target)
+    flow_folds_open_at_in(g, env, d, mut memo, mut cache, mut behind, slot, at, key, mut some_seen, target)
 }
 
-priv fn flow_folds_open_at_in(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mut memo: TypeMemo, mut cache: FoldsOpenMemo, mut behind: FoldsOpenMemo, slot: OwnPathId, at: OwnPathId, key: ArgKey, mut some_seen: Vec<u32>, depth: u32, target: FoldTarget) -> bool {
-    let .Some((a, node)) = fold_open_node(g, env, mut memo, key, depth) else { return true }
-    let step_ctx = FlowFoldStepCtx { g, env, d, slot, up: at, depth, target }
+priv fn flow_folds_open_at_in(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mut memo: TypeMemo, mut cache: FoldsOpenMemo, mut behind: FoldsOpenMemo, slot: OwnPathId, at: OwnPathId, key: ArgKey, mut some_seen: Vec<u32>, target: FoldTarget) -> bool {
+    let .Some((a, node)) = fold_open_node(g, env, mut memo, key) else { return true }
+    let step_ctx = FlowFoldStepCtx { g, env, d, slot, up: at, target }
     match node {
         // This body's rigid frame is `type_memo_new`'s first: a parameter there is the body's own.
         blood.TyNode.Param { index } => target.matches_param() && !(a.home == 0 && type_param_storable(g.types, env, g.evidence, index))
@@ -306,7 +299,7 @@ priv fn flow_folds_open_at_in(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains,
             let next = ArgKey { home: a.home, ty: elem }
             let next_t = target.enter_view()
             if next_t != target {
-                let vctx = FlowFoldStepCtx { g, env, d, slot, up: at, depth, target: next_t }
+                let vctx = FlowFoldStepCtx { g, env, d, slot, up: at, target: next_t }
                 let unused = folds_open_memo_new()
                 behind.total_visits = cache.total_visits
                 let hit = flow_folds_open_step(vctx, mut memo, mut behind, mut unused, blood.PathStep.Deref, next, mut some_seen)
@@ -329,7 +322,7 @@ priv fn flow_folds_open_at_in(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains,
             if some_seen.contains(id) {
                 if target is .Open { return false }
                 let empty: Vec<u32> = []
-                return flow_folds_open_pure_entry_in(g, env, mut memo, mut cache, mut behind, empty, a, depth, target)
+                return flow_folds_open_pure_entry_in(g, env, mut memo, mut cache, mut behind, empty, a, target)
             }
             let fk = id.to_u64()
             let r = fold_open_sig(env, memo, fk) ?? return true
@@ -372,7 +365,6 @@ priv struct FlowFoldStepCtx {
     priv d: view BodyDomains
     priv slot: OwnPathId
     priv up: OwnPathId
-    priv depth: u32
     priv target: FoldTarget
 }
 /// One step of `flow_folds_open_at_in`: the tree path the step lands on (an `Element` under a
@@ -383,13 +375,13 @@ priv fn flow_folds_open_step(ctx: FlowFoldStepCtx, mut memo: TypeMemo, mut cache
     match child {
         .Some(c) => {
             if c != ctx.slot && ctx.d.path_view_slot[blood.Ordinal.index(c)] is .Some { return false }
-            flow_folds_open_at_in(ctx.g, ctx.env, ctx.d, mut memo, mut cache, mut behind, ctx.slot, c, next, mut some_seen, ctx.depth + 1u32, ctx.target)
+            flow_folds_open_at_in(ctx.g, ctx.env, ctx.d, mut memo, mut cache, mut behind, ctx.slot, c, next, mut some_seen, ctx.target)
         }
         .None => if ctx.target is .Open {
-            flow_folds_open_pure_entry_in(ctx.g, ctx.env, mut memo, mut cache, mut behind, some_seen, next, ctx.depth + 1u32, ctx.target)
+            flow_folds_open_pure_entry_in(ctx.g, ctx.env, mut memo, mut cache, mut behind, some_seen, next, ctx.target)
         } else {
             let empty: Vec<u32> = []
-            flow_folds_open_pure_entry_in(ctx.g, ctx.env, mut memo, mut cache, mut behind, empty, next, ctx.depth + 1u32, ctx.target)
+            flow_folds_open_pure_entry_in(ctx.g, ctx.env, mut memo, mut cache, mut behind, empty, next, ctx.target)
         }
     }
 }

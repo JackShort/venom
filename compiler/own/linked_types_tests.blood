@@ -1,0 +1,63 @@
+/// A path through many types is no deep type: a program's linked data (a scene, its layers, their
+/// settings) may be a graph of any length, held together by `view`s, slices and optional values.
+namespace blood.own;
+
+/// `n` structs that each hold `link(i)`, which names the next one, and the last. The probe reads
+/// what a type names before the type.
+priv fn linked_structs(n: u64, link: |u64| -> str) -> str {
+    let out = "struct L${n} { v: u64 }\n"
+    for k in 0..n {
+        let i = n - 1u64 - k
+        out = "${out}struct L${i} { next: ${link(i + 1u64)}, v: u64 }\n"
+    }
+    out
+}
+
+/// The verdict on `go`, or the feature its refusal names.
+priv fn linked_verdict(src: str) -> str fails { std.Malformed, NotFound } {
+    try {
+        compile_probe_expanded("fn apply(f: |u64| -> u64) -> u64 { f(1u64) }\n${src}", ".go")?.verdict
+    } catch {
+        blood.Rejected { .. } => "rejected"
+        blood.Unsupported { feature, .. } => blood.feature_name(feature)
+        _ => ?
+    }
+}
+
+test "linked types: a body with a closure takes a chain of types of any length" {
+    for n in [12u64, 40u64, MAX_TYPE_DEPTH.to_u64() + 6u64, 200u64] {
+        let views = linked_structs(n, |i| "std.Option<view L${i}>")
+        assert linked_verdict("${views}fn go(s: L0) -> u64 { apply(|x| x + s.v) }")? == "accepted"
+        let slices = linked_structs(n, |i| "[L${i}]")
+        assert linked_verdict("${slices}fn go(s: L0) -> u64 { apply(|x| x + s.v) }")? == "accepted"
+        assert linked_verdict("${slices}fn go(mut s: L0) -> u64 { let r = apply(|x| x + s.v); s.v = r; r }")? == "accepted"
+    }
+}
+
+test "linked types: a part is read out of a chain" {
+    for n in [12u64, 60u64] {
+        let views = linked_structs(n, |i| "std.Option<view L${i}>")
+        assert linked_verdict("${views}fn go(s: view L0) -> std.Option<view L1> { let _ = apply(|x| x + s.v); s.next }")? == "accepted"
+    }
+}
+
+test "linked types: what is borrowed is followed the same through a chain of any length" {
+    let bodies: Vec<(str, str)> = [
+        // Lent by the caller.
+        ("fn go(s: view L0) -> std.Option<view L1> { let own = s; let _ = apply(|x| x + own.v); own.next }", "accepted"),
+        // Lent by this frame.
+        ("fn go(s: view L0) -> view L0 { let own = L0 { next: s.next, v: s.v }; let _ = apply(|x| x + own.v); own }", "view_escapes"),
+    ]
+    for (body, want) in bodies {
+        for n in [4u64, 12u64, 60u64] {
+            let views = linked_structs(n, |i| "std.Option<view L${i}>")
+            assert linked_verdict("${views}${body}")? == want
+        }
+    }
+}
+
+test "linked types: values nested too deep are given up on, not called linear" {
+    // Owned values, unlike what a `view` names, are walked to the leaves, and `MAX_TYPE_DEPTH` ends that.
+    let owned = linked_structs(30u64, |i| "std.Vec<L${i}>")
+    assert linked_verdict("${owned}fn go(move s: L0) -> u64 { let own = move s; apply(|x| x + own.v) }")? == "unsupported:budget"
+}

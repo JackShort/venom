@@ -507,14 +507,14 @@ test "own guards: wrapped closure walk scopes variants and fails closed on out-o
     let cache = origin_memo_new()
     let seen_frames: Vec<bool> = []
     let seen_nodes: Map<u64, bool> = Map.new()
-    assert !check_body_wrapped_closure_walk(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, 0u32, mut seen_frames, mut seen_nodes)
+    assert check_body_wrapped_closure_walk(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, mut seen_frames, mut seen_nodes) is .Miss
 
     let wrapped_types = blood.Types { nodes: [blood.TyNode.Variant { slot: blood.SlotPath { slots: [0u16] }, variant: 1u32 }] }
     let memo_wrapped = type_memo_new()
     let cache_wrapped = origin_memo_new()
     let seen_frames_wrapped: Vec<bool> = []
     let seen_nodes_wrapped: Map<u64, bool> = Map.new()
-    assert check_body_wrapped_closure_walk(dh, wrapped_types, env, mut memo_wrapped, mut cache_wrapped, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, 0u32, mut seen_frames_wrapped, mut seen_nodes_wrapped)
+    assert check_body_wrapped_closure_walk(dh, wrapped_types, env, mut memo_wrapped, mut cache_wrapped, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, mut seen_frames_wrapped, mut seen_nodes_wrapped) is .Found
 
     let plain_env = plain_enum_env()
     let oob_types = blood.Types { nodes: [blood.TyNode.Variant { slot: blood.SlotPath { slots: [0u16] }, variant: 99u32 }] }
@@ -522,21 +522,21 @@ test "own guards: wrapped closure walk scopes variants and fails closed on out-o
     let cache_oob = origin_memo_new()
     let seen_frames_oob: Vec<bool> = []
     let seen_nodes_oob: Map<u64, bool> = Map.new()
-    assert check_body_wrapped_closure_walk(dh, oob_types, plain_env, mut memo_oob, mut cache_oob, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, 0u32, mut seen_frames_oob, mut seen_nodes_oob)
+    assert check_body_wrapped_closure_walk(dh, oob_types, plain_env, mut memo_oob, mut cache_oob, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, mut seen_frames_oob, mut seen_nodes_oob) is .Cut
 
     let named_types = blood.Types { nodes: [blood.TyNode.Named { slot: blood.SlotPath { slots: [0u16] }, args: [] }] }
     let memo_named = type_memo_new()
     let cache_named = origin_memo_new()
     let seen_frames_named: Vec<bool> = []
     let seen_nodes_named: Map<u64, bool> = Map.new()
-    assert check_body_wrapped_closure_walk(dh, named_types, env, mut memo_named, mut cache_named, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, 0u32, mut seen_frames_named, mut seen_nodes_named)
+    assert check_body_wrapped_closure_walk(dh, named_types, env, mut memo_named, mut cache_named, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, mut seen_frames_named, mut seen_nodes_named) is .Found
 
     let named_plain_types = blood.Types { nodes: [blood.TyNode.Named { slot: blood.SlotPath { slots: [0u16] }, args: [] }] }
     let memo_named_plain = type_memo_new()
     let cache_named_plain = origin_memo_new()
     let seen_frames_named_plain: Vec<bool> = []
     let seen_nodes_named_plain: Map<u64, bool> = Map.new()
-    assert !check_body_wrapped_closure_walk(dh, named_plain_types, plain_env, mut memo_named_plain, mut cache_named_plain, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, 0u32, mut seen_frames_named_plain, mut seen_nodes_named_plain)
+    assert check_body_wrapped_closure_walk(dh, named_plain_types, plain_env, mut memo_named_plain, mut cache_named_plain, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, mut seen_frames_named_plain, mut seen_nodes_named_plain) is .Miss
 }
 
 test "own guards: origin query fails closed on wrapped out-of-range variant" {
@@ -551,10 +551,10 @@ test "own guards: origin query fails closed on wrapped out-of-range variant" {
     let cache_oob = origin_memo_new()
     let seen_frames_oob: Vec<bool> = []
     let seen_nodes_oob: Map<u64, bool> = Map.new()
-    assert check_body_wrapped_closure_walk(dh, oob_types, env, mut memo_oob, mut cache_oob, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, 0u32, mut seen_frames_oob, mut seen_nodes_oob)
+    assert check_body_wrapped_closure_walk(dh, oob_types, env, mut memo_oob, mut cache_oob, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, mut seen_frames_oob, mut seen_nodes_oob) is .Cut
     let memo_ka = type_memo_new()
     let cache_ka = origin_memo_new()
-    assert key_has_origin(dh, oob_types, env, mut memo_ka, mut cache_ka, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, want, 0u32)
+    assert key_has_origin(dh, oob_types, env, mut memo_ka, mut cache_ka, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, want)
     assert cache_ka.frames.len() > 0 && cache_ka.nodes.len() > 0
     // The earlier `OriginRes.Cut` must roll back every active frame/node to `Unknown`.
     for st in cache_ka.frames { assert st == ClosedState.Unknown }
@@ -569,10 +569,10 @@ test "own guards: origin query fails closed on wrapped out-of-range variant" {
     let cache_plain = origin_memo_new()
     let seen_frames_plain: Vec<bool> = []
     let seen_nodes_plain: Map<u64, bool> = Map.new()
-    assert !check_body_wrapped_closure_walk(dh, plain_types, env, mut memo_plain, mut cache_plain, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, 0u32, mut seen_frames_plain, mut seen_nodes_plain)
+    assert check_body_wrapped_closure_walk(dh, plain_types, env, mut memo_plain, mut cache_plain, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, mut seen_frames_plain, mut seen_nodes_plain) is .Miss
     // Reuse `cache_ka`: the earlier `OriginRes.Cut` rolls back without poisoning the memo.
     let memo_kp = type_memo_new()
-    assert !key_has_origin(dh, plain_types, env, mut memo_kp, mut cache_ka, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, want, 0u32)
+    assert !key_has_origin(dh, plain_types, env, mut memo_kp, mut cache_ka, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, want)
 }
 
 test "own guards: closure same-frame check bounds call temp and rejects wrapped tasks" {
@@ -2249,4 +2249,60 @@ fn swap_r<T>(mut x: T, move v: T) -> T {
     let .ReplaceHeld(lid) = c.flow.loans.param_take[0] else { assert false; return }
     assert flow_held_entry_slot(c.domains, c.flow.loans.metas[blood.Ordinal.index(lid)]) is .Some
     assert c.flow.loans.metas[blood.Ordinal.index(lid)].kind is .Mut
+}
+
+/// Row `i` of `n` nominals holds `view` of row `i + 1`; the last one holds a `leaf`.
+priv fn linked_env(n: u64, leaf: blood.TyNode) -> blood.Sigs {
+    let sigs: Vec<blood.Sig> = []
+    let edges: Vec<Vec<Option<u32>>> = []
+    let names: Vec<str> = []
+    for i in 0..n {
+        let last = i + 1u64 == n
+        let nodes: Vec<blood.TyNode> = if last {
+            [blood.TyNode.Unit, leaf.clone(), blood.TyNode.Unit]
+        } else {
+            [blood.TyNode.Named { slot: p1_slot(0u16), args: [] }, blood.TyNode.View { elem: blood.Ordinal.of(0u64) }]
+        }
+        sigs.push(p1_struct_sig(blood.NominalOrigin { a: 7100u64 + i, b: i }, nodes, [], [p1_field("next", blood.Ordinal.of(1u64))], false))
+        edges.push(if last { [] } else { [.Some((i + 1u64).to_u32())] })
+        names.push("p.L${i}")
+    }
+    p1_env(move sigs, move edges, move names)
+}
+
+priv fn wrapped_in_chain(env: blood.Sigs, types: blood.Types) -> OriginRes {
+    let memo = type_memo_new()
+    let cache = origin_memo_new()
+    let seen_frames: Vec<bool> = []
+    let seen_nodes: Map<u64, bool> = Map.new()
+    check_body_wrapped_closure_walk(blood.zero_hash(), types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, mut seen_frames, mut seen_nodes)
+}
+
+test "own guards: a closure is found at the far end of any chain of types, and only there" {
+    let closure = blood.TyNode.Closure { params: [], ret: blood.Ordinal.of(2u64), forwards_fails: false }
+    let types = blood.Types { nodes: [blood.TyNode.Named { slot: p1_slot(0u16), args: [] }] }
+    for n in [2u64, 40u64, MAX_TYPE_DEPTH.to_u64() + 1u64, 500u64] {
+        assert wrapped_in_chain(linked_env(n, blood.TyNode.Int { signed: false, bits: 64 }), types) is .Miss
+        assert wrapped_in_chain(linked_env(n, closure), types) is .Found
+    }
+}
+
+test "own guards: a type that grows without end is given up on, and is no wrapped closure" {
+    // struct G<T> { next: view G<(T, T)> }: told by its arguments, long before `ORIGIN_VISIT_LIMIT`.
+    let grow = p1_struct_sig(blood.NominalOrigin { a: 7050u64, b: 0u64 }, [
+        blood.TyNode.Param { index: 0u32 },
+        blood.TyNode.Tuple { items: [blood.Ordinal.of(0u64), blood.Ordinal.of(0u64)] },
+        blood.TyNode.Named { slot: p1_slot(0u16), args: [blood.Ordinal.of(1u64)] },
+        blood.TyNode.View { elem: blood.Ordinal.of(2u64) },
+    ], [blood.SigGeneric { bounds: [] }], [p1_field("next", blood.Ordinal.of(3u64))], false)
+    let env = p1_env([move grow], [[.Some(0u32)]], ["p.G"])
+    let types = blood.Types { nodes: [
+        blood.TyNode.Named { slot: p1_slot(0u16), args: [blood.Ordinal.of(1u64)] },
+        blood.TyNode.Int { signed: false, bits: 64 },
+    ] }
+    assert wrapped_in_chain(env, types) is .Cut
+    let memo = type_memo_new()
+    let cache = origin_memo_new()
+    assert key_origin(blood.zero_hash(), types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(0) }, .Closure) is .Cut
+    assert memo.keys.len() < 1000u64
 }

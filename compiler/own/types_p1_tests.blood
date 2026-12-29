@@ -222,26 +222,14 @@ test "own types P1: key_has_origin runs in linear time on a deep shared tuple DA
     let dh = blood.zero_hash()
     let kp = ArgKey { home: 0u32, ty: blood.Ordinal.of(cur_plain) }
 
-    assert !key_has_origin(dh, types, env, mut memo, mut cache, kp, ScopeOriginKind.ScopeFrame, 0u32)
-    assert key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(right_sf) }, ScopeOriginKind.ScopeFrame, 0u32)
-    assert !key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(right_sf) }, ScopeOriginKind.Task, 0u32)
-    assert key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(cur_sf) }, ScopeOriginKind.ScopeFrame, 0u32)
-    assert !key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(cur_sf) }, ScopeOriginKind.Task, 0u32)
-    assert key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(cur_tk) }, ScopeOriginKind.Task, 0u32)
-    assert !key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(cur_tk) }, ScopeOriginKind.ScopeFrame, 0u32)
-    // Already proved closed and ScopeFrame-free, so deeper starting depths below 64 stay false.
-    assert !key_has_origin(dh, types, env, mut memo, mut cache, kp, ScopeOriginKind.ScopeFrame, 23u32)
-    assert !key_has_origin(dh, types, env, mut memo, mut cache, kp, ScopeOriginKind.ScopeFrame, 24u32)
+    assert !key_has_origin(dh, types, env, mut memo, mut cache, kp, ScopeOriginKind.ScopeFrame)
+    assert key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(right_sf) }, ScopeOriginKind.ScopeFrame)
+    assert !key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(right_sf) }, ScopeOriginKind.Task)
+    assert key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(cur_sf) }, ScopeOriginKind.ScopeFrame)
+    assert !key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(cur_sf) }, ScopeOriginKind.Task)
+    assert key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(cur_tk) }, ScopeOriginKind.Task)
+    assert !key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(cur_tk) }, ScopeOriginKind.ScopeFrame)
     p1_assert_no_visiting(cache)
-
-    // Fresh memo: truncated depth 24 fails closed and rolls back without poisoning depth 23.
-    let memo2 = type_memo_new()
-    let cache2 = origin_memo_new()
-    assert key_has_origin(dh, types, env, mut memo2, mut cache2, kp, ScopeOriginKind.ScopeFrame, 24u32)
-    assert closed_memo_get_node(cache2.nodes, OriginNodeKey { a: kp, want: 0u8 }) == ClosedState.Unknown
-    p1_assert_no_visiting(cache2)
-    assert !key_has_origin(dh, types, env, mut memo2, mut cache2, kp, ScopeOriginKind.ScopeFrame, 23u32)
-    p1_assert_no_visiting(cache2)
 }
 
 priv fn p1_nominal_dag_env(depth: u64, with_sf_leaf: bool) -> blood.Sigs {
@@ -282,7 +270,7 @@ priv fn p1_nominal_dag_env(depth: u64, with_sf_leaf: bool) -> blood.Sigs {
     p1_env(move sigs, move edges, move names)
 }
 
-test "own types P1: key_has_origin runs in linear time on a deep shared nominal DAG and does not poison on cutoff" {
+test "own types P1: key_has_origin runs in linear time on a deep shared nominal DAG of any depth" {
     let env_plain = p1_nominal_dag_env(40u64, false)
     let types = blood.Types {
         nodes: [
@@ -294,45 +282,33 @@ test "own types P1: key_has_origin runs in linear time on a deep shared nominal 
     let a40 = ArgKey { home: 0u32, ty: blood.Ordinal.of(0u64) }
     let a5 = ArgKey { home: 0u32, ty: blood.Ordinal.of(1u64) }
 
-    // Truncated A5 at depth 58 and 59 fails closed and rolls back every visited frame to unknown.
     let memo = type_memo_new()
     let cache = origin_memo_new()
-    assert key_has_origin(dh, types, env_plain, mut memo, mut cache, a5, ScopeOriginKind.ScopeFrame, 59u32)
-    for st in cache.frames { assert st == ClosedState.Unknown }
-    assert key_has_origin(dh, types, env_plain, mut memo, mut cache, a5, ScopeOriginKind.ScopeFrame, 58u32)
-    for st in cache.frames { assert st == ClosedState.Unknown }
-    // Once proved closed at depth 57, A5 is permanently Absent (also false at 58 and 0).
-    assert !key_has_origin(dh, types, env_plain, mut memo, mut cache, a5, ScopeOriginKind.ScopeFrame, 57u32)
-    assert !key_has_origin(dh, types, env_plain, mut memo, mut cache, a5, ScopeOriginKind.ScopeFrame, 58u32)
-    assert !key_has_origin(dh, types, env_plain, mut memo, mut cache, a5, ScopeOriginKind.ScopeFrame, 0u32)
-    // Because A5 is already closed Absent, A40 at depth 23 finishes below 64 without cutting.
-    assert !key_has_origin(dh, types, env_plain, mut memo, mut cache, a40, ScopeOriginKind.ScopeFrame, 23u32)
+    assert !key_has_origin(dh, types, env_plain, mut memo, mut cache, a5, ScopeOriginKind.ScopeFrame)
+    assert !key_has_origin(dh, types, env_plain, mut memo, mut cache, a40, ScopeOriginKind.ScopeFrame)
     p1_assert_no_visiting(cache)
 
-    // On a fresh memo, A40 at depth 23 cuts and rolls back, then depth 22 completes linearly.
-    let memo_cut = type_memo_new()
-    let cache_cut = origin_memo_new()
-    assert key_has_origin(dh, types, env_plain, mut memo_cut, mut cache_cut, a40, ScopeOriginKind.ScopeFrame, 23u32)
-    for st in cache_cut.frames { assert st == ClosedState.Unknown }
-    assert !key_has_origin(dh, types, env_plain, mut memo_cut, mut cache_cut, a40, ScopeOriginKind.ScopeFrame, 22u32)
-    p1_assert_no_visiting(cache_cut)
-
-    // A 65-deep chain from depth 0 hits MAX_TYPE_DEPTH (Cut = true) and rolls back cleanly.
-    let env65 = p1_nominal_dag_env(65u64, false)
-    let types65 = blood.Types { nodes: [blood.TyNode.Named { slot: p1_slot(66u16), args: [] }] }
-    let memo65 = type_memo_new()
-    let cache65 = origin_memo_new()
-    assert key_has_origin(dh, types65, env65, mut memo65, mut cache65, ArgKey { home: 0u32, ty: blood.Ordinal.of(0u64) }, ScopeOriginKind.ScopeFrame, 0u32)
-    for st in cache65.frames { assert st == ClosedState.Unknown }
-    p1_assert_no_visiting(cache65)
+    // A path of any length through distinct types is walked to its end, with or without a witness there.
+    for with_sf in [false, true] {
+        let env300 = p1_nominal_dag_env(300u64, with_sf)
+        let types300 = blood.Types { nodes: [blood.TyNode.Named { slot: p1_slot(301u16), args: [] }, blood.TyNode.Named { slot: p1_slot(150u16), args: [] }] }
+        let memo300 = type_memo_new()
+        let cache300 = origin_memo_new()
+        for k in 0..2u64 {
+            assert key_has_origin(dh, types300, env300, mut memo300, mut cache300, ArgKey { home: 0u32, ty: blood.Ordinal.of(k) }, ScopeOriginKind.ScopeFrame) == with_sf
+            p1_assert_no_visiting(cache300)
+        }
+        // The first query settled every type on the way, so the second went into none.
+        let settled = if with_sf { ClosedState.Found } else { ClosedState.Absent }
+        assert [st for st in cache300.frames if st == settled].len() >= 301u64
+    }
 
     // Same depth-40 DAG with ScopeFrame at the leaf returns true for ScopeFrame and false for Task.
     let env_sf = p1_nominal_dag_env(40u64, true)
     let memo_sf = type_memo_new()
     let cache_sf = origin_memo_new()
-    assert key_has_origin(dh, types, env_sf, mut memo_sf, mut cache_sf, a40, ScopeOriginKind.ScopeFrame, 0u32)
-    assert !key_has_origin(dh, types, env_sf, mut memo_sf, mut cache_sf, a40, ScopeOriginKind.Task, 0u32)
-    assert key_has_origin(dh, types, env_sf, mut memo_sf, mut cache_sf, a40, ScopeOriginKind.ScopeFrame, 23u32)
+    assert key_has_origin(dh, types, env_sf, mut memo_sf, mut cache_sf, a40, ScopeOriginKind.ScopeFrame)
+    assert !key_has_origin(dh, types, env_sf, mut memo_sf, mut cache_sf, a40, ScopeOriginKind.Task)
     p1_assert_no_visiting(cache_sf)
 }
 
@@ -411,11 +387,11 @@ test "own types P1: key_has_origin handles cycles without poisoning non-witness 
 
     // A explores B (back-edge to A), D (to B), and Clean before finding ScopeFrame.
     // Only A/ScopeFrame stay Found; B, D, and Clean must roll back to unknown (not Absent).
-    assert key_has_origin(dh, types, env, mut memo, mut cache, ka, ScopeOriginKind.ScopeFrame, 0u32)
+    assert key_has_origin(dh, types, env, mut memo, mut cache, ka, ScopeOriginKind.ScopeFrame)
     p1_assert_no_visiting(cache)
-    assert key_has_origin(dh, types, env, mut memo, mut cache, kd, ScopeOriginKind.ScopeFrame, 0u32)
-    assert key_has_origin(dh, types, env, mut memo, mut cache, kb, ScopeOriginKind.ScopeFrame, 0u32)
-    assert !key_has_origin(dh, types, env, mut memo, mut cache, kc, ScopeOriginKind.ScopeFrame, 0u32)
+    assert key_has_origin(dh, types, env, mut memo, mut cache, kd, ScopeOriginKind.ScopeFrame)
+    assert key_has_origin(dh, types, env, mut memo, mut cache, kb, ScopeOriginKind.ScopeFrame)
+    assert !key_has_origin(dh, types, env, mut memo, mut cache, kc, ScopeOriginKind.ScopeFrame)
     p1_assert_no_visiting(cache)
 }
 
@@ -459,28 +435,22 @@ test "own types P1: key_has_origin closes cyclic DAGs in linear time across asce
     let memo = type_memo_new()
     let cache = origin_memo_new()
     for k in 0..41u64 {
-        assert !key_has_origin(dh, types40, env40, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(k) }, ScopeOriginKind.ScopeFrame, 21u32)
-    }
-    for k in 0..41u64 {
-        assert !key_has_origin(dh, types40, env40, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(k) }, ScopeOriginKind.ScopeFrame, 22u32)
+        assert !key_has_origin(dh, types40, env40, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(k) }, ScopeOriginKind.ScopeFrame)
     }
     p1_assert_no_visiting(cache)
 
-    // On a fresh memo, C40 at depth 22 reaches C40 again at depth 64 (Cut), rolls back, then passes at 21.
+    // The deepest type first, on a fresh memo.
     let memo_fresh = type_memo_new()
     let cache_fresh = origin_memo_new()
-    let c40 = ArgKey { home: 0u32, ty: blood.Ordinal.of(40u64) }
-    assert key_has_origin(dh, types40, env40, mut memo_fresh, mut cache_fresh, c40, ScopeOriginKind.ScopeFrame, 22u32)
-    for st in cache_fresh.frames { assert st == ClosedState.Unknown }
-    assert !key_has_origin(dh, types40, env40, mut memo_fresh, mut cache_fresh, c40, ScopeOriginKind.ScopeFrame, 21u32)
+    assert !key_has_origin(dh, types40, env40, mut memo_fresh, mut cache_fresh, ArgKey { home: 0u32, ty: blood.Ordinal.of(40u64) }, ScopeOriginKind.ScopeFrame)
     p1_assert_no_visiting(cache_fresh)
 
-    // Depth-0 ascending queries over a 60-level cyclic DAG.
+    // Ascending queries over a 60-level cyclic DAG.
     let (env60, types60) = p1_cyclic_dag_env(60u64)
     let memo60 = type_memo_new()
     let cache60 = origin_memo_new()
     for k in 0..61u64 {
-        assert !key_has_origin(dh, types60, env60, mut memo60, mut cache60, ArgKey { home: 0u32, ty: blood.Ordinal.of(k) }, ScopeOriginKind.ScopeFrame, 0u32)
+        assert !key_has_origin(dh, types60, env60, mut memo60, mut cache60, ArgKey { home: 0u32, ty: blood.Ordinal.of(k) }, ScopeOriginKind.ScopeFrame)
     }
     p1_assert_no_visiting(cache60)
 }
@@ -571,13 +541,13 @@ test "own types P1: key_has_origin resolves a 15-level 4-way nested cyclic diamo
     // Without ScopeFrame: both top-down (D15, depth 34) and bottom-up (D0, depth 63) close as false.
     let memo_top = type_memo_new()
     let cache_top = origin_memo_new()
-    assert !key_has_origin(dh, types, env_clean, mut memo_top, mut cache_top, d15, ScopeOriginKind.ScopeFrame, 0u32)
-    assert !key_has_origin(dh, types, env_clean, mut memo_top, mut cache_top, d0, ScopeOriginKind.ScopeFrame, 0u32)
+    assert !key_has_origin(dh, types, env_clean, mut memo_top, mut cache_top, d15, ScopeOriginKind.ScopeFrame)
+    assert !key_has_origin(dh, types, env_clean, mut memo_top, mut cache_top, d0, ScopeOriginKind.ScopeFrame)
     p1_assert_no_visiting(cache_top)
 
     let memo_bot = type_memo_new()
     let cache_bot = origin_memo_new()
-    assert !key_has_origin(dh, types, env_clean, mut memo_bot, mut cache_bot, d0, ScopeOriginKind.ScopeFrame, 0u32)
+    assert !key_has_origin(dh, types, env_clean, mut memo_bot, mut cache_bot, d0, ScopeOriginKind.ScopeFrame)
     p1_assert_no_visiting(cache_bot)
 
     // Full build_body_domains path with holds_ref = true and ScopeFrame present in env.
@@ -596,8 +566,8 @@ test "own types P1: key_has_origin resolves a 15-level 4-way nested cyclic diamo
     let env_sf = p1_nested_diamond_env(levels, true)
     let memo_sf = type_memo_new()
     let cache_sf = origin_memo_new()
-    assert key_has_origin(dh, types, env_sf, mut memo_sf, mut cache_sf, d15, ScopeOriginKind.ScopeFrame, 0u32)
-    assert !key_has_origin(dh, types, env_sf, mut memo_sf, mut cache_sf, d15, ScopeOriginKind.Task, 0u32)
+    assert key_has_origin(dh, types, env_sf, mut memo_sf, mut cache_sf, d15, ScopeOriginKind.ScopeFrame)
+    assert !key_has_origin(dh, types, env_sf, mut memo_sf, mut cache_sf, d15, ScopeOriginKind.Task)
     p1_assert_no_visiting(cache_sf)
 }
 
@@ -606,7 +576,7 @@ test "own types P1: key_has_origin fails closed and rolls back on visit limit an
     let dh = blood.zero_hash()
     let nodes: Vec<blood.TyNode> = [blood.TyNode.Int { signed: false, bits: 64 }]
     let items: Vec<blood.TyId> = []
-    for _ in 0..4100u64 {
+    for _ in 0..(ORIGIN_VISIT_LIMIT + 4u64) {
         let idx = nodes.len()
         nodes.push(blood.TyNode.Tuple { items: [blood.Ordinal.of(0u64)] })
         items.push(blood.Ordinal.of(idx))
@@ -621,14 +591,14 @@ test "own types P1: key_has_origin fails closed and rolls back on visit limit an
     let cache = origin_memo_new()
     let root = ArgKey { home: 0u32, ty: blood.Ordinal.of(root_idx) }
     let leaf_tup = ArgKey { home: 0u32, ty: blood.Ordinal.of(1u64) }
-    assert key_has_origin(dh, types, env, mut memo, mut cache, root, ScopeOriginKind.ScopeFrame, 0u32)
+    assert key_has_origin(dh, types, env, mut memo, mut cache, root, ScopeOriginKind.ScopeFrame)
     assert closed_memo_get_node(cache.nodes, OriginNodeKey { a: root, want: 0u8 }) == ClosedState.Unknown
     assert closed_memo_get_node(cache.nodes, OriginNodeKey { a: leaf_tup, want: 0u8 }) == ClosedState.Unknown
     p1_assert_no_visiting(cache)
-    assert !key_has_origin(dh, types, env, mut memo, mut cache, leaf_tup, ScopeOriginKind.ScopeFrame, 0u32)
+    assert !key_has_origin(dh, types, env, mut memo, mut cache, leaf_tup, ScopeOriginKind.ScopeFrame)
 
     // Unresolved slot (tm_open Unsupported) fails closed as Cut without poisoning.
-    assert key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(bad_idx) }, ScopeOriginKind.ScopeFrame, 0u32)
+    assert key_has_origin(dh, types, env, mut memo, mut cache, ArgKey { home: 0u32, ty: blood.Ordinal.of(bad_idx) }, ScopeOriginKind.ScopeFrame)
     p1_assert_no_visiting(cache)
 }
 
@@ -748,18 +718,18 @@ test "own types P1: special-origin wrong generic arity fails closed without cach
     // Both malformed arities must return true (Cut) and leave cache.frames strictly unknown (not Absent).
     let bad0 = ArgKey { home: 0u32, ty: blood.Ordinal.of(1u64) }
     let bad1 = ArgKey { home: 0u32, ty: blood.Ordinal.of(2u64) }
-    assert key_has_origin(dh, types, env, mut memo, mut cache, bad0, ScopeOriginKind.ScopeFrame, 0u32)
+    assert key_has_origin(dh, types, env, mut memo, mut cache, bad0, ScopeOriginKind.ScopeFrame)
     for st in cache.frames { assert st == ClosedState.Unknown }
-    assert key_has_origin(dh, types, env, mut memo, mut cache, bad1, ScopeOriginKind.ScopeFrame, 0u32)
+    assert key_has_origin(dh, types, env, mut memo, mut cache, bad1, ScopeOriginKind.ScopeFrame)
     for st in cache.frames { assert st == ClosedState.Unknown }
     p1_assert_no_visiting(cache)
     // Repeating bad0 still returns true (was not cached as Absent).
-    assert key_has_origin(dh, types, env, mut memo, mut cache, bad0, ScopeOriginKind.ScopeFrame, 0u32)
+    assert key_has_origin(dh, types, env, mut memo, mut cache, bad0, ScopeOriginKind.ScopeFrame)
 
     // Valid Task<u64, u64> still returns false for ScopeFrame and true for Task.
     let ok = ArgKey { home: 0u32, ty: blood.Ordinal.of(3u64) }
-    assert !key_has_origin(dh, types, env, mut memo, mut cache, ok, ScopeOriginKind.ScopeFrame, 0u32)
-    assert key_has_origin(dh, types, env, mut memo, mut cache, ok, ScopeOriginKind.Task, 0u32)
+    assert !key_has_origin(dh, types, env, mut memo, mut cache, ok, ScopeOriginKind.ScopeFrame)
+    assert key_has_origin(dh, types, env, mut memo, mut cache, ok, ScopeOriginKind.Task)
     p1_assert_no_visiting(cache)
 }
 
@@ -776,7 +746,7 @@ test "own types P1: special-origin instantiations charge ORIGIN_VISIT_LIMIT and 
     let u64_ty: blood.TyId = blood.Ordinal.of(0u64)
     let nodes: Vec<blood.TyNode> = [blood.TyNode.Int { signed: false, bits: 64 }]
     let items: Vec<blood.TyId> = []
-    for _ in 0..4100u64 {
+    for _ in 0..(ORIGIN_VISIT_LIMIT + 4u64) {
         let arg_idx = nodes.len()
         nodes.push(blood.TyNode.Tuple { items: [u64_ty] })
         let task_idx = nodes.len()
@@ -791,12 +761,12 @@ test "own types P1: special-origin instantiations charge ORIGIN_VISIT_LIMIT and 
     let cache = origin_memo_new()
     let root = ArgKey { home: 0u32, ty: blood.Ordinal.of(root_idx) }
 
-    // 4100 distinct Task<T_i, u64> frames exceed ORIGIN_VISIT_LIMIT = 4096 -> Cut (true) with full rollback.
-    assert key_has_origin(dh, types, env, mut memo, mut cache, root, ScopeOriginKind.ScopeFrame, 0u32)
+    // Distinct Task<T_i, u64> frames beyond ORIGIN_VISIT_LIMIT -> Cut (true) with full rollback.
+    assert key_has_origin(dh, types, env, mut memo, mut cache, root, ScopeOriginKind.ScopeFrame)
     assert cache.local_frames.len() == 0u64
     assert cache.local_nodes.len() == 0u64
     assert closed_memo_get_node(cache.nodes, OriginNodeKey { a: root, want: 0u8 }) == ClosedState.Unknown
-    assert cache.frames.len() >= 8190u64
+    assert cache.frames.len() >= ORIGIN_VISIT_LIMIT
     for st in cache.frames { assert st == ClosedState.Unknown }
 }
 

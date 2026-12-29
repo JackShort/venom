@@ -40,7 +40,7 @@ priv fn closure_capture_held(
     li: u64,
 ) -> bool {
     // Second-class `TyNode.Closure` values cannot be returned, stored, or placed behind `view`,
-    // `mut`, slice, array, or `buf` (`check_body_has_wrapped_closure`). For non-`ScopeFrame`
+    // `mut`, slice, array, or `buf` (`check_body_wrapped_closure`). For non-`ScopeFrame`
     // destinations, capturing one by view therefore forwards only its captured environment,
     // matching `own_entry_held` and `check_callable_place_marker`, and `tm_walk_node` sets
     // `TypeQ.Reference` on every `TyNode.Closure` so `flow_sigma` never drops it via

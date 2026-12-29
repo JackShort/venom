@@ -257,7 +257,7 @@ priv fn check_op_rules(ctx: CheckBodyCtx, in_place_borrow: Vec<bool>, mut bind_p
             check_buf_take_overwrite(ctx, cur, id, path)?
             check_exclusive(ctx, cur, ExclusiveCheck { id, path, exclusive: true, site: Option.None, refill: bind_places[blood.Ordinal.index(local)] }, [], mut out)
         }
-        blood.cfg.Op.Call { args } | blood.cfg.Op.Intrinsic { args } => check_call_or_intrinsic_op(ctx, cur, id, oi, args, mut memo, mut out)
+        blood.cfg.Op.Call { args } | blood.cfg.Op.Intrinsic { args } => check_call_or_intrinsic_op(ctx, cur, id, oi, args, mut memo, mut out)?
         blood.cfg.Op.Leave { arena } => {
             if check_first_live_loan(ctx, oi, LiveLoanScope.Arena { block: arena }) is .Some(_) {
                 check_note(ctx.g, mut out, id, blood.Code.RegionEscapeReturn, Option<OwnPathId>.None, ctx.domains)
@@ -328,7 +328,7 @@ priv fn check_fill_op(ctx: CheckBodyCtx, in_place_borrow: Vec<bool>, cur: StateC
             let why = check_overwrite(ctx.g, ctx.env, ctx.domains, cur, dst, path)
             out.diags.push(CheckDiag { code: .LinearNotConsumed, site: ctx.g.op_site(id), why })
         } else {
-            check_note(ctx.g, mut out, id, .LinearNotConsumed, .Some(path), ctx.domains)
+            check_note_linear(mut out, ctx.g.op_site(id), ctx.g.places.rows[dpi].ty, .Some(path), ctx.domains)?
         }
     }
     if has_steps && body_has_closure(ctx.domains) && type_has_closure(ctx.domains, ctx.g.temp_ty(src)) {
@@ -360,7 +360,7 @@ priv fn check_fill_op(ctx: CheckBodyCtx, in_place_borrow: Vec<bool>, cur: StateC
 
 /// Checks an `Op.Call` or `Op.Intrinsic` (call/task rules, `BufGet`/`BufSet`, buffer holder
 /// window exclusivity, `RtSliceMutAt` scoped-cell uniqueness, and `AtomicAddr` param storage).
-priv fn check_call_or_intrinsic_op(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, oi: u64, args: Vec<blood.cfg.Arg>, mut memo: Option<TypeMemo>, mut out: CheckResult) {
+priv fn check_call_or_intrinsic_op(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, oi: u64, args: Vec<blood.cfg.Arg>, mut memo: Option<TypeMemo>, mut out: CheckResult) fails { blood.Unsupported } {
     let diags_before = out.diags.len()
     check_call(ctx, cur, id, args, mut memo, mut out)
     check_task_consume(ctx.g, ctx.domains, ctx.flow, ctx.live, ctx.oracle, cur, id, mut out)
@@ -376,7 +376,7 @@ priv fn check_call_or_intrinsic_op(ctx: CheckBodyCtx, cur: StateCursor, id: bloo
         blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufSet } => {
             if ctx.g.type_node(sg_arg_ty(ctx.g, args[0])) is .Some(blood.TyNode.Buf { elem }) {
                 if ctx.domains.type_own[blood.Ordinal.index(elem)].linear && !ctx.domains.buf_holders.any(|w| w.set == id) {
-                    check_note(ctx.g, mut out, id, blood.Code.LinearNotConsumed, flow_arg_path(ctx.g, ctx.domains, args[0]), ctx.domains)
+                    check_note_linear(mut out, ctx.g.op_site(id), elem, flow_arg_path(ctx.g, ctx.domains, args[0]), ctx.domains)?
                 }
             }
         }
@@ -536,19 +536,18 @@ priv fn check_closure_op(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId
 /// Runs post-RPO body checks: linear temps, loop sources, linear owner/whole drops, nested
 /// closure bodies and first-class callback rules, and wrapped second-class closures.
 priv fn check_body_finalize(ctx: CheckBodyCtx, root: blood.cfg.Cfg, self_row: Option<u32>, cap_contracts: Vec<Option<ClosureContract>>, mut out: CheckResult) fails { blood.Unsupported } {
-    check_linear_temps(ctx.g, ctx.env, ctx.domains, ctx.mode, mut out)
+    check_linear_temps(ctx.g, ctx.env, ctx.domains, ctx.mode, mut out)?
     check_loop_sources(ctx.g, ctx.domains, ctx.mode, ctx.oracle, mut out)
     for drop in ctx.live.owner_drops {
-        if ctx.domains.leaves[blood.Ordinal.index(drop.0)].linear {
-            let site = check_linear_drop_site(ctx.g, drop.1)
-            check_note_at(mut out, site, blood.Code.LinearNotConsumed, Option.Some(ctx.domains.leaves[blood.Ordinal.index(drop.0)].path), ctx.domains)
+        let leaf = ctx.domains.leaves[blood.Ordinal.index(drop.0)]
+        if leaf.linear {
+            check_note_linear(mut out, check_linear_drop_site(ctx.g, drop.1), leaf.ty, .Some(leaf.path), ctx.domains)?
         }
     }
     for drop in ctx.live.whole_drops {
         for leaf in ctx.domains.leaves {
             if leaf.linear && own_path_covers(ctx.domains.tree, drop.0, leaf.path) {
-                let site = check_linear_drop_site(ctx.g, drop.1)
-                check_note_at(mut out, site, blood.Code.LinearNotConsumed, Option.Some(leaf.path), ctx.domains)
+                check_note_linear(mut out, check_linear_drop_site(ctx.g, drop.1), leaf.ty, .Some(leaf.path), ctx.domains)?
                 break
             }
         }
@@ -592,7 +591,10 @@ priv fn check_body_finalize(ctx: CheckBodyCtx, root: blood.cfg.Cfg, self_row: Op
             gap => fail gap.with_fallback_site(ctx.g.closure_site(ci))
         }
     }
-    if check_body_has_wrapped_closure(ctx.g, ctx.env, ctx.domains) {
-        out.diags.push(CheckDiag { code: blood.Code.SecondClassClosure, site: blood.Site.Whole })
+    match check_body_wrapped_closure(ctx.g, ctx.env, ctx.domains) {
+        .Miss => ()
+        .Found => out.diags.push(CheckDiag { code: blood.Code.SecondClassClosure, site: blood.Site.Whole })
+        // The types can't be followed to their end, which is no closure in the wrong place.
+        .Cut => if out.diags.len() == 0 { fail blood.Unsupported { site: .Whole, feature: .Budget } }
     }
 }
