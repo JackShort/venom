@@ -740,10 +740,24 @@ pub fn jobserver_acquire(pool: JobPool, wanted: u64) -> JobLease needs { std.os.
     )
 }
 
-/// Releases every slot descriptor held by `lease`.
-pub fn jobserver_release(mut lease: JobLease) needs { std.os.Libc } {
-    while lease.fds.len() > 0u64 {
+/// Tops `lease` up to `goal` slots from those free right now, without waiting, and returns how many
+/// it added. Lets a batch that started on a busy host use the slots its neighbours give back.
+pub fn jobserver_top_up(pool: JobPool, mut lease: JobLease, goal: u64) -> u64 needs { std.os.Libc } {
+    if !lease.active || lease.fds.len() >= goal { return 0u64 }
+    let more = jobserver_acquire(pool, goal - lease.fds.len())
+    for fd in more.fds { lease.fds.push(fd) }
+    more.fds.len()
+}
+
+/// Releases slots of `lease` until it holds at most `keep`.
+pub fn jobserver_trim(mut lease: JobLease, keep: u64) needs { std.os.Libc } {
+    while lease.fds.len() > keep {
         let fd = lease.fds.pop() ?? break
         jobserver_release_fd(fd)
     }
+}
+
+/// Releases every slot descriptor held by `lease`.
+pub fn jobserver_release(mut lease: JobLease) needs { std.os.Libc } {
+    jobserver_trim(mut lease, 0u64)
 }

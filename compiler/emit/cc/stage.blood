@@ -17,8 +17,19 @@ priv fn emit_clamped_width(count: u64, width: u64) -> u64 {
     if count < width { count } else { width }
 }
 
-/// Runs `cmds` via `std.sys.run_batch` while holding a jobserver lease capped at
-/// `min(cmds.len(), width)`, releasing every held slot descriptor before returning.
+/// Whether a batch running `now` children should start again at `wider`, with `queued` children
+/// not started yet. A window keeps its width, so the `now - 1` children still running finish first:
+/// that costs about one child's run on each of them, and the queue has to win it back.
+priv fn emit_widening_pays(now: u64, wider: u64, queued: u64) -> bool {
+    wider > now && queued * (wider - now) > (now - 1u64) * wider
+}
+
+/// Runs `cmds` under jobserver slots, at most `min(cmds.len(), width)` at once, and answers their
+/// outputs in input order. The slots free at the start only set the first width: each time a child
+/// ends, the batch takes the slots other builds have given back since and starts the rest of its
+/// queue at the greater width when [[emit_widening_pays]]. A batch that began on a full host would
+/// otherwise run one child after the other to its end. Slots with no child left to run go back at
+/// once, not after the slowest child.
 priv fn emit_run_batch_leased(cmds: Vec<std.sys.Command>, width: u64) -> Vec<std.sys.Output> needs { std.os.Libc } fails { std.sys.IoError } {
     if cmds.len() == 0u64 { return [] }
     let wanted = emit_clamped_width(cmds.len(), width)
@@ -26,7 +37,37 @@ priv fn emit_run_batch_leased(cmds: Vec<std.sys.Command>, width: u64) -> Vec<std
     defer blood.drive_core.jobserver_close(js_pool)
     let js_lease = blood.drive_core.jobserver_acquire(js_pool, wanted)
     defer blood.drive_core.jobserver_release(mut js_lease)
-    provide { std.sys.SystemProcess } { std.sys.run_batch(cmds, js_lease.width(wanted))? }
+    let goal = emit_clamped_width(wanted, js_pool.cap)
+    let outs: Vec<std.sys.Output> = Vec.filled(cmds.len(), std.sys.Output { status: .Unknown, stdout: "", stderr: "" })
+    let left: Vec<u64> = [i for i in 0u64..cmds.len()]
+    while left.len() > 0u64 {
+        let window: Vec<std.sys.Command> = [cmds[i].clone() for i in left]
+        let now = js_lease.width(emit_clamped_width(left.len(), wanted))
+        let window_outs: Vec<std.sys.Output> = []
+        let progress = std.sys.batch_progress()
+        let spawn_error = provide { std.sys.SystemProcess } {
+            std.sys.run_batch_each(window, now, mut window_outs, mut progress, |p: std.sys.BatchProgress, _out: std.sys.Output| -> bool {
+                let unfinished = p.total - p.completed
+                blood.drive_core.jobserver_trim(mut js_lease, unfinished)
+                let queued = if unfinished > now - 1u64 { unfinished - (now - 1u64) } else { 0u64 }
+                if queued == 0u64 || p.stopped_early { return true }
+                let held = js_lease.fds.len()
+                let _ = blood.drive_core.jobserver_top_up(js_pool, mut js_lease, emit_clamped_width(unfinished, goal))
+                if emit_widening_pays(now, js_lease.width(wanted), queued) { return false }
+                // Slots this window cannot use belong to other builds; the first one still stands
+                // for the child that ran on the implicit self-token.
+                blood.drive_core.jobserver_trim(mut js_lease, if held < now { now } else { held })
+                true
+            })
+        }
+        if spawn_error is .Some(err) { fail err }
+        for at in progress.order { outs[left[at]] = window_outs[at].clone() }
+        if !progress.stopped_early { break }
+        let done: Vec<bool> = Vec.filled(left.len(), false)
+        for at in progress.order { done[at] = true }
+        left = [left[at] for at in 0u64..left.len() if !done[at]]
+    }
+    outs
 }
 
 priv fn emit_cc_argv(cc_path: str, cc: CcIdentity, ll_path: str, tmp_obj: str, remarks: Option<str>) -> Vec<str> {

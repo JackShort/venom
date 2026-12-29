@@ -204,6 +204,33 @@ test "jobserver: enforces slot cap, releases cleanly, and respects live cap shri
     }
 }
 
+test "jobserver: a lease tops up from slots freed later and gives back what it no longer needs" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let base = std.os.temp_dir(js_test_temp_root(), "blood_js_top")?
+        defer { let _ = try std.os.remove_all(base) }
+        let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+        let pool = jobserver_open_in("${base}${sep}slots", 4u64)
+        defer jobserver_close(pool)
+        let other = jobserver_acquire(pool, 3u64)
+        let lease = jobserver_acquire(pool, 4u64)
+        assert other.fds.len() == 3u64 && lease.fds.len() == 1u64
+        assert jobserver_top_up(pool, mut lease, 4u64) == 0u64
+        jobserver_trim(mut other, 1u64)
+        assert jobserver_top_up(pool, mut lease, 2u64) == 1u64
+        assert jobserver_top_up(pool, mut lease, 2u64) == 0u64
+        assert jobserver_top_up(pool, mut lease, 4u64) == 1u64 && lease.width(4u64) == 3u64
+        jobserver_trim(mut lease, 5u64)
+        assert lease.fds.len() == 3u64
+        jobserver_trim(mut lease, 1u64)
+        assert lease.fds.len() == 1u64 && jobserver_top_up(pool, mut other, 4u64) == 2u64
+        jobserver_release(mut lease)
+        jobserver_release(mut other)
+        let off = JobLease { fds: [], active: false }
+        assert jobserver_top_up(pool, mut off, 4u64) == 0u64 && off.width(4u64) == 4u64
+    }
+}
+
 test "jobserver: rejects symlink, non-0700 directory, relative/parent paths, and symlinked slots" {
     if std.os.target() is .Wasm || std.os.target() is .Windows { return }
     provide { std.os.Libc } {

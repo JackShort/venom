@@ -3734,6 +3734,113 @@ test "emit leased batch helpers clamp slot acquisition to batch length and relea
     }
 }
 
+test "a batch starts again at a greater width only when its queue wins back the wait" {
+    // One child at a time: nothing is waited for, so any second slot pays.
+    assert emit_widening_pays(1u64, 2u64, 1u64)
+    assert !emit_widening_pays(1u64, 1u64, 9u64) && !emit_widening_pays(4u64, 3u64, 99u64)
+    // From six to ten, five children end alone first: thirteen queued ones are the least that pays.
+    assert !emit_widening_pays(6u64, 10u64, 12u64) && emit_widening_pays(6u64, 10u64, 13u64)
+}
+
+/// A child in `dir` that creates the file `made`, then waits some seconds for `awaited` to exist:
+/// exit 0 once it does, 9 when it never comes.
+priv fn cc_test_meet_cmd(dir: str, made: str, awaited: str) -> std.sys.Command needs { std.os.Libc } {
+    let cmd = if std.os.target() is .Windows {
+        let c = std.sys.command("${blood.drive_core.env_text("SystemRoot")}\\System32\\cmd.exe")
+        c.args = ["/d", "/c", "echo x>$made& (for /l %i in (1,1,200) do @if exist $awaited (exit 0) else ping -n 1 127.0.0.1 >nul)& exit 9"]
+        c
+    } else {
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c", "echo x > $made; for i in 1 2 3 4 5 6 7 8; do for k in 1 2 3 4 5 6 7 8 9; do [ -e $awaited ] && exit 0; sleep 0.05; done; done; exit 9"]
+        c
+    }
+    std.sys.in_dir(mut cmd, dir)
+    cmd
+}
+
+/// Whether `ready` answers true within three seconds.
+priv fn cc_test_until(ready: () -> bool) -> bool {
+    let pause = std.sync.WaitFlag.new()
+    let ok = false
+    for _step in 0u64..300u64 {
+        if ready() { ok = true; break }
+        let _ = pause.wait_timeout(10_000_000u64)
+    }
+    std.sync.WaitFlag.close(move pause)
+    ok
+}
+
+priv struct CcTestOtherBuild { base: str, sep: str, held: Vec<i32>, pool: blood.drive_core.JobPool }
+
+/// The build beside the batch under test: gives back its slots once child `first` runs and says so
+/// with `freed`, then waits for `last` and for a slot, and says so with `returned`.
+priv fn cc_test_other_build(o: CcTestOtherBuild) -> (bool, bool, bool) {
+    provide { std.os.Libc } {
+        let at = "${o.base}${o.sep}"
+        let started = cc_test_until(|| -> bool { (try std.os.lstat_bytes("${at}first")).is_ok() })
+        for fd in o.held { blood.drive_core.jobserver_release_fd(fd) }
+        std.os.mkdir("${at}freed", 448u32) ?? ()
+        let last = cc_test_until(|| -> bool { (try std.os.lstat_bytes("${at}last")).is_ok() })
+        let returned = cc_test_until(|| -> bool {
+            let .Acquired { fd } = blood.drive_core.jobserver_try_acquire_fd(o.pool) else { return false }
+            blood.drive_core.jobserver_release_fd(fd)
+            true
+        })
+        std.os.mkdir("${at}returned", 448u32) ?? ()
+        (started, last, returned)
+    }
+}
+
+test "a leased batch takes slots freed while it runs and gives back those it no longer needs" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let base = std.os.temp_dir(blood.drive_core.host_temp_dir(), "emit-cc-widen")?
+        defer { let _ = try std.os.remove_all(base) }
+        let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+        let dir = "${base}${sep}slots"
+        let prev_js = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_JOBSERVER") } ?? ""
+        let prev_slots = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_JOBSERVER_SLOTS") } ?? ""
+        defer {
+            blood.drive_core.host_setenv("BLOOD_JOBSERVER", prev_js)
+            blood.drive_core.host_setenv("BLOOD_JOBSERVER_SLOTS", prev_slots)
+        }
+        blood.drive_core.host_setenv("BLOOD_JOBSERVER", dir)
+        blood.drive_core.host_setenv("BLOOD_JOBSERVER_SLOTS", "2")
+        let pool = blood.drive_core.jobserver_open_in(dir, 2u64)
+        defer blood.drive_core.jobserver_close(pool)
+
+        // Another build holds both slots, so child 0 starts alone, and it ends only once they are
+        // free. Children 1 and 2 wait for each other, which only two at once can do. Child 3 runs
+        // last and ends only once a slot of this batch is free again.
+        let held = blood.drive_core.jobserver_acquire(pool, 2u64)
+        assert held.fds.len() == 2u64
+        let fd0 = blood.drive_core.jobserver_take_fd(mut held, 0u64)
+        let fd1 = blood.drive_core.jobserver_take_fd(mut held, 1u64)
+        let cmds: Vec<std.sys.Command> = [
+            cc_test_meet_cmd(base, "first", "freed"),
+            cc_test_meet_cmd(base, "left", "right"),
+            cc_test_meet_cmd(base, "right", "left"),
+            cc_test_meet_cmd(base, "last", "returned"),
+        ]
+        let other = CcTestOtherBuild { base: base.clone(), sep, held: [fd0, fd1], pool: pool.clone() }
+        let thread = match provide { std.sys.Threads.Live } { std.sys.Thread.spawn(move other, { move o => cc_test_other_build(o) }) } {
+            .Ok(t) => t
+            .Err(_) => return assert false
+        }
+        let outs = try { emit_run_batch_leased(cmds, 8u64)? } catch { std.sys.IoError { .. } => [] }
+        let (started, last, returned) = std.sys.Thread.join(move thread)
+        assert outs.len() == 4u64
+        assert started && outs[0].status is std.sys.Exit.Code { code: 0 }
+        assert outs[1].status is std.sys.Exit.Code { code: 0 }
+        assert outs[2].status is std.sys.Exit.Code { code: 0 }
+        assert last && returned
+        assert outs[3].status is std.sys.Exit.Code { code: 0 }
+        let all = blood.drive_core.jobserver_acquire(pool, 2u64)
+        assert all.fds.len() == 2u64
+        blood.drive_core.jobserver_release(mut all)
+    }
+}
+
 /// An in-place edit defeats both the old clang stamp and the old library key: inode,
 /// length, mtime, --version and -dumpmachine all stay the same.
 test "toolchain keys ignore touch and detect different bytes with size and mtime preserved" {
