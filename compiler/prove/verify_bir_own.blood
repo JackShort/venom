@@ -122,7 +122,7 @@ priv enum OwnPlaceKind { Read, Mutate, Write, Interior }
 @derive(Eq, Copy)
 priv enum OwnOpTag { None, DropSlot, TakeSlot, StoreWhole, StoreProjected, StrConst, StrSlice, BufDropFrom }
 
-priv struct OwnPlaceUse { place: compiler.BirPlace, kind: OwnPlaceKind, mut_idx: u32 = std.u32.MAX, arg_idx: u32 = 0, run: bool = false }
+priv struct OwnPlaceUse { place: compiler.BirPlace, kind: OwnPlaceKind, mut_idx: u32 = std.u32.MAX, arg_idx: u32 = 0, run: bool = false, inout: bool = false }
 priv struct OwnPlaces { uses: Vec<OwnPlaceUse>, at: Vec<u64>, k0: Vec<u64>, state_root: buf<u32>, whole_write: buf<u32>, proj_drop: buf<bool>, op_tag: buf<OwnOpTag>, has_buf_drop_from: bool, has_str_const: bool }
 
 @inline priv fn own_slot_place(slot: u32) -> compiler.BirPlace { compiler.BirPlace { root: slot, projections: [] } }
@@ -135,7 +135,7 @@ priv fn own_push_call_places(mut out: Vec<OwnPlaceUse>, args: Vec<compiler.BirCa
     for ai: u64 in 0..args.len() {
         if args[ai] is compiler.BirCallArg.ByPlace { place, convention } {
             let use_midx = if midx != std.u32.MAX && convention is compiler.ParamConvention.Inout && ai < muts[midx.to_u64()].args.len() { midx } else { std.u32.MAX }
-            out.push(OwnPlaceUse { place: place.clone(), kind: if convention is compiler.ParamConvention.Read { OwnPlaceKind.Read } else { OwnPlaceKind.Mutate }, mut_idx: use_midx, arg_idx: ai.to_u32() })
+            out.push(OwnPlaceUse { place: place.clone(), kind: if convention is compiler.ParamConvention.Read { OwnPlaceKind.Read } else { OwnPlaceKind.Mutate }, mut_idx: use_midx, arg_idx: ai.to_u32(), inout: convention is .Inout })
         }
     }
 }
@@ -2320,10 +2320,27 @@ priv fn own_unary_field_ty(m: compiler.BirModule, memo: compiler.AbiMemo, ty: u3
         _ => Option.None
     }
 }
-priv fn own_push_inout_target(m: compiler.BirModule, memo: compiler.AbiMemo, f: compiler.BirFunction, tb: Vec<bool>, lay: OwnLeafLayout, lt: OwnLeafTypes, place: compiler.BirPlace, mut out: Vec<OwnInoutTarget>) {
+priv fn own_push_inout_target(m: compiler.BirModule, memo: compiler.AbiMemo, f: compiler.BirFunction, tb: Vec<bool>, lay: OwnLeafLayout, lt: OwnLeafTypes, use: OwnPlaceUse, mut out: Vec<OwnInoutTarget>) {
+    let place = use.place
     if place.root.to_u64() >= f.slots.len() || !own_ty_borrows(tb, compiler.place_ty(f, place)) { return () }
     let (dlo, dhi, exact, pty) = own_place_leaves_ty(lay, lt, f, place)
     if dlo >= dhi { return () }
+    // Use the same direct-call write summary as own_use_kills. A call that changes
+    // only non-borrowing fields cannot store a new loan in an untouched sibling.
+    // An unknown step, unsplit type or whole write retains its enclosing type.
+    if exact && use.mut_idx != std.u32.MAX {
+        let may_store = for path in f.call_muts[use.mut_idx.to_u64()].args[use.arg_idx.to_u64()] {
+            let ty = pty
+            for step in path {
+                let .Field { field_idx } = step else { break }
+                if !own_ty_is_split(lay, lt, ty) || field_idx >= lt.ty_flen[ty.to_u64()].to_u64() { break }
+                let (_, _, field_ty) = own_ty_field_sub(lt, ty, 0u64, field_idx)
+                ty = field_ty
+            }
+            if ty.to_u64() >= tb.len() || own_ty_borrows(tb, ty) { break true }
+        } else { false }
+        if !may_store { return () }
+    }
     let cur_ty = pty
     let resolved = exact
     if !resolved && dhi - dlo == 1u64 {
@@ -2486,14 +2503,9 @@ priv fn own_inout_copy_reg(m: compiler.BirModule, f: compiler.BirFunction, memo:
 priv fn own_call_inout_loans(m: compiler.BirModule, f: compiler.BirFunction, memo: compiler.AbiMemo, mut cl: OwnCanLendMemo, tb: Vec<bool>, has_handle: Vec<bool>, typed: bool, lay: OwnLeafLayout, lt: OwnLeafTypes, pl: OwnPlaces, k: u64, mut arena: LoanArena, rloans: LoanTable, mut sloans: LoanTable, mut root_loans: LoanTable, regs: Vec<u32>, args: Vec<compiler.BirCallArg>) {
     if (rloans.active.len() == 0 && sloans.active.len() == 0) || tb.len() == 0 { return () }
     let targets: Vec<OwnInoutTarget> = []
-    for a in args {
-        if a is compiler.BirCallArg.ByPlace { place, convention } && convention is compiler.ParamConvention.Inout {
-            own_push_inout_target(m, memo, f, tb, lay, lt, place, mut targets)
-        }
-    }
     for pi: u64 in pl.at[k]..pl.at[k + 1] {
         let u = pl.uses[pi]
-        if u.run && u.kind is OwnPlaceKind.Mutate { own_push_inout_target(m, memo, f, tb, lay, lt, u.place, mut targets) }
+        if u.inout || (u.run && u.kind is OwnPlaceKind.Mutate) { own_push_inout_target(m, memo, f, tb, lay, lt, u, mut targets) }
     }
     if targets.len() == 0 { return () }
     let snaps: Vec<OwnInoutSnap> = []
