@@ -304,12 +304,17 @@ test "clang-23 x86-64-v3, arm64 dotprod/portable, and wasm32 codegen for dot/mad
         let a_sdot_arm = dot_compile_asm(cc, "dot_sdot_arm", "aarch64-unknown-linux-gnu", ["-O3", "-march=armv8.2-a+dotprod"], emit_fn_unit(u_sdot_arm)?)?
         assert a_sdot_arm.contains("sdot") && !a_sdot_arm.contains("[sp")
 
+        // One pairwise add for two widened halves is what LLVM 23 makes of the portable IR. An older
+        // judge, which `ir_judge_cc` takes outside GNU/Linux, widens and adds in steps.
+        let judge = ir_judge_major(cc)
+        let pairwise = judge >= IR_JUDGE_MIN_LLVM
+        if !pairwise { std.os.print("dot asm: pairwise adds (uaddlp, saddlp, extadd_pairwise) not checked, which takes clang $IR_JUDGE_MIN_LLVM; this one is $judge\n")? }
         let u_udot_arm_sw = ir_probe_unit(udot_wire("aarch64-unknown-linux-gnu", 0x8c13u64), [])?; u_udot_arm_sw.simd_isa = SimdIsa.Neon
         let a_udot_arm_sw = dot_compile_asm(cc, "dot_udot_arm_sw", "aarch64-unknown-linux-gnu", ["-O3", "-march=armv8-a"], emit_fn_unit(u_udot_arm_sw)?)?
-        assert a_udot_arm_sw.contains("umull") && a_udot_arm_sw.contains("uaddlp") && !a_udot_arm_sw.contains("udot") && !a_udot_arm_sw.contains("[sp")
+        assert a_udot_arm_sw.contains("umull") && (a_udot_arm_sw.contains("uaddlp") || !pairwise) && !a_udot_arm_sw.contains("udot") && !a_udot_arm_sw.contains("[sp")
         let u_sdot_arm_sw = ir_probe_unit(sdot_wire("aarch64-unknown-linux-gnu", 0x8c14u64), [])?; u_sdot_arm_sw.simd_isa = SimdIsa.Neon
         let a_sdot_arm_sw = dot_compile_asm(cc, "dot_sdot_arm_sw", "aarch64-unknown-linux-gnu", ["-O3", "-march=armv8-a"], emit_fn_unit(u_sdot_arm_sw)?)?
-        assert a_sdot_arm_sw.contains("smull") && a_sdot_arm_sw.contains("saddlp") && !a_sdot_arm_sw.contains("sdot") && !a_sdot_arm_sw.contains("[sp")
+        assert a_sdot_arm_sw.contains("smull") && (a_sdot_arm_sw.contains("saddlp") || !pairwise) && !a_sdot_arm_sw.contains("sdot") && !a_sdot_arm_sw.contains("[sp")
         let u_madd_arm = ir_probe_unit(madd_wire(4u32, "aarch64-unknown-linux-gnu", 0x8c15u64), [])?; u_madd_arm.simd_isa = SimdIsa.Neon
         let a_madd_arm = dot_compile_asm(cc, "dot_madd_arm", "aarch64-unknown-linux-gnu", ["-O3", "-march=armv8-a"], emit_fn_unit(u_madd_arm)?)?
         assert a_madd_arm.contains("smull") && a_madd_arm.contains("addp") && !a_madd_arm.contains("[sp")
@@ -331,10 +336,10 @@ test "clang-23 x86-64-v3, arm64 dotprod/portable, and wasm32 codegen for dot/mad
 
         let u_udot_w = ir_probe_unit(udot_wire("wasm32-unknown-unknown", 0x8c21u64), [])?; u_udot_w.simd_isa = SimdIsa.WasmSimd128
         let a_udot_w = dot_compile_asm(cc, "dot_udot_wasm", "wasm32-unknown-unknown", ["-O3", "-msimd128"], emit_fn_unit(u_udot_w)?)?
-        assert a_udot_w.contains("extmul_low_i8x16_u") && a_udot_w.contains("extadd_pairwise_i16x8_u")
+        assert a_udot_w.contains("extmul_low_i8x16_u") && (a_udot_w.contains("extadd_pairwise_i16x8_u") || !pairwise)
         let u_sdot_w = ir_probe_unit(sdot_wire("wasm32-unknown-unknown", 0x8c22u64), [])?; u_sdot_w.simd_isa = SimdIsa.WasmSimd128
         let a_sdot_w = dot_compile_asm(cc, "dot_sdot_wasm", "wasm32-unknown-unknown", ["-O3", "-msimd128"], emit_fn_unit(u_sdot_w)?)?
-        assert a_sdot_w.contains("extmul_low_i8x16_s") && a_sdot_w.contains("extadd_pairwise_i16x8_s")
+        assert a_sdot_w.contains("extmul_low_i8x16_s") && (a_sdot_w.contains("extadd_pairwise_i16x8_s") || !pairwise)
         let u_madd_w = ir_probe_unit(madd_wire(4u32, "wasm32-unknown-unknown", 0x8c23u64), [])?; u_madd_w.simd_isa = SimdIsa.WasmSimd128
         let a_madd_w = dot_compile_asm(cc, "dot_madd_wasm", "wasm32-unknown-unknown", ["-O3", "-msimd128"], emit_fn_unit(u_madd_w)?)?
         assert a_madd_w.contains("i32x4.dot_i16x8_s")
