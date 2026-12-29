@@ -1,0 +1,224 @@
+/// End-to-end coverage for `??` and `?` on an option read through a view that a local struct, tuple or
+/// list holds, where the local is used again after it. The payload is taken out in a later block than
+/// the read, so it is a copy, and the text and lists in it have to come out whole and be freed once:
+/// checked in the VM, in dev and release programs, and in dev and release wasm32 cdylibs.
+namespace blood.drive
+
+/// `wrong()` is `0`, or the number of the first shape whose answer is wrong.
+priv const OPENED_FIXTURE: str = """
+namespace opened
+
+struct Part { a: str, b: Vec<u32> }
+struct Look {
+    clip: Option<str>
+    list: Option<Vec<u32>>
+    part: Option<Part>
+    deep: Option<Option<str>>
+    kept: Option<view str>
+    num: Option<u32>
+    name: str
+    n: u32
+}
+struct Seen { at: u32, look: view Look }
+struct Owner { tag: str, look: view Look }
+struct Outer { seen: Seen, more: u32 }
+
+fn look(text: str) -> Look {
+    Look {
+        clip: .Some("$$text!"), list: .Some([1u32, 2u32]), part: .Some(Part { a: "$$text?", b: [3u32] }),
+        deep: .Some(.Some("$$text.")), kept: .None, num: .Some(4u32), name: text.clone(), n: 2u32,
+    }
+}
+fn bare() -> Look { Look { clip: .None, list: .None, part: .None, deep: .None, kept: .None, num: .None, name: "bare", n: 0u32 } }
+fn other(n: u32) -> str { "other$$n" }
+fn same(a: str, b: str) -> bool { a == b }
+fn seen(l: Look, yes: bool) -> Option<Seen> from { l } { if yes { .Some(Seen { at: 1u32, look: l }) } else { .None } }
+
+/// The fallback a literal, a local, a call and a field, taken and not.
+fn text(l: Look) -> str {
+    let s = Seen { at: 1u32, look: l }
+    let mine = "mine"
+    let out = ""
+    out.push(s.look.clip ?? "none")
+    out.push(s.look.clip ?? mine)
+    out.push(s.look.clip ?? other(s.look.n))
+    out.push(s.look.clip ?? s.look.name)
+    out.push(s.look.kept ?? "kept")
+    out
+}
+
+/// Each kind of payload, with the struct read again after it.
+fn kinds(l: Look) -> u64 {
+    let s = Seen { at: 1u32, look: l }
+    let list = s.look.list ?? []
+    let part = s.look.part ?? Part { a: "", b: [] }
+    let num = s.look.num ?? 9u32
+    let sum = list.len() * 1000u64 + part.b.len() * 100u64 + part.a.len() * 10u64 + num.to_u64()
+    for x in s.look.list ?? [] { sum += x.to_u64() * 10000u64 }
+    sum + s.look.n.to_u64() * 100000u64
+}
+
+fn nested(l: Look) -> str {
+    let s = Seen { at: 1u32, look: l }
+    let a = (s.look.deep ?? .None) ?? "flat"
+    let b = s.look.clip ?? s.look.clip ?? "chain"
+    if s.look.n == 2u32 { "$$a$$b" } else { "-$$a$$b" }
+}
+
+/// The struct comes out of an option by each pattern form.
+fn patterns(l: Look) -> str {
+    let out = ""
+    let .Some(s) = seen(l, true) else { return "no" }
+    out.push(s.look.clip ?? "a")
+    if s.look.n == 2u32 { out.push("+") }
+    if seen(l, true) is .Some(s) { out.push(s.look.clip ?? "b"); out.push(s.look.name) }
+    match seen(l, true) {
+        .Some(s) => { out.push(s.look.clip ?? "c"); out.push(s.look.name) }
+        .None => out.push("no")
+    }
+    let i = 0u32
+    while seen(l, i < 2u32) is .Some(s) { out.push(s.look.clip ?? "d"); i += s.look.n / 2u32 + s.at - s.at + 1u32 }
+    out
+}
+
+fn try_len(l: Look) -> Option<u64> {
+    let s = Seen { at: 1u32, look: l }
+    let n = (s.look.clip?).len()
+    if s.look.n > 0u32 { .Some(n) } else { .None }
+}
+
+/// A view of the value stays good while the struct is read, written and gone.
+fn held(l: Look, m: Look) -> str {
+    let s = Seen { at: 1u32, look: l }
+    let first: view str = s.look.clip ?? ""
+    let out = ""
+    for i in 0u32..3u32 {
+        let c: view str = s.look.clip ?? "none"
+        s = Seen { at: i, look: m }
+        out.push(c)
+    }
+    out.push(first)
+    out.push(s.look.name)
+    let last: view str = { let t = Owner { tag: other(7u32), look: l }; let c = t.look.clip ?? ""; if t.tag.len() == 6u64 { out.push(c) }; t.look.name }
+    out.push(last)
+    out
+}
+
+fn inside(l: Look) -> str {
+    let o = Outer { seen: Seen { at: 1u32, look: l }, more: 3u32 }
+    let t = (Seen { at: 1u32, look: l }, 4u32)
+    let out = ""
+    out.push(o.seen.look.clip ?? "a")
+    out.push(t.0.look.clip ?? "b")
+    out.push({ o.seen.look.clip } ?? "c")
+    if o.more == 3u32 && t.1 == 4u32 && same(o.seen.look.name, t.0.look.name) { out.push(o.seen.look.name) }
+    out
+}
+
+/// An element of a local list, which the list changes after.
+fn elements() -> str {
+    let v: Vec<Option<str>> = [.Some(other(1u32)), .None]
+    let looks: Vec<Look> = [look("x"), bare()]
+    let out = ""
+    for i in 0u64..2u64 {
+        out.push(v[i] ?? "none")
+        let d = (looks[i].clip ?? looks[i].name).clone()
+        v[i] = .Some("new")
+        looks[i].clip = .None
+        out.push(d)
+    }
+    out.push(v[0u64] ?? "gone")
+    out.push(looks[0u64].clip ?? "gone")
+    out
+}
+
+fn owned(l: Look) -> str {
+    let s = Seen { at: 1u32, look: l }
+    let c = (s.look.clip ?? "").clone()
+    c.push("-$${s.look.n}-")
+    c.push(s.look.clip ?? "")
+    c
+}
+
+struct Slot<T> { v: Option<T> }
+struct Ref<T> { slot: view Slot<T>, n: u64 }
+fn either<T: std.Clone>(slot: Slot<T>, d: T) -> T {
+    let r = Ref<T> { slot, n: 100u64 }
+    let x = (r.slot.v ?? d).clone()
+    if r.slot.v is .Some(_) { x } else { d.clone() }
+}
+
+/// `t` is a text kept inside its value, or one on the heap.
+fn answers(t: str) -> u8 {
+    let l = look(t)
+    let b = bare()
+    if text(l) != "$$t!$$t!$$t!$$t!kept" || text(b) != "nonemineother0barekept" { return 1u8 }
+    if kinds(l) != 232114u64 + t.len() * 10u64 || kinds(b) != 9u64 { return 2u8 }
+    if nested(l) != "$$t.$$t!" || nested(b) != "-flatchain" { return 3u8 }
+    if patterns(l) != "$$t!+$$t!$$t$$t!$$t$$t!" { return 4u8 }
+    if (try_len(l) ?? 0u64) != t.len() + 1u64 || try_len(b) is .Some(_) { return 5u8 }
+    if held(l, b) != "$$t!nonenone$$t!bare$$t!$$t" { return 6u8 }
+    if inside(l) != "$$t!$$t!$$t!$$t" || inside(b) != "abcbare" { return 7u8 }
+    if elements() != "other1x!nonebarenewgone" { return 8u8 }
+    if owned(l) != "$$t!-2-$$t!" || owned(b) != "-0-" { return 9u8 }
+    if either<str>(Slot<str> { v: .Some(t.clone()) }, "") != t { return 10u8 }
+    if either<Vec<u32>>(Slot<Vec<u32>> { v: .None }, [1u32]).len() != 1u64 { return 11u8 }
+    if !same(l.clip ?? "", "$$t!") || !same(l.name, t) { return 12u8 }
+    0u8
+}
+
+fn wrong() -> u8 {
+    let short = answers("ab")
+    if short != 0u8 { return short }
+    answers("a text too long to be kept inside its own value")
+}
+
+@export("opened_main")
+pub fn main() -> u8 { wrong() }
+
+test "each shape gives its answer" { assert wrong() == 0u8 }
+"""
+
+test "e2e: a payload opened out of a view in a struct is good while the struct is read again in the VM and in dev and release programs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-opened")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+
+        let (root, db, std_lib, std_id) = sc_stage(dir, "opened", OPENED_FIXTURE)?
+        tgt_test_with_std(db, root, "main.blood", .Vm, 1, mut std_lib, std_id)?
+        for dev in [true, false] {
+            let out = "$dir/out/opened-$dev"
+            sc_build(mut std_lib, std_id, db, root, .Build { entry: "opened.main", out: out.clone(), dev })?
+            let ran = std.sys.Process.run_status(std.sys.command(out))?
+            assert ran.status is .Code { code: 0 }
+        }
+    }
+}
+
+test "e2e: a payload opened out of a view in a struct is good while the struct is read again in dev and release wasm32 cdylibs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        if !bp_have_wasm_ld() { std.test.skip("requires wasm-ld"); return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-opened-wasm")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+
+        let (root, db, std_lib, std_id) = sc_stage(dir, "opened", OPENED_FIXTURE)?
+        let outs: Vec<str> = []
+        for dev in [true, false] {
+            let out = "$dir/opened-$dev.wasm"
+            sc_build(mut std_lib, std_id, db, root, .Build { entry: "opened", out: out.clone(), target: "wasm32-unknown-unknown", kind: .CDylib, dev })?
+            assert bp_wasm_magic(std.sys.Fs.read(out)?.view_of())
+            outs.push(out)
+        }
+        if bt_js_runtime() is .Some(js) {
+            let script = "const fs = require('node:fs'); for (const path of process.argv.slice(-2)) { const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(path)), {}).exports; if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors(); const wrong = e.opened_main(); if (wrong !== 0) process.exit(wrong); }"
+            let ran = std.sys.Process.run_status(std.sys.argv_command([js, "-e", script, outs[0].clone(), outs[1].clone()]))?
+            assert ran.status is .Code { code: 0 }
+        } else { bt_skip_no_js(dir) }
+    }
+}

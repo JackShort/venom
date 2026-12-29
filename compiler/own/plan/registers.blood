@@ -201,8 +201,9 @@ priv fn plan_reg_stored_owned(g: blood.cfg.Cfg, mode: ModeResult, acts: PlanActs
 }
 
 /// Classify temps defined by text literals, `Op.Read`, `StrSlice`, and `BufGet` as `Static` or `Borrowed`.
+/// A read a later projection still takes a counted part out of (`plan_extracting_temps`) is a copy.
 priv fn plan_reg_temp_own(ctx: PlanRegCtx, env: blood.cfg.WriteEnv, ret_temps: Vec<bool>, stored_owned: Vec<bool>, local_loans: Vec<u32>, mut loan_idx: PlanLoanIndex, mut p: blood.cfg.Plan, mut memo: compiler.AbiMemo, mut layout: blood.cfg.TempLayout) fails { blood.Unsupported } {
-    let extracting: Vec<bool> = []
+    let extracting = plan_extracting_temps(ctx.g, env, mut memo)?
     let used: Vec<bool> = []
     let str_idx = PlanStrViewIndex {}
     for i in 0..ctx.g.ops.rows.len() {
@@ -215,19 +216,19 @@ priv fn plan_reg_temp_own(ctx: PlanRegCtx, env: blood.cfg.WriteEnv, ret_temps: V
                 if layout.kinds[di].storage is blood.cfg.TempStorage.Counted {
                     if p.release.rows[si] is blood.Release.Read {
                         // A slot read borrows; so does a staged read through a computed thin shared
-                        // view or read-only slice (unless projected into an owned register), and any
-                        // unused staged read through a thin shared view or slice (e.g. a non-last call
-                        // arg reservation, dead at its def so it can never outlive a lender).
-                        let source_ok = if !plan_computed_id(ctx.g, env, pid) { true }
+                        // view or read-only slice, and any unused staged read through a thin shared
+                        // view or slice (e.g. a non-last call arg reservation, dead at its def so it
+                        // can never outlive a lender).
+                        let from_slot = !plan_computed_id(ctx.g, env, pid)
+                        let source_ok = if from_slot { true }
                             else if plan_staged_shared_view_deref(ctx.g, env, i, pid, ctx.lent_views, mut memo) || plan_staged_slice_elem(ctx.g, env, i, pid, ctx.lent_views, mut memo) {
-                                if extracting.len() == 0 { extracting = plan_extracting_temps(ctx.g, env, mut memo)? }
-                                di < extracting.len() && !extracting[di]
+                                !extracting[di]
                             } else if plan_staged_borrow_shape(ctx.g, env, i, pid, mut memo) is Option.Some {
                                 if used.len() == 0 { used = plan_used_temps(ctx.g) }
                                 di < used.len() && !used[di]
                             } else { false }
                         if source_ok {
-                            if !ctx.view_return && ret_temps[di] { plan_set_release(mut p, site, blood.Release.Copy)? }
+                            if (!ctx.view_return && ret_temps[di]) || (from_slot && extracting[di]) { plan_set_release(mut p, site, blood.Release.Copy)? }
                             else { layout.kinds[di].own = blood.cfg.TempOwn.Borrowed { loan: plan_use_loan(ctx.g, ctx.flow, Option.Some(dst), site, mut loan_idx, mut p) } }
                         }
                     }
@@ -268,7 +269,7 @@ priv fn plan_reg_temp_own(ctx: PlanRegCtx, env: blood.cfg.WriteEnv, ret_temps: V
                         .Some => false
                     }
                 }
-                if un_staged && args.len() == 2 && !ret_temps[di] && !stored_owned[di] {
+                if un_staged && args.len() == 2 && !ret_temps[di] && !stored_owned[di] && !extracting[di] {
                     if layout.kinds[di].storage is blood.cfg.TempStorage.Counted {
                         if args[0] is blood.cfg.Arg.Site { site } {
                             if args[1] is blood.cfg.Arg.Temp {
@@ -420,8 +421,9 @@ priv fn plan_reg_mark_consumes(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, mut p:
 /// defined by a slot read (`Read` release under a loan; a staged read through a computed thin
 /// shared view `lent_views` admits counts as one, `plan_staged_shared_view_deref`), a slice of
 /// lent or static text read only by views, or a borrowed `BufGet` read: the verifier's
-/// `BorrowedDef` forms. Results of calls, constants, enum payloads and built structs stay owned
-/// (AGY #2), and an unused read keeps its kind when it is elided.
+/// `BorrowedDef` forms. A read that a projection in another op takes an owned part out of
+/// (`plan_extracting_temps`) is a copy. Results of calls, constants, enum payloads and built
+/// structs stay owned (AGY #2), and an unused read keeps its kind when it is elided.
 priv fn plan_registers(ctx: PlanRegCtx, acts: PlanActs, mut env: blood.cfg.WriteEnv, mut p: blood.cfg.Plan, mut memo: compiler.AbiMemo, ret_temps: Vec<bool>, local_loans: Vec<u32>) fails { blood.Unsupported } {
     plan_unused_reads(ctx.g, p, mut env, mut memo)
     let stored_owned = plan_reg_stored_owned(ctx.g, ctx.mode, acts, env, p)

@@ -602,7 +602,9 @@ priv fn check_local_has_view_loan(g: blood.cfg.Cfg, loans: LoanTable, local: blo
 /// across `Op.Read`, `BufGet`, and `StrSlice` in a single forward pass matching `plan_registers`.
 /// Bit 1 under-approximates `plan_registers` strictly: a bit set where the planner keeps an owned
 /// register would skip that register's drop checks, so a computed-temp read sets it only where
-/// `check_staged_view_read` proves the planner borrows it.
+/// `check_staged_view_read` proves the planner borrows it. A slot read or `BufGet` the planner copies
+/// because a projection takes an owned part out of it (`plan_extracting_temps`) keeps the bit, and
+/// `plan_refuse_outlived_copies` refuses a view that outlives that copy.
 priv fn check_temp_kinds(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult, loans: LoanTable, oracle: CalleeOracle, mut m: TypeMemo) -> Vec<u8> {
     let nt = g.temps.rows.len()
     let kinds = Vec.filled(nt, 0u8)

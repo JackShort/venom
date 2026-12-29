@@ -213,6 +213,35 @@ test "plan copies: a copy whose views end first, or that hands on what it only h
     for (form, want, src) in forms { assert "$form: ${copies_plan(src)?}" == "$form: $want" }
 }
 
+test "plan copies: a payload `??` opens out of a struct that is read again is a copy both verifiers pass" {
+    let pre = """
+struct Look { clip: std.Option<str>, xs: std.Option<std.Vec<u64>>, named: std.Option<Named>, num: std.Option<u64>, n: u64 }
+struct Seen { at: u64, look: view Look }
+struct Outer { seen: Seen, more: u64 }
+fn size(s: str) -> u64 { std.text.len(s) }
+fn seen(l: view Look, yes: bool) -> std.Option<Seen> from { l } { if yes { .Some { value: Seen { at: 1u64, look: l } } } else { .None } }
+"""
+    let s = "let s = Seen { at: 1u64, look: l };"
+    let forms: Vec<(str, str, str)> = [
+        ("text", "copied", "fn t(l: view Look) -> u64 { $s size(s.look.clip ?? \"\") + s.look.n }"),
+        ("list", "copied", "fn t(l: view Look) -> u64 { $s let xs = s.look.xs ?? std.Vec.new<u64>(); std.Vec.len<u64>(xs) + s.look.n }"),
+        ("struct", "copied", "fn t(l: view Look, d: Named) -> u64 { $s let v = s.look.named ?? d; size(v.name) + s.look.n }"),
+        ("a view of it", "copied", "fn t(l: view Look) -> u64 { $s let c: view str = s.look.clip ?? \"\"; let n = s.look.n; std.text.len(c) + n }"),
+        ("a chain", "copied", "fn t(l: view Look, d: Look) -> u64 { $s size(s.look.clip ?? d.clip ?? \"\") + s.look.n }"),
+        ("struct in a struct", "copied", "fn t(l: view Look) -> u64 { let o = Outer { seen: Seen { at: 1u64, look: l }, more: 2u64 }; size(o.seen.look.clip ?? \"\") + o.seen.look.n }"),
+        ("struct out of an option", "copied", "fn t(l: view Look) -> u64 { let std.Option.Some { value: s } = seen(l, true) else { return 0u64 }; size(s.look.clip ?? \"\") + s.look.n }"),
+        ("struct stored again", "copied", "fn t(l: view Look, m: view Look) -> u64 { $s let n = size(s.look.clip ?? \"\"); s = Seen { at: 2u64, look: m }; n + s.look.n }"),
+        ("in a loop", "copied", "fn t(l: view Look) -> u64 { $s let n = 0u64; while n < 9u64 { n = n + size(s.look.clip ?? \"\") + s.look.n }; n }"),
+        ("element of a local list", "copied", "fn t(l: view Look) -> u64 { let xs = std.Vec.new<std.Option<str>>(); std.Vec.push<std.Option<str>>(mut xs, .None); size(std.buf_get<std.Option<str>>(xs.items, 0u64) ?? \"\") + std.Vec.len<std.Option<str>>(xs) }"),
+        ("a number", "in place", "fn t(l: view Look) -> u64 { $s (s.look.num ?? 3u64) + s.look.n }"),
+        ("a view local", "copied", "fn t(l: view Look) -> u64 { let s: view Look = l; size(s.clip ?? \"\") + s.n }"),
+        ("a parameter", "copied", "fn t(s: Seen) -> u64 { size(s.look.clip ?? \"\") + s.look.n }"),
+        ("a match", "in place", "fn t(l: view Look) -> u64 { $s let n = match s.look.clip { .Some { value: c } => size(c), .None => 0u64 }; n + s.look.n }"),
+        ("kept past the body", "refused", "fn t(l: view Look, mut k: KeptS) -> u64 { $s k.s = s.look.clip ?? \"\"; s.look.n }"),
+    ]
+    for (form, want, src) in forms { assert "$form: ${copies_plan("${pre}${src}")?}" == "$form: $want" }
+}
+
 /// Block 0 stores parameter 0's view in local 1 and reads it back whole; block 1 reads a field
 /// through what was read. With `again`, block 1 then stores local 1 a second time. Returns whether
 /// the field is read through local 1 itself, and how many drops the plan keeps.

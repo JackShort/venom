@@ -147,11 +147,21 @@ priv fn plan_staged_slice_elem(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_idx
     ti < lent.len() && lent[ti]
 }
 
-/// Temps an unstaged `Read` or `Bind` projects (`t.f`, no `Deref` or `Element`) where some
-/// step's value may be counted. That projection lowers to `ExtractField`/`ExtractEnumField` into
-/// an owned register, which a borrowed temp may never hand out (`own_extracts_lent_owner`), so a
-/// staged view read into such a temp keeps its copy. A chain of more than one step counts, since
-/// its inner registers are laid out owned (`lower_proj_steps`).
+/// Whether projecting `steps` out of a register of BIR type `start` defines a counted register, at
+/// the end or on the way (`lower_proj_steps`). A step that is no field counts.
+priv fn plan_steps_counted(env: blood.cfg.WriteEnv, start: u32, steps: Vec<blood.cfg.Step>, mut memo: compiler.AbiMemo) -> bool {
+    let ty = start
+    for step in steps {
+        ty = blood.cfg.lower_step_bir_ty(env.module, ty, step) ?? return true
+        if compiler.owns_buf(env.module, ty, mut memo) { return true }
+    }
+    false
+}
+
+/// Temps an unstaged `Read` or `Bind` projects (`t.f`, no `Deref` or `Element`) through a counted
+/// value. That projection lowers to `ExtractField`/`ExtractEnumField` into an owned register, which
+/// a borrowed temp may never hand out (`own_extracts_lent_owner`), so a read into such a temp takes
+/// a copy. Most are gone by now: `plan_borrowed_binds` made the projection read the slot itself.
 priv fn plan_extracting_temps(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, mut memo: compiler.AbiMemo) -> Vec<bool> fails { blood.Unsupported } {
     let out = Vec.filled(g.temps.rows.len(), false)
     for i in 0..g.ops.rows.len() {
@@ -163,8 +173,8 @@ priv fn plan_extracting_temps(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, mut mem
         let place = g.place_view(g.use_site(site).place)
         let blood.cfg.Root.Temp { temp } = place.root else { continue }
         let ti = blood.Ordinal.index(temp)
-        if ti >= out.len() || place.steps.len() == 0 || !blood.cfg.cfg_defines(env, temp) { continue }
-        if place.steps.len() > 1 || blood.cfg.lower_storage(env, place.ty, mut memo)? is blood.cfg.TempStorage.Counted { out[ti] = true }
+        if ti >= out.len() || out[ti] || place.steps.len() == 0 || !blood.cfg.cfg_defines(env, temp) { continue }
+        out[ti] = plan_steps_counted(env, blood.cfg.lower_type(env, g.temp_ty(temp))?, place.steps, mut memo)
     }
     out
 }

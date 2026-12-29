@@ -627,6 +627,22 @@ test "plan_extracting_temps marks a temp an unstaged projection hands a counted 
     assert whole.len() == 3 && !whole[0] && !whole[1] && !whole[2]
 }
 
+test "plan_steps_counted follows each step's type: a number behind numbers only is never an owned part" {
+    let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
+    let env = pt_view_env(g)
+    env.module.types.push(compiler.BirTypeNode.Tuple { items: [0u32, 0u32] })
+    env.module.types.push(compiler.BirTypeNode.Tuple { items: [1u32, 0u32] })
+    env.module.types.push(compiler.BirTypeNode.Tuple { items: [12u32, 13u32] })
+    let first = blood.cfg.Step.Field { index: 0 }
+    let second = blood.cfg.Step.Field { index: 1 }
+    let memo = compiler.abi_memo(env.module)
+    assert !plan_steps_counted(env, 14u32, [first, second], mut memo)
+    assert plan_steps_counted(env, 14u32, [second, first], mut memo)
+    // The register for the pair of text and number is owned, though only its number is wanted.
+    assert plan_steps_counted(env, 14u32, [second, second], mut memo)
+    assert plan_steps_counted(env, 14u32, [blood.cfg.Step.Deref], mut memo)
+}
+
 /// Whether `access` reads through a `Deref`.
 priv fn pt_mem_derefs(access: compiler.BirMem) -> bool {
     match access {
