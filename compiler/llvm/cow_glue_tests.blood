@@ -196,3 +196,110 @@ test "std.Cow.new stores the count of one and hands out the payload's address" {
         bf_clang_o3(cc, "cow_new_cell", target, ir)?
     }
 }
+
+priv fn cow_prim_probe_ir(target: str, is_cow: bool, kind: u8) -> str fails { BodyGap, Malformed } {
+    // Types: 0: Unit, 1: u64, 2: buf<u64>, 3: Cow<u64>|Box<u64>, 4: view u64, 5: [u64], 6: bool
+    let m = empty_module()
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        ty_buf(1),
+        BirTypeNode.Struct { def: 1 },
+        BirTypeNode.View { elem: 1 },
+        BirTypeNode.Slice { elem: 1 },
+        BirTypeNode.Bool,
+    ]
+    m.refs = [tcallee(0xB220 + kind.to_u64()), tlayout(0xB229)]
+    let rng = if is_cow { STD_COW_FIELD_RANGE } else { STD_BOX_FIELD_RANGE }
+    m.structs = [BirStructDef {
+        def: 1, fields: [BirField { name: "slot", ty: 2, private: true }],
+        field_ranges: [.Some(rng)],
+    }]
+    m.struct_order = [1]
+    let slot_place = BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 2 }] }
+    let f = match kind {
+        // 0: View -> view u64
+        0u8 => ir_probe_fn(0, [BirParam { name: "c", slot: 0, ty: 3, convention: .Read }],
+            [BirSlot { id: 0, name: "c", ty: 3, kind: .ParamBorrow }], 4, [1, 4], [
+                ir_probe_const(0, .Scalar { scalar: .U64, bits: 0u64 }),
+                ir_probe_inst(.LendPlace { dst: 1, place: BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 2 }, .Index { index: 0, elem_ty: 1, bounds: .Checked }] } }),
+            ], 1)
+        // 1: ViewOf -> [u64]
+        1u8 => ir_probe_fn(0, [BirParam { name: "c", slot: 0, ty: 3, convention: .Read }],
+            [BirSlot { id: 0, name: "c", ty: 3, kind: .ParamBorrow }], 5, [1, 1, 5], [
+                ir_probe_const(0, .Scalar { scalar: .U64, bits: 0u64 }),
+                ir_probe_inst(.BufLen { dst: 1, source: .Place(slot_place.clone()) }),
+                ir_probe_inst(.BufSlice { dst: 2, elem_ty: 1, place: slot_place, start: 0, end: 1, writable: false, bounds: .Checked }),
+            ], 2)
+        // 2: ViewOfMut (raw_mut) -> [u64]
+        2u8 => ir_probe_fn(0, [BirParam { name: "c", slot: 0, ty: 3, convention: .Inout }],
+            [BirSlot { id: 0, name: "c", ty: 3, kind: .ParamInout }], 5, [1, 1, 5], [
+                ir_probe_const(0, .Scalar { scalar: .U64, bits: 0u64 }),
+                ir_probe_inst(.BufLen { dst: 1, source: .Place(slot_place.clone()) }),
+                ir_probe_inst(.BufSlice { dst: 2, elem_ty: 1, place: slot_place, start: 0, end: 1, writable: true, bounds: .Checked }),
+            ], 2)
+        // 3: Get -> u64
+        3u8 => ir_probe_fn(0, [BirParam { name: "c", slot: 0, ty: 3, convention: .Read }],
+            [BirSlot { id: 0, name: "c", ty: 3, kind: .ParamBorrow }], 1, [1, 1], [
+                ir_probe_const(0, .Scalar { scalar: .U64, bits: 0u64 }),
+                ir_probe_inst(.BufGet { dst: 1, source: .Place(slot_place), index: 0, bounds: .Checked, take: false }),
+            ], 1)
+        // 4: IsEmpty -> bool
+        _ => ir_probe_fn(0, [BirParam { name: "c", slot: 0, ty: 3, convention: .Read }],
+            [BirSlot { id: 0, name: "c", ty: 3, kind: .ParamBorrow }], 6, [1, 1, 6], [
+                ir_probe_inst(.BufLen { dst: 0, source: .Place(slot_place) }),
+                ir_probe_const(1, .Scalar { scalar: .U64, bits: 0u64 }),
+                ir_probe_inst(.Binary { dst: 2, operand_ty: 1, op: .Eq, lhs: 0, rhs: 1 }),
+            ], 2)
+    }
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let w = BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: .None }
+    emit_fn_unit(ir_probe_unit(w, [])?)?
+}
+
+test "std.Cow primitives omit Box taken-bit checks and return constant slice length 1 across targets" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for (target, ity) in [
+            ("x86_64-unknown-linux-gnu", "i64"),
+            ("aarch64-apple-darwin", "i64"),
+            ("wasm32-unknown-unknown", "i32"),
+        ] {
+            // View: Cow emits straight inttoptr with zero trap; Box keeps bit-0 check + bx_trap.
+            let cow_view = cow_prim_probe_ir(target, true, 0u8)?
+            let box_view = cow_prim_probe_ir(target, false, 0u8)?
+            assert cow_view.contains("%bx_cell = inttoptr ${ity} %bx_raw to ptr")
+            assert !cow_view.contains("bx_trap") && !cow_view.contains("and ${ity} %bx_raw, 1")
+            assert box_view.contains("and ${ity} %bx_raw, 1") && box_view.contains("bx_trap")
+
+            // ViewOf / ViewOfMut: Cow emits constant i64 1 slice length with no bit-0 mask or xor.
+            for k in [1u8, 2u8] {
+                let cow_sl = cow_prim_probe_ir(target, true, k)?
+                let box_sl = cow_prim_probe_ir(target, false, k)?
+                assert cow_sl.contains("%bx_ptr = inttoptr ${ity} %bx_raw to ptr")
+                assert cow_sl.contains("%bx_s1 = insertvalue { ptr, i64 } %bx_s0, i64 1, 1")
+                assert !cow_sl.contains("and ${ity} %bx_raw") && !cow_sl.contains("xor i64")
+                assert box_sl.contains("and ${ity} %bx_raw, 1") && box_sl.contains("xor i64")
+            }
+
+            // Get: Cow omits bx_trap; Box keeps bx_trap.
+            let cow_get = cow_prim_probe_ir(target, true, 3u8)?
+            let box_get = cow_prim_probe_ir(target, false, 3u8)?
+            assert cow_get.contains("%bx_cell = inttoptr ${ity} %bx_raw to ptr")
+            assert !cow_get.contains("bx_trap") && !cow_get.contains("and ${ity} %bx_raw, 1")
+            assert box_get.contains("and ${ity} %bx_raw, 1") && box_get.contains("bx_trap")
+
+            // IsEmpty: Cow folds straight to `ret i1 false`; Box checks bit 0.
+            let cow_emp = cow_prim_probe_ir(target, true, 4u8)?
+            let box_emp = cow_prim_probe_ir(target, false, 4u8)?
+            assert cow_emp.contains("ret i1 false") && !cow_emp.contains("%bx_raw")
+            assert box_emp.contains("and ${ity} %bx_raw, 1")
+
+            if target != "aarch64-apple-darwin" {
+                bf_clang_o3(cc, "cow_view_${ity}", target, cow_view)?
+                bf_clang_o3(cc, "cow_get_${ity}", target, cow_get)?
+            }
+        }
+    }
+}

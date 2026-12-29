@@ -79,7 +79,7 @@ pub fn std.Cow.edit<T: std.Clone + std.Portable + std.Shareable>(mut c: std.Cow<
 }
 
 /// Gives `c` a copy of its own.
-@inline(never)
+@cold
 priv fn cow_part<T: std.Clone + std.Portable + std.Shareable>(mut c: std.Cow<T>) {
     let own = std.Cow.new(c.get())
     c = move own

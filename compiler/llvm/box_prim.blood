@@ -287,30 +287,47 @@ pub fn emit_std_box_primitive(mut e: Emit, mut run: FnEmit, m: BirModule, prim: 
                 }
             }
         }
-        StdBoxPrimitive.IsEmpty { .. } => {
-            e.out.push("  %bx_raw = load "); e.out.push(ity); e.out.push(", ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
-            e.out.push("  %bx_tk = and "); e.out.push(ity); e.out.push(" %bx_raw, 1"); push_inst_end(mut e.out, fe)
-            e.out.push("  %bx_emp = icmp ne "); e.out.push(ity); e.out.push(" %bx_tk, 0"); push_inst_end(mut e.out, fe)
-            inst_push(mut e.out, fe, "  ret i1 %bx_emp")
-        }
-        StdBoxPrimitive.ViewOf { .. } | StdBoxPrimitive.ViewOfMut { .. } => {
-            e.out.push("  %bx_raw = load "); e.out.push(ity); e.out.push(", ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
-            e.out.push("  %bx_tk = and "); e.out.push(ity); e.out.push(" %bx_raw, 1"); push_inst_end(mut e.out, fe)
-            e.out.push("  %bx_cln = and "); e.out.push(ity); e.out.push(" %bx_raw, -2"); push_inst_end(mut e.out, fe)
-            if is_b32 {
-                inst_push(mut e.out, fe, "  %bx_tk64 = zext i32 %bx_tk to i64")
+        StdBoxPrimitive.IsEmpty { box_ty, .. } => {
+            if memo_is_std_cow(m, e.memo.abi, box_ty) {
+                // `std.Cow<T>` has no `take`/`into_inner`, so a live handle is never empty.
+                inst_push(mut e.out, fe, "  ret i1 false")
             } else {
-                inst_push(mut e.out, fe, "  %bx_tk64 = add i64 %bx_tk, 0")
+                e.out.push("  %bx_raw = load "); e.out.push(ity); e.out.push(", ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
+                e.out.push("  %bx_tk = and "); e.out.push(ity); e.out.push(" %bx_raw, 1"); push_inst_end(mut e.out, fe)
+                e.out.push("  %bx_emp = icmp ne "); e.out.push(ity); e.out.push(" %bx_tk, 0"); push_inst_end(mut e.out, fe)
+                inst_push(mut e.out, fe, "  ret i1 %bx_emp")
             }
-            inst_push(mut e.out, fe, "  %bx_len = xor i64 %bx_tk64, 1")
-            e.out.push("  %bx_ptr = inttoptr "); e.out.push(ity); e.out.push(" %bx_cln to ptr"); push_inst_end(mut e.out, fe)
-            inst_push(mut e.out, fe, "  %bx_s0 = insertvalue { ptr, i64 } poison, ptr %bx_ptr, 0")
-            inst_push(mut e.out, fe, "  %bx_s1 = insertvalue { ptr, i64 } %bx_s0, i64 %bx_len, 1")
-            inst_push(mut e.out, fe, "  ret { ptr, i64 } %bx_s1")
         }
-        StdBoxPrimitive.View { elem_ty, .. } => {
+        StdBoxPrimitive.ViewOf { box_ty, .. } | StdBoxPrimitive.ViewOfMut { box_ty, .. } => {
             e.out.push("  %bx_raw = load "); e.out.push(ity); e.out.push(", ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
-            push_box_check_live(mut e.out, mut fe, ity, "%bx_raw")
+            if memo_is_std_cow(m, e.memo.abi, box_ty) {
+                // A `std.Cow<T>` handle never carries the bit-0 taken tag and always views 1 element.
+                e.out.push("  %bx_ptr = inttoptr "); e.out.push(ity); e.out.push(" %bx_raw to ptr"); push_inst_end(mut e.out, fe)
+                inst_push(mut e.out, fe, "  %bx_s0 = insertvalue { ptr, i64 } poison, ptr %bx_ptr, 0")
+                inst_push(mut e.out, fe, "  %bx_s1 = insertvalue { ptr, i64 } %bx_s0, i64 1, 1")
+                inst_push(mut e.out, fe, "  ret { ptr, i64 } %bx_s1")
+            } else {
+                e.out.push("  %bx_tk = and "); e.out.push(ity); e.out.push(" %bx_raw, 1"); push_inst_end(mut e.out, fe)
+                e.out.push("  %bx_cln = and "); e.out.push(ity); e.out.push(" %bx_raw, -2"); push_inst_end(mut e.out, fe)
+                if is_b32 {
+                    inst_push(mut e.out, fe, "  %bx_tk64 = zext i32 %bx_tk to i64")
+                } else {
+                    inst_push(mut e.out, fe, "  %bx_tk64 = add i64 %bx_tk, 0")
+                }
+                inst_push(mut e.out, fe, "  %bx_len = xor i64 %bx_tk64, 1")
+                e.out.push("  %bx_ptr = inttoptr "); e.out.push(ity); e.out.push(" %bx_cln to ptr"); push_inst_end(mut e.out, fe)
+                inst_push(mut e.out, fe, "  %bx_s0 = insertvalue { ptr, i64 } poison, ptr %bx_ptr, 0")
+                inst_push(mut e.out, fe, "  %bx_s1 = insertvalue { ptr, i64 } %bx_s0, i64 %bx_len, 1")
+                inst_push(mut e.out, fe, "  ret { ptr, i64 } %bx_s1")
+            }
+        }
+        StdBoxPrimitive.View { box_ty, elem_ty } => {
+            e.out.push("  %bx_raw = load "); e.out.push(ity); e.out.push(", ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
+            if memo_is_std_cow(m, e.memo.abi, box_ty) {
+                e.out.push("  %bx_cell = inttoptr "); e.out.push(ity); e.out.push(" %bx_raw to ptr"); push_inst_end(mut e.out, fe)
+            } else {
+                push_box_check_live(mut e.out, mut fe, ity, "%bx_raw")
+            }
             if !view_is_pair(m, elem_ty) {
                 inst_push(mut e.out, fe, "  ret ptr %bx_cell")
             } else if m.types[elem_ty.to_u64()] is BirTypeNode.Slice { .. } {
@@ -334,10 +351,14 @@ pub fn emit_std_box_primitive(mut e: Emit, mut run: FnEmit, m: BirModule, prim: 
                 inst_push(mut e.out, fe, "  ret { ptr, i64 } %bx_r1")
             }
         }
-        StdBoxPrimitive.Get { elem_ty, .. } => {
+        StdBoxPrimitive.Get { box_ty, elem_ty } => {
             let esa = layout_or_gap(m, mut e.memo.abi, elem_ty, "std.Box.get element")?
             e.out.push("  %bx_raw = load "); e.out.push(ity); e.out.push(", ptr %arg_0, align "); e.out.push_u64(pal); push_inst_end(mut e.out, fe)
-            push_box_check_live(mut e.out, mut fe, ity, "%bx_raw")
+            if memo_is_std_cow(m, e.memo.abi, box_ty) {
+                e.out.push("  %bx_cell = inttoptr "); e.out.push(ity); e.out.push(" %bx_raw to ptr"); push_inst_end(mut e.out, fe)
+            } else {
+                push_box_check_live(mut e.out, mut fe, ity, "%bx_raw")
+            }
             push_box_read_return(mut e.out, mut fe, c, m, mut e.memo, elem_ty, esa, c.abi.ret, "%bx_cell", ity, pal, "%bx_raw", BoxReadKind.Get)?
         }
         StdBoxPrimitive.Take { elem_ty, .. } => {
