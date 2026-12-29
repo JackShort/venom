@@ -356,6 +356,63 @@ test "Strict: a clone out of a generic mut parameter borrows only what the eleme
     assert strict("fn pushlocal(mut v: std.Vec<view str>) { let t = std.text.concat(\"a\", \"b\"); let x: view str = t; v.push(x) }", ".pushlocal")? == "view_escapes"
 }
 
+/// A container that lends its value whole (`std.Box.view`). `see` can't know what `T` is, so the `T`
+/// behind the `view` it returns looks at what `c` holds, never into `c` (`flow_open_behind`).
+pub const STRICT_SEE: str = "struct W<T> { v: T }\nfn std.buf_slice<T>(b: buf<T>, start: u64, end: u64) -> [T] = @intrinsic(\"buf_slice\")\nfn see<T>(c: W<T>) -> view T from { c } { c.v }\nfn cut<T>(c: std.Vec<T>) -> [T] from { c } { std.buf_slice<T>(c.items, 0u64, 1u64) }\nfn one<V: std.Clone>(w: W<std.Vec<V>>, i: u64) -> V { get<V>(see<std.Vec<V>>(w), i) }\nfn bound<V: std.Clone>(w: W<std.Vec<V>>, i: u64) -> V { let xs = see<std.Vec<V>>(w); xs.items[i].clone() }\nfn deep<V: std.Clone>(w: W<std.Vec<W<std.Vec<V>>>>, i: u64) -> V { let xs = see<std.Vec<W<std.Vec<V>>>>(w); let ys = see<std.Vec<V>>(xs.items[i]); ys.items[i].clone() }\nfn part<V: std.Clone>(w: std.Vec<W<std.Vec<V>>>, i: u64) -> V { let all = cut<W<std.Vec<V>>>(w); all[i].v.items[i].clone() }\nfn full<V: std.Clone>(w: W<V>) -> V { see<V>(w).to_owned() }\nfn fresh<V>() -> W<std.Vec<V>> { W<std.Vec<V>> { v: std.Vec.new<V>() } }\n"
+
+test "Strict: a clone out of what a parametric call lends borrows what its argument holds, not the argument" {
+    let src = "${STRICT_GET}${STRICT_SEE}"
+    for name in [".one", ".bound", ".deep", ".part", ".full"] {
+        assert strict(src, name)? == "accepted"
+    }
+    // Filled with an owner, the clone is the caller's own: the container changes or dies under it.
+    assert strict("${src}fn own(move s: str) -> str { let w = fresh<str>(); w.v.push(move s); let r = one<str>(w, 0u64); w = fresh<str>(); r }", ".own")? == "accepted"
+    assert strict("${src}fn die(move s: str) -> str { let w = fresh<str>(); w.v.push(move s); bound<str>(w, 0u64) }", ".die")? == "accepted"
+    // Filled with a view, the clone is that view: it borrows what the view looks at and no more.
+    let fill = "let w = fresh<view str>(); let x: view str = s; w.v.push(x);"
+    assert strict("${src}fn back(s: str) -> view str { ${fill} one<view str>(w, 0u64) }", ".back")? == "accepted"
+    assert strict("${src}fn esc(move s: str) -> view str { ${fill} one<view str>(w, 0u64) }", ".esc")? == "view_escapes"
+    assert strict("${src}fn escb(move s: str) -> view str { ${fill} bound<view str>(w, 0u64) }", ".escb")? == "view_escapes"
+    assert strict("${src}fn stale() -> u64 { let s = std.text.concat(\"a\", \"b\"); ${fill} let r = one<view str>(w, 0u64); s = std.text.concat(\"c\", \"d\"); r.len }", ".stale")? == "live_view"
+
+    // The `view` itself, and a view made of what is behind it, still borrow the container.
+    assert strict("${src}fn kept<V: std.Clone>(mut w: W<std.Vec<V>>) -> V { let xs = see<std.Vec<V>>(w); w = fresh<V>(); xs.items[0u64].clone() }", ".kept")? == "live_view"
+    assert strict("${src}fn elem<V: std.Clone>(mut w: W<std.Vec<V>>) -> V { let xs = see<std.Vec<V>>(w); let e: view V = xs.items[0u64]; w = fresh<V>(); e.to_owned() }", ".elem")? == "live_view"
+    assert strict("${src}fn out<V>(move x: V) -> view V { let w = W<V> { v: x }; see<V>(w) }", ".out")? == "view_escapes"
+    assert strict("${src}fn oute<V>(move x: std.Vec<V>) -> view V { let w = W<std.Vec<V>> { v: x }; let xs = see<std.Vec<V>>(w); xs.items[0u64] }", ".oute")? == "view_escapes"
+}
+
+test "Strict: a clone out of what a call lends keeps the argument where the callee could look into it" {
+    let src = "${STRICT_GET}${STRICT_SEE}struct Named<T> { v: T, name: str }\nstruct Tag<T> { v: T, name: view str }\n"
+    // A reference the callee's own type names may be made of the argument's storage.
+    assert strict("${src}fn tag<T: std.Clone>(c: Named<T>) -> Tag<T> from { c } { Tag<T> { v: c.v.clone(), name: c.name } }\nfn bad() -> u64 { let c = Named<u64> { v: 1u64, name: std.text.concat(\"a\", \"b\") }; let t = tag<u64>(c); c = Named<u64> { v: 2u64, name: std.text.concat(\"c\", \"d\") }; t.name.len }", ".bad")? == "live_view"
+    // Caller code decides what a callback's or a trait function's `T` is: it may be a view of `c`.
+    assert strict("${src}fn via<T, U>(c: W<T>, f: |view T| -> view U) -> view U { f(c.v) }\nfn bad<T, U: std.Clone>(move x: T, f: |view T| -> view U) -> U { let w = W<T> { v: x }; let u = via<T, U>(w, f); u.to_owned() }", ".bad")? == "view_escapes"
+    assert strict("${src}trait Look { fn look(c: Self) -> view str }\nfn bad<P: Look>(move p: P) -> view str { let w = W<P> { v: p }; Look.look(w.v) }", ".bad")? == "view_escapes"
+    // A lender that stores no `T` says nothing of what the `T` looks at.
+    assert strict("${src}fn pick<O, T>(o: O, xs: std.Vec<T>) -> view T from { o, xs } { let _ = o; xs.items[0u64] }\nfn bad(move s: str) -> view str { let v = std.Vec.new<view str>(); let x: view str = s; v.push(x); pick<u64, view str>(1u64, v).to_owned() }", ".bad")? == "view_escapes"
+    // Writable contents are lent on as before: nothing read-only may be written through them.
+    assert strict("${src}fn lit() -> [u8] { b\"hi\" }\nfn bad() { let w = fresh<[u8]>(); w.v.push(lit()); let s = one<[u8]>(w, 0u64); s[0] = 65u8 }", ".bad")? == "cannot_mutate_immutable_borrow"
+}
+
+test "Strict: a call that reads a view as what it looks at takes what lies behind the view" {
+    let src = "${STRICT_GET}${STRICT_SEE}fn past<V: std.Clone>(xs: view std.Vec<V>, i: u64) -> V { get<V>(xs, i) }\nfn here<V: std.Clone>(w: W<std.Vec<V>>, i: u64) -> V { let xs: view std.Vec<V> = w.v; get<V>(xs, i) }\n"
+    // `get` holds nothing of the `view` its `Vec<V>` was reached through.
+    assert strict(src, ".past")? == "accepted"
+    assert strict(src, ".here")? == "accepted"
+    assert strict("${src}fn own(move s: str) -> str { let w = fresh<str>(); w.v.push(move s); let r = past<str>(w.v, 0u64); w = fresh<str>(); r }", ".own")? == "accepted"
+    // What the elements look at is still borrowed.
+    let fill = "let w = fresh<view str>(); let x: view str = s; w.v.push(x);"
+    assert strict("${src}fn back(s: str) -> view str { ${fill} here<view str>(w, 0u64) }", ".back")? == "accepted"
+    assert strict("${src}fn esc(move s: str) -> view str { ${fill} past<view str>(w.v, 0u64) }", ".esc")? == "view_escapes"
+    assert strict("${src}fn esch(move s: str) -> view str { ${fill} let xs: view std.Vec<view str> = w.v; get<view str>(xs, 0u64) }", ".esch")? == "view_escapes"
+    assert strict("${src}fn stale() -> u64 { let s = std.text.concat(\"a\", \"b\"); ${fill} let xs: view std.Vec<view str> = w.v; let r = get<view str>(xs, 0u64); s = std.text.concat(\"c\", \"d\"); r.len }", ".stale")? == "live_view"
+    // A `view` made of what lies behind the argument still borrows it.
+    let head = "fn head<T>(v: std.Vec<T>) -> view T from { v } { v.items[0u64] }"
+    assert strict("${src}${head}\nfn elem(move v: std.Vec<str>) -> view str { let xs: view std.Vec<str> = v; head<str>(xs) }", ".elem")? == "view_escapes"
+    assert strict("${src}${head}\nfn kept(mut v: std.Vec<str>) -> u64 { let xs: view std.Vec<str> = v; let e = head<str>(xs); v = std.Vec.new<str>(); e.len }", ".kept")? == "live_view"
+}
+
 /// A clone trades only a loan that says where its value sits (a read, a binding, `buf_get`'s
 /// element) for what that place held. A callback's result may be a view into what it was lent:
 /// `f(b).clone()` with a local `b` handed back a view of `b` (`flow_in_place_loan`).

@@ -125,14 +125,20 @@ pub struct LoanTable {
     /// `solve_flow` refuses it rather than minting no loan at all (see `flow_opaque_loan`).
     unscoped_arena: Option<blood.cfg.OpId> = Option.None
     /// Per call op (when any exists): `(input, loan)` for each read argument that lends its own
-    /// slot (`flow_lends_slot`). `loan` borrows the slot, and stands for the callee's root
+    /// slot (`ArgLayers.LendsSlot`). `loan` borrows the slot, and stands for the callee's root
     /// reference; the callee's positions behind that reference's `Deref` are the argument's own.
     slot_args: Vec<Vec<(u32, blood.cfg.LoanId)>> = []
+    /// Per call op (when any exists): `(input, extra)` for each read argument with `extra` more
+    /// `view` layers than its formal (`ArgLayers.Behind`).
+    priv behind_args: Vec<Vec<(u32, u64)>> = []
     /// Per call op with a `slot_args` entry: per `sig.result_origins[0]` row, whether a slot-lent
     /// root source at that row may stay on the row's own slot alone (uncollapsed concrete body
     /// summary with no `SigEscaping.Result` `from` ceiling and no view-path cut, and `out_steps`
     /// itself names a `view`/`mut` in the callee's own return type).
     slot_row_exact: Vec<Vec<bool>> = []
+    /// Per call op (when any has one): the places in its result that hold a value of the callee's own
+    /// type parameters behind a `view` or slice (`flow_open_behind`).
+    priv open_behind: Vec<Vec<OwnPathId>> = []
     /// Per call op (when any `Storage` source is seeded as `slot_addr`): which `(group, row, src)`
     /// summary entries carry `slot_addr = true` (`group = exit` for `result_origins`, `std.u32.MAX`
     /// for `escapes`), so `flow_sigma` and `flow_escape_source` never mix slot-address and referent

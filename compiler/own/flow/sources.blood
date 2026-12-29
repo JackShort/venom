@@ -1,5 +1,5 @@
 /// Borrow source classification (`BorrowAccess`, `flow_classify_source`), view-link and slot-lending
-/// depth (`ViewLink`, `flow_lends_slot`), and type/ref-holding queries for `flow.blood`.
+/// depth (`ViewLink`, `flow_arg_layers`), and type/ref-holding queries for `flow.blood`.
 namespace blood.own;
 
 /// Whether `root`'s storage is lent to this frame rather than owned by it: an `OwnedLending`
@@ -13,7 +13,7 @@ priv fn flow_root_lent(m: ModeResult, root: blood.cfg.Root) -> bool {
 }
 /// Whether a borrow reads/slices a place's value or referent (`Value`: `flow_source`) or takes the
 /// physical address of the place's own storage slot (`SlotAddress`: `flow_slot_source`, i.e.
-/// `BirOp.LendPlace` and `flow_lends_slot`).
+/// `BirOp.LendPlace` and `flow_arg_layers`).
 @derive(Eq, Copy)
 priv enum BorrowAccess { Value, SlotAddress }
 
@@ -285,21 +285,31 @@ priv fn flow_formal_depth(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Calle
         .None => .Some(0)
     }
 }
-/// Whether read argument `ai` of call `id` lends its own slot: a `view T` (or refined `view T`)
-/// passed where the formal reads one `view` layer more (`id(v)` of `v: view Vec<u64>` into
-/// `x: view (view Vec<u64>)`, a `view str` pair into `x: view (view str)`). No reference to a
-/// `view T` exists yet and none is lent (`check.coerce_view` makes no `Lend` of a view), so the
-/// call takes the address of the slot `v` sits in (`BirCallArg.ByPlace`), or of the cell a value is
-/// spilled to (`CallStage.SpillValue` / `CallStage.SliceSlot`). The callee's root reference is that
-/// address, not what `v` holds: a result made of it dies with the slot (S1:
-/// `fn leak(v: view Vec<u64>) -> view (view Vec<u64>) { id(v) }` returned `&v`).
+/// How the `view` layers of a read argument compare to its formal's (`flow_arg_layers`).
+@derive(Copy, Eq)
+priv enum ArgLayers {
+    /// As many as the formal has, or an argument that is no `view`.
+    Same
+    /// One fewer: the call lends the argument's own slot.
+    LendsSlot
+    /// `extra` more, which the callee's formal lies behind: `xs: view Vec<T>` read as a `Vec<T>`.
+    Behind { extra: u64 }
+}
+/// How read argument `ai` of call `id` meets its formal. It lends its own slot when it is a `view
+/// T` (or refined `view T`) passed where the formal reads one `view` layer more (`id(v)` of `v:
+/// view Vec<u64>` into `x: view (view Vec<u64>)`, a `view str` pair into `x: view (view str)`). No
+/// reference to a `view T` exists yet and none is lent (`check.coerce_view` makes no `Lend` of a
+/// view), so the call takes the address of the slot `v` sits in (`BirCallArg.ByPlace`), or of the
+/// cell a value is spilled to (`CallStage.SpillValue` / `CallStage.SliceSlot`). The callee's root
+/// reference is that address, not what `v` holds: a result made of it dies with the slot (S1: `fn
+/// leak(v: view Vec<u64>) -> view (view Vec<u64>) { id(v) }` returned `&v`).
 /// Fails with `blood.Feature.Budget` on a depth/hop cap hit or cycle instead of guessing whether
 /// the argument lends its slot.
-priv fn flow_lends_slot(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, oracle: CalleeOracle, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, ai: u64) -> bool fails { blood.Unsupported } {
+priv fn flow_arg_layers(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, oracle: CalleeOracle, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, ai: u64) -> ArgLayers fails { blood.Unsupported } {
     let oi = blood.Ordinal.index(id)
     let captures = if oi < oracle.call_captures.len() { oracle.call_captures[oi].len() } else { 0u64 }
-    if ai < captures || check_arg_binder(g, oracle, id, ai, args.len()) != blood.Binder.View { return false }
-    let blood.cfg.Op.Call { callee, type_args, .. } = g.ops.rows[oi] else { return false }
+    if ai < captures || check_arg_binder(g, oracle, id, ai, args.len()) != blood.Binder.View { return .Same }
+    let blood.cfg.Op.Call { callee, type_args, .. } = g.ops.rows[oi] else { return .Same }
     let ty = sg_arg_ty(g, args[ai])
     let ti = blood.Ordinal.index(ty)
     let is_view = (ti < g.types.nodes.len() && g.types.nodes[ti] is blood.TyNode.View)
@@ -309,10 +319,11 @@ priv fn flow_lends_slot(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, oracl
             && flow_thin_depth(g, env, .None, ty, [], false) is .None {
             fail blood.Unsupported { feature: blood.Feature.Budget, site: g.op_site(id) }
         }
-        return false
+        return .Same
     }
     match (flow_formal_depth(g, env, callee, type_args, ai - captures), flow_thin_depth(g, env, .None, ty, [], false)) {
-        (.Some(formal), .Some(arg)) => formal == arg + 1
+        (.Some(formal), .Some(arg)) =>
+            if formal == arg + 1 { .LendsSlot } else if arg > formal { .Behind { extra: arg - formal } } else { .Same }
         _ => fail blood.Unsupported { feature: blood.Feature.Budget, site: g.op_site(id) }
     }
 }
@@ -322,7 +333,7 @@ priv fn flow_slot_arg(loans: LoanTable, id: blood.cfg.OpId, input: u64) -> Optio
     if oi >= loans.slot_args.len() { return Option.None }
     for row in loans.slot_args[oi] { if row.0.to_u64() == input { break Option.Some(row.1) } } else { Option.None }
 }
-/// The argument whose own slot call `id` lends (`flow_lends_slot`) when `source` is that formal's
+/// The argument whose own slot call `id` lends (`ArgLayers.LendsSlot`) when `source` is that formal's
 /// root: the callee's root reference is the slot's address.
 priv fn flow_slot_root_arg(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, source: blood.OriginSource) -> Option<OwnPathId> {
     let input = match source {
@@ -371,30 +382,92 @@ priv fn flow_fn_is_parametric(
     if evidence_len != bounds { return false }
     let memo = type_memo_new()
     let home = intern_sig_self_frame(env, mut memo, row, ret)
+    flow_stored_params(g, env, mut memo, home, [ArgKey { home, ty: p.ty } for p in params]) is .Some
+}
+/// Which type parameters of the signature whose own frame is `home` the types in `work` store. None
+/// where they may reach a `fn` or closure, or hide what they reach (`flow_fn_is_parametric`).
+priv fn flow_stored_params(
+    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, home: u32, move work: Vec<ArgKey>,
+) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
     let seen: Vec<ArgKey> = []
-    let work: Vec<ArgKey> = [ArgKey { home, ty: p.ty } for p in params]
     while work.try_pop() is .Some(raw) {
-        let .Some(k) = check_unwrap_key(g, env, mut memo, raw) else { return false }
+        let .Some(k) = check_unwrap_key(g, env, mut memo, raw) else { return .None }
         if seen.contains(k) { continue }
-        if seen.len() >= 128u64 { return false }
+        if seen.len() >= 128u64 { return .None }
         seen.push(k)
         let node = try { tm_node(g.header.hash, g.types, env, 0, memo, k.home, k.ty)? }
-            catch { blood.Unsupported => return false }
+            catch { blood.Unsupported => return .None }
         match node {
-            .Closure | .Fn | .Infer => return false
-            .Param => if k.home != home { return false }
+            .Closure | .Fn | .Infer => return .None
+            .Param { index } => { if k.home != home { return .None }; if !out.contains(index) { out.push(index) } }
             .Slice { elem } | .View { elem } | .Mut { elem } | .Array { elem, .. }
                 | .Buf { elem } => work.push(ArgKey { home: k.home, ty: elem })
             .Tuple { items } => for it in items { work.push(ArgKey { home: k.home, ty: it }) }
             .Named | .Variant => {
-                let .Some((_, r)) = check_open_sig_key(g, env, mut memo, k) else { return false }
-                if r >= env.sig_count() || env.shell(r) is .Some { return false }
-                if !check_push_sig_fields(g, env, mut memo, k, mut work) { return false }
+                let .Some((_, r)) = check_open_sig_key(g, env, mut memo, k) else { return .None }
+                if r >= env.sig_count() || env.shell(r) is .Some { return .None }
+                if !check_push_sig_fields(g, env, mut memo, k, mut work) { return .None }
             }
             .Unit | .Never | .Bool | .Int | .Float | .Simd | .Str => ()
         }
     }
-    true
+    .Some(out)
+}
+/// The places at or under `root`, the result of a call of the function at `slot`, that hold a value
+/// of one of its own type parameters behind a `view` or slice: `r.Deref` of
+/// `fn at<T>(c: Box<T>) -> view T from { c }`. A function that is parametric knows nothing of `T`, so
+/// the `T` it lends is one its arguments store. Only the reference to it looks into their storage;
+/// the `T` itself looks at what they hold. A reference the function's own type names there
+/// (`view (T, view str)`) may be made of that storage and is no such place, nor is a `T` that a
+/// lender in `rows` does not store. A result the caller may write through (`Vec.view_of_mut`) has
+/// none: the right to write a `T` in place comes from the loan on the storage.
+priv fn flow_open_behind(
+    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, root: OwnPathId, slot: u16,
+    evidence: Vec<blood.EvidenceId>, rows: Vec<blood.ResultOrigin>,
+) -> Vec<OwnPathId> {
+    let lenders: Vec<u32> = []
+    for row in rows {
+        if row.kind is .Mut { return [] }
+        for s in row.sources {
+            if s is .Storage { input, .. } && !lenders.contains(input) { lenders.push(input) }
+        }
+    }
+    if lenders.len() == 0 || d.tree.child_lists[blood.Ordinal.index(root)].len() == 0 { return [] }
+    if !evidence.all({ e => sg_marker_evidence(g, env, e) }) { return [] }
+    if !flow_fn_is_parametric(g, env, slot, evidence.len()) { return [] }
+    let row = blood.row_at(env, blood.SlotPath { slots: [slot] }) ?? return []
+    let blood.SigNode.Fn { params, ret, .. } = env.sig_view(row.to_u64()).node else { return [] }
+    let memo = type_memo_new()
+    let home = intern_sig_self_frame(env, mut memo, row, ret)
+    let stored: Vec<Vec<u32>> = []
+    for input in lenders {
+        if input.to_u64() >= params.len() { return [] }
+        stored.push(flow_stored_params(g, env, mut memo, home, [ArgKey { home, ty: params[input.to_u64()].ty }]) ?? return [])
+    }
+    let out: Vec<OwnPathId> = []
+    let work: Vec<(OwnPathId, ArgKey, bool)> = [(root, ArgKey { home, ty: ret }, false)]
+    while work.try_pop() is .Some((path, raw, behind)) {
+        let .Some(at) = check_unwrap_key(g, env, mut memo, raw) else { continue }
+        let node = try { tm_node(g.header.hash, g.types, env, 0, memo, at.home, at.ty)? }
+            catch { blood.Unsupported => continue }
+        match node {
+            .Param { index } => {
+                if behind && at.home == home && stored.all({ has => has.contains(index) }) { out.push(path) }
+                continue
+            }
+            .Mut | .Closure | .Fn | .Infer => continue
+            _ => ()
+        }
+        let through = behind || node is .View | .Slice
+        for c in d.tree.child_lists[blood.Ordinal.index(path)] {
+            let steps = d.tree.paths[blood.Ordinal.index(c)].steps
+            if own_project_step(g.header.hash, g.types, env, mut memo, at, steps[steps.len() - 1]) is .Some(next) {
+                work.push((c, next, through))
+            }
+        }
+    }
+    out
 }
 /// Whether result `out_steps` of the function at `slot` is an open `T` of its own signature.
 priv fn flow_ret_step_is_open(

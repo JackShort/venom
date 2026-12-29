@@ -1,4 +1,4 @@
-/// Regression tests for `flow_thin_depth`, `flow_formal_depth` and `flow_lends_slot` in
+/// Regression tests for `flow_thin_depth`, `flow_formal_depth` and `flow_arg_layers` in
 /// `compiler/own/flow/sources.blood`.
 namespace blood.own;
 
@@ -199,7 +199,7 @@ priv fn depth_fn_row(nodes: Vec<blood.TyNode>, param_tys: Vec<blood.TyId>, ret: 
 
 /// A call to slot 0 whose sole `view` formal has `formal_views` layers and whose argument temp has
 /// `arg_views` layers over `leaf`, recording `span` on the call op when present; returns
-/// `flow_lends_slot`'s answer.
+/// `flow_arg_layers`'s answer.
 priv fn call_lends_slot_with_span(arg_views: u64, formal_views: u64, leaf: blood.TyNode, span: Option<u32>) -> bool fails { blood.Unsupported } {
     let (arg_nodes, arg_at) = wrap_views([leaf.clone()], blood.Ordinal.of(0), arg_views)
     let (formal_nodes, formal_at) = wrap_views([leaf.clone()], blood.Ordinal.of(0), formal_views)
@@ -239,10 +239,10 @@ priv fn call_lends_slot_with_span(arg_views: u64, formal_views: u64, leaf: blood
         body_has_str_param: false, blocks_count: 0, ops_count: 0, has_element_take: false,
     }
     let oracle = CalleeOracle { slot_sigs: [], self_sig: .None, group_sigs: [] }
-    flow_lends_slot(g, env, d, oracle, op, args, 0)?
+    flow_arg_layers(g, env, d, oracle, op, args, 0)? is .LendsSlot
 }
 /// A call to slot 0 whose sole `view` formal has `formal_views` layers and whose argument temp has
-/// `arg_views` layers over `leaf`; returns `flow_lends_slot`'s answer.
+/// `arg_views` layers over `leaf`; returns `flow_arg_layers`'s answer.
 priv fn call_lends_slot(arg_views: u64, formal_views: u64, leaf: blood.TyNode) -> bool fails { blood.Unsupported } {
     call_lends_slot_with_span(arg_views, formal_views, leaf, Option<u32>.None)?
 }
@@ -297,11 +297,11 @@ priv fn call_lends_slot_refined(chain_hops: u64, formal_views: u64) -> bool fail
         body_has_str_param: false, blocks_count: 0, ops_count: 0, has_element_take: false,
     }
     let oracle = CalleeOracle { slot_sigs: [], self_sig: .None, group_sigs: [] }
-    flow_lends_slot(g, env, d, oracle, op, args, 0)?
+    flow_arg_layers(g, env, d, oracle, op, args, 0)? is .LendsSlot
 }
 
 /// A call with a bare (no outer `View`) refined `Named` argument, recording `span` on the call
-/// op when present; returns `flow_lends_slot`'s answer or the `Feature.Budget` refusal its
+/// op when present; returns `flow_arg_layers`'s answer or the `Feature.Budget` refusal its
 /// thin-depth walk raises.
 priv fn call_lends_slot_bare_refined_with_span(chain_hops: u64, move base_nodes: Vec<blood.TyNode>, cycle: bool, span: Option<u32>) -> bool fails { blood.Unsupported } {
     let (sigs, edges) = refined_rows(chain_hops, base_nodes, cycle)
@@ -326,9 +326,9 @@ priv fn call_lends_slot_bare_refined_with_span(chain_hops: u64, move base_nodes:
         body_has_str_param: false, blocks_count: 0, ops_count: 0, has_element_take: false,
     }
     let oracle = CalleeOracle { slot_sigs: [], self_sig: .None, group_sigs: [] }
-    flow_lends_slot(g, env, d, oracle, op, args, 0)?
+    flow_arg_layers(g, env, d, oracle, op, args, 0)? is .LendsSlot
 }
-/// A call with a bare (no outer `View`) refined `Named` argument; returns `flow_lends_slot`'s
+/// A call with a bare (no outer `View`) refined `Named` argument; returns `flow_arg_layers`'s
 /// answer or the `Feature.Budget` refusal its thin-depth walk raises.
 priv fn call_lends_slot_bare_refined(chain_hops: u64, move base_nodes: Vec<blood.TyNode>, cycle: bool) -> bool fails { blood.Unsupported } {
     call_lends_slot_bare_refined_with_span(chain_hops, base_nodes, cycle, Option<u32>.None)?
@@ -592,7 +592,7 @@ test "flow_formal_depth: SelfRef and local callable callees" {
     assert flow_formal_depth(lg, blood.Sigs.empty(), blood.Callee.Local { local: 9u32 }, [], 0) == .Some(0)
 }
 
-test "flow_lends_slot: equal and one-extra depths lend only the extra layer" {
+test "flow_arg_layers: equal and one-extra depths lend only the extra layer" {
     let u64_leaf = blood.TyNode.Int { signed: false, bits: 64 }
     let equal = call_lends_slot(1, 1, u64_leaf)?
     assert equal == false
@@ -600,13 +600,13 @@ test "flow_lends_slot: equal and one-extra depths lend only the extra layer" {
     assert call_lends_slot(8, 9, blood.TyNode.Str)?
 }
 
-test "flow_lends_slot: 40-hop refined chains keep exact lent depth" {
+test "flow_arg_layers: 40-hop refined chains keep exact lent depth" {
     assert call_lends_slot_refined(40, 3)?
     let equal = call_lends_slot_refined(40, 2)?
     assert equal == false
 }
 
-test "flow_lends_slot: cap hits fail with Feature.Budget instead of guessing" {
+test "flow_arg_layers: cap hits fail with Feature.Budget instead of guessing" {
     let u64_leaf = blood.TyNode.Int { signed: false, bits: 64 }
     assert lends_slot_budget(9, 9, u64_leaf)
     assert lends_slot_budget(9, 1, u64_leaf)
@@ -616,7 +616,7 @@ test "flow_lends_slot: cap hits fail with Feature.Budget instead of guessing" {
     assert lends_slot_budget_at(9, 9, blood.TyNode.Int { signed: false, bits: 64 }, Option.Some(42u32), blood.Site.Expr { id: 42u32 })
 }
 
-test "flow_lends_slot: bare refined Named caps and cycles fail with Feature.Budget" {
+test "flow_arg_layers: bare refined Named caps and cycles fail with Feature.Budget" {
     let u64_base: Vec<blood.TyNode> = [blood.TyNode.Int { signed: false, bits: 64 }]
     assert bare_refined_budget(65, u64_base.clone(), false)
     assert bare_refined_budget(66, view_base_nodes(1, blood.TyNode.Int { signed: false, bits: 64 }), false)

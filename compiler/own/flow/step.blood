@@ -271,6 +271,44 @@ priv fn flow_call_errors(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, id:
     for c in failures { if flow_root(d, blood.cfg.Root.Temp { temp: c.error }) is Option.Some(value) { out.push(value) } }
     out
 }
+/// Lays `bits`, what `source` lends the result of call `id`, on every reference at or under `into`.
+/// A `T` of the callee's own behind one (`LoanTable.open_behind`) takes what the source's place holds
+/// instead of the loan on that place, as behind a local reference (`flow_lend_held`): a copy made of
+/// it then borrows nothing of the container. Only shared lenders can stand in for that loan, as for a
+/// `Held` source (`flow_sigma`).
+priv fn flow_lay_result(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut cur: StateCursor, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, source: blood.OriginSource, want_slot: bool, into: OwnPathId, bits: Vec<u64>) {
+    let oi = blood.Ordinal.index(id)
+    if oi >= loans.open_behind.len() || loans.open_behind[oi].len() == 0 || !(source is .Storage) {
+        flow_path_add_tree(d, mut cur.origins, into, bits)
+        return
+    }
+    let n = loans.metas.len()
+    let kept = bits.clone()
+    let place: Option<OwnPathId> = match resolve_param_source_path(g, d, loans, id, args, source) {
+        .Path { path, input, steps } => {
+            for li in own_bits(bits, n) { if is_seeded_result_loan(loans, id, li, path, want_slot) { own_clear(mut kept, 0, li) } }
+            .Some(flow_held_place(d, loans, id, input, steps, flow_arg_path(g, d, args[input]), path))
+        }
+        .SlotLoan(loan) => {
+            own_clear(mut kept, 0, blood.Ordinal.index(loan))
+            flow_slot_root_arg(g, d, loans, id, args, source)
+        }
+        .None => .None
+    }
+    let held = if place is .Some(path) { flow_held_words(d, cur.origins, flow_read_path(d, path)) } else { [] }
+    if !held.any(|x| x != 0) || !flow_all_shared(loans, held) {
+        flow_path_add_tree(d, mut cur.origins, into, bits)
+        return
+    }
+    live_or(mut kept, 0, held, 0, kept.len())
+    let open = loans.open_behind[oi]
+    if open.any({ at => own_path_covers(d.tree, at, into) }) {
+        flow_path_add_tree(d, mut cur.origins, into, kept)
+        return
+    }
+    flow_path_add_tree(d, mut cur.origins, into, bits, .Slot, open)
+    for at in open { if own_path_covers(d.tree, into, at) { flow_path_add_tree(d, mut cur.origins, at, kept) } }
+}
 priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: LoanTable, oracle: CalleeOracle, mut cur: StateCursor, id: blood.cfg.OpId, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>) {
     // A plain-bits result holds no borrow, whatever the callee's generic `T` result may hold
     // (`apply<u64>(x, |n| n + 1)` returned as is), as binding it to a local already says.
@@ -356,13 +394,13 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
                             if exact_row {
                                 flow_slot_add(mut cur.origins, slot, bits)
                             } else {
-                                flow_path_add_tree(d, mut cur.origins, into, bits)
+                                flow_lay_result(g, d, loans, mut cur, id, args, source, want_slot, into, bits)
                             }
                             let held = flow_read_words(d, cur.origins, flow_read_path(d, arg))
                             live_or(mut held, 0, flow_inherited_words(d, cur.origins, arg), 0, held.len())
                             flow_path_add_tree(d, mut cur.origins, deref, held)
                         } else {
-                            flow_path_add_tree(d, mut cur.origins, into, bits)
+                            flow_lay_result(g, d, loans, mut cur, id, args, source, want_slot, into, bits)
                         }
                     }
                 }

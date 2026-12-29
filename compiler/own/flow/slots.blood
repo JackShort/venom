@@ -404,8 +404,9 @@ priv fn flow_lose(mut sc: OriginScratch, bits: Vec<u64>) {
     if sc.lost.len() < bits.len() { for k in sc.lost.len()..bits.len() { sc.lost.push(0u64) } }
     for k in 0..bits.len() { sc.lost[k] = sc.lost[k] | bits[k] }
 }
-/// Every view slot at or under `path`: a lender set stated for a value reaches every reference it holds.
-priv fn flow_path_add_tree(d: BodyDomains, mut sc: OriginScratch, path: OwnPathId, bits: Vec<u64>, record: OpenStoreMode = .Slot) {
+/// Every view slot at or under `path`: a lender set stated for a value reaches every reference it
+/// holds, but for those at or under a place in `except`.
+priv fn flow_path_add_tree(d: BodyDomains, mut sc: OriginScratch, path: OwnPathId, bits: Vec<u64>, record: OpenStoreMode = .Slot, except: Vec<OwnPathId> = []) {
     let nz = false
     for k in 0..bits.len() { if bits[k] != 0 { nz = true; break } }
     if !nz { return }
@@ -419,7 +420,7 @@ priv fn flow_path_add_tree(d: BodyDomains, mut sc: OriginScratch, path: OwnPathI
             let at = work.pop() ?? break
             let ai = blood.Ordinal.index(at)
             if d.path_view_slot[ai] is .Some(slot) { flow_slot_add(mut sc, slot, bits, record); held = true }
-            for c in d.tree.child_lists[ai] { work.push(c) }
+            for c in d.tree.child_lists[ai] { if except.len() == 0 || !except.contains(c) { work.push(c) } }
         }
     }
     if held {
@@ -824,7 +825,7 @@ priv enum ParamSourcePath {
 }
 
 /// Resolve `source`'s formal to either the argument's slot loan (an argument that lends its
-/// slot, `flow_lends_slot`, with no steps) or the extended argument path with its effective steps.
+/// slot, `ArgLayers.LendsSlot`, with no steps) or the extended argument path with its effective steps.
 priv fn resolve_param_source_path(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, source: blood.OriginSource) -> ParamSourcePath {
     if source.param() is Option.Some(blood.ParamPath { input, steps: formal }) && input.to_u64() < args.len() {
         let slot = flow_slot_arg(loans, id, input.to_u64())
@@ -991,6 +992,35 @@ priv fn flow_preserve_handed_shared(
     flow_preserve_held_shared(g, d, loans, mut cur, read, mut minted)
 }
 
+/// Where place `steps` of formal `input` of call `id` lies on its argument, to read what it holds.
+/// The formal lies behind the argument's extra `view` layers (`LoanTable.behind_args`): `v.items[]`
+/// of `v: Vec<T>` is `xs.Deref.items[]` of `xs: view Vec<T>`, and what `xs` itself borrows is not
+/// among what `v` holds. `path`, the argument's place with `steps` alone, stands where no such place
+/// is tracked.
+priv fn flow_held_place(
+    d: BodyDomains, loans: LoanTable, id: blood.cfg.OpId, input: u64, steps: Vec<blood.PathStep>,
+    base: Option<OwnPathId>, path: OwnPathId,
+) -> OwnPathId {
+    let oi = blood.Ordinal.index(id)
+    if oi >= loans.behind_args.len() { return path }
+    let extra = for row in loans.behind_args[oi] { if row.0.to_u64() == input { break row.1 } } else { return path }
+    let at = base ?? return path
+    for _ in 0u64..extra { at = flow_child(d, at, blood.PathStep.Deref) ?? return path }
+    flow_extend(d, at, steps) ?? path
+}
+
+/// What a value at `read` (`flow_read_path`) holds: what `flow_read_words` finds there or, failing
+/// that, the nearest place above it that holds anything.
+priv fn flow_held_words(d: BodyDomains, sc: OriginScratch, read: OwnPathId) -> Vec<u64> {
+    let out = flow_read_words(d, sc, read)
+    let cursor = d.tree.paths[blood.Ordinal.index(read)].up
+    while cursor is .Some(up) && !out.any(|x| x != 0) {
+        flow_path_or_into(d, sc, up, false, mut out)
+        cursor = d.tree.paths[blood.Ordinal.index(up)].up
+    }
+    out
+}
+
 priv fn flow_sigma(
     g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, oracle: CalleeOracle, loans: LoanTable,
     mut cur: StateCursor, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>,
@@ -1022,16 +1052,8 @@ priv fn flow_sigma(
             let owns_storage = check_arg_binder(g, oracle, id, input, args.len()) != blood.Binder.Move && value_mode != ValMode.Lent && !(own_kind_bits(arg_own) || own_closure_lent(arg_own)) && !flow_elem_ty_can_hold(d, arg_ty)
             // An argument under a collapsed nested container (`outer[0][0]`) holds its loans
             // at the slot they were stored on (`outer[].xs`, `flow_read_path`).
-            let read = flow_read_path(d, path)
-            if !owns_storage || held { out = flow_read_words(d, cur.origins, read) }
-            if (!owns_storage || held) && !out.any(|x| x != 0) {
-                let cursor = d.tree.paths[blood.Ordinal.index(read)].up
-                while cursor is Option.Some(up) {
-                    flow_path_or_into(d, cur.origins, up, false, mut out)
-                    if out.any(|x| x != 0) { break }
-                    cursor = d.tree.paths[blood.Ordinal.index(up)].up
-                }
-            }
+            let read = flow_read_path(d, if held { flow_held_place(d, loans, id, input, steps, flow_arg_path(g, d, arg), path) } else { path })
+            if !owns_storage || held { out = flow_held_words(d, cur.origins, read) }
             // `Held`: the lenders the argument already holds are the result's, and its own
             // place stays free. Only shared lenders can stand in: they keep what they lend
             // unwritten while they live. A writable one (a `mut` handle, a slice taken to

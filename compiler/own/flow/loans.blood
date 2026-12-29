@@ -762,8 +762,15 @@ priv fn flow_seed_call_slot_args(ctx: FlowLoanCtx, oi: u64, id: blood.cfg.OpId, 
     let args = oracle_call_args(ctx.oracle, oi, raw)
     let had_slot_arg = false
     for ai in 0..args.len() {
-        let lends = flow_lends_slot(ctx.g, ctx.env, ctx.d, ctx.oracle, id, args, ai)?
-        if !lends { continue }
+        match flow_arg_layers(ctx.g, ctx.env, ctx.d, ctx.oracle, id, args, ai)? {
+            .Same => continue
+            .Behind { extra } => {
+                if loans.behind_args.len() == 0 { loans.behind_args = Vec.filled(ctx.g.ops.rows.len(), Vec.new<(u32, u64)>()) }
+                loans.behind_args[oi].push((ai.to_u32(), extra))
+                continue
+            }
+            .LendsSlot => ()
+        }
         let .Some(path) = flow_arg_path(ctx.g, ctx.d, args[ai]) else { continue }
         let source = match args[ai] {
             blood.cfg.Arg.Site => flow_slot_source(ctx.g, ctx.d, ctx.m, path)
@@ -1041,6 +1048,14 @@ priv fn flow_seed_op_summary_loans(ctx: FlowLoanCtx, defs: Vec<Option<blood.cfg.
         if op is blood.cfg.Op.Call { callee, .. } {
             if loans.slot_row_exact.len() == 0 { loans.slot_row_exact = Vec.filled(ctx.g.ops.rows.len(), Vec.new<bool>()) }
             loans.slot_row_exact[oi] = flow_slot_exact_rows(ctx.g, ctx.env, ctx.d, callee, sig.result_origins[0])
+        }
+    }
+    if op is .Call { dst, callee: .Slot { slot }, evidence, .. } && sig.result_origins.len() > 0
+        && flow_root(ctx.d, blood.cfg.Root.Temp { temp: dst }) is .Some(root) {
+        let open = flow_open_behind(ctx.g, ctx.env, ctx.d, root, slot, evidence, sig.result_origins[0])
+        if open.len() != 0 {
+            if loans.open_behind.len() == 0 { loans.open_behind = Vec.filled(ctx.g.ops.rows.len(), Vec.new<OwnPathId>()) }
+            loans.open_behind[oi] = move open
         }
     }
     let args = oracle_op_args(ctx.g, ctx.oracle, oi)
