@@ -96,6 +96,7 @@ priv fn build_callee_oracle_tables(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tb
     let caps_built = false
     let closure_changes: Vec<Option<Vec<Vec<blood.ParamPath>>>> = []
     let closure_keeps: Vec<Option<ClosureKeeps>> = []
+    let closure_read_only: Vec<Vec<CapturePlace>> = []
     for oi: u64 in 0..nops {
         let op: blood.cfg.OpId = blood.Ordinal.of(oi)
         match g.ops.rows[oi] {
@@ -227,6 +228,13 @@ priv fn build_callee_oracle_tables(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tb
                 } else { .None }
             } catch { blood.Unsupported => .None }
             seen[ci] = 0
+            if mut_op is .Some {
+                let left = match solved { .Some(facts) => facts.read_only.clone(), .None => closure_read_only_any(captures.len()) }
+                if left.len() != 0 && check_first_class(g, ci) is .Some {
+                    if closure_read_only.len() == 0 { closure_read_only = Vec.filled(first_mut_op.len(), []) }
+                    closure_read_only[ci] = move left
+                }
+            }
             match move solved {
                 .Some(facts) => {
                     let ClosureFlowFacts { changes, keeps } = move facts
@@ -251,7 +259,7 @@ priv fn build_callee_oracle_tables(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tb
     // `Op.Closure` `sg_closure_unshared` walks after `g.closures` is pruned or drained; `call_captures`
     // stays `has_closures`-only.
     let (keep_slots, keep_env) = sg_oracle_keep_flags(g, env, slot_sigs, has_closures, has_closure_op)
-    let oracle = CalleeOracle { op_args, call_captures, slot_sigs: [], self_sig: .None, group_sigs: [], op_sig_idx, summaries, op_joins_task, op_exits_scope, closure_changes, closure_keeps, target_os_mask }
+    let oracle = CalleeOracle { op_args, call_captures, slot_sigs: [], self_sig: .None, group_sigs: [], op_sig_idx, summaries, op_joins_task, op_exits_scope, closure_changes, closure_keeps, closure_read_only, target_os_mask }
     (oracle, keep_slots, keep_env)
 }
 

@@ -1272,6 +1272,24 @@ priv fn flow_step_value_op(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64) {
     }
 }
 
+/// A closure used as a value runs out of this body's sight, any number of times once it is made. So
+/// a read-only handle it may leave in a capture (`CalleeOracle.closure_read_only`) counts as there
+/// before it is made: its own writes, and every later one here, find it as if this body had stored
+/// it. `check_formal_leak` relies on this to let the closure leave it.
+priv fn flow_closure_read_only(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, oracle: CalleeOracle, mut cur: StateCursor, id: blood.cfg.OpId) {
+    let blood.cfg.Op.Closure { closure, captures, .. } = g.ops.rows[blood.Ordinal.index(id)] else { return }
+    let left = oracle_closure_read_only(oracle, closure)
+    if left.len() == 0 { return }
+    let loan = flow_copied_read_only(loans, id) ?? return
+    let bits = flow_single(loan, cur.origins.word_stride.to_u64())
+    for at in left {
+        if at.capture >= captures.len() || g.use_site(captures[at.capture]).how != blood.cfg.Use.Mut { continue }
+        let base = flow_path(g, d, g.use_site(captures[at.capture]).place)
+        let (into, cut) = flow_strip_trunc_deref(d, flow_extend_catch(d, base, at.steps, 0))
+        flow_store_backing_at(g, d, loans, mut cur, into, bits, cut, FrameStoreKind.EscapeDeposit)
+    }
+}
+
 /// Apply post-op frame-alias loan bits and record parent edges when discovering.
 priv fn flow_step_frame_aliases(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64) {
     for (slot, lid) in ctx.loans.frame_aliases[oi] {
@@ -1326,6 +1344,7 @@ priv fn flow_step_op_loans(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64, id: 
 priv fn flow_step(g: blood.cfg.Cfg, d: BodyDomains, m: ModeResult, oracle: CalleeOracle, loans: LoanTable, mut cur: StateCursor, id: blood.cfg.OpId) {
     let oi = blood.Ordinal.index(id)
     let ctx = FlowStepCtx { g, d, m, loans }
+    flow_closure_read_only(g, d, loans, oracle, mut cur, id)
     if g.ops.rows[oi] is blood.cfg.Op.Read { dst, site, .. } {
         flow_step_read(ctx, mut cur, oi, dst, site)
     }

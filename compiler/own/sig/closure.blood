@@ -93,10 +93,12 @@ priv enum ClosureWant { Changes, Keeps, Both }
 priv struct ClosureFlowFacts {
     priv changes: Vec<Vec<blood.ParamPath>>
     priv keeps: Option<Vec<bool>>
+    priv read_only: Vec<CapturePlace>
 }
 
-/// A closure's projected `param_changes` rows for its captures and, when a caller's escape
-/// stores what it caught, whether each capture can leave it.
+/// A closure's projected `param_changes` rows for its captures, where it may leave a read-only
+/// handle in them and, when a caller's escape stores what it caught, whether each capture can
+/// leave it.
 priv fn closure_flow_facts(cl_tbl: blood.cfg.Cfg, cl: blood.cfg.CfgClosure, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, cap_formal: Vec<bool>, mut seen: Vec<u8>, target_os_mask: u8, want: ClosureWant) -> ClosureFlowFacts fails { blood.Unsupported } {
     let body = check_closure_input(cl_tbl, cl)?
     let own_tbl = body.closures.rows.len() != 0 && !body.closures.rows.any({ c => c.body.blocks.rows.len() == 0 })
@@ -110,17 +112,38 @@ priv fn closure_flow_facts(cl_tbl: blood.cfg.Cfg, cl: blood.cfg.CfgClosure, owne
     }
     let m = build_mode_with(body, env, d, co)?
     let f = solve_flow(body, env, d, m, co)?
-    let keeps: Option<Vec<bool>> = if want is .Keeps | .Both {
-        try { .Some(closure_keeps_of(summarize_body(body, env, d, m, f, co, [])?, cl.captures.len())) } catch { blood.Unsupported => .None }
+    // A body that mints no read-only bound of its own has none to leave (`sg_static_publishes_ro`).
+    let bound = want is .Changes | .Both && f.loans.metas.any({ meta => flow_static_bound(meta) && !(meta.role is .Entry) })
+    let sig: Option<blood.FactsSig> = if bound || want is .Keeps | .Both {
+        try { .Some(summarize_body(body, env, d, m, f, co, [])?) } catch { blood.Unsupported => .None }
     } else { .None }
+    let keeps: Option<Vec<bool>> = if want is .Keeps | .Both && sig is .Some(s) { .Some(closure_keeps_of(s, cl.captures.len())) } else { .None }
+    let read_only: Vec<CapturePlace> = if !bound { [] }
+        else if sig is .Some(s) { closure_read_only_of(s, cl.captures.len()) }
+        else { closure_read_only_any(cl.captures.len()) }
     let changes: Vec<Vec<blood.ParamPath>> = []
     if want is .Changes | .Both {
         for i in 0..cl.captures.len() {
             changes.push(if i < f.param_changes.len() { std.mem.replace(mut f.param_changes[i], []) } else { [] })
         }
     }
-    ClosureFlowFacts { changes, keeps }
+    ClosureFlowFacts { changes, keeps, read_only }
 }
+
+/// Where in its first `cap_n` inputs, its captures, `sig` (a closure's own summary) says a
+/// read-only handle may be left.
+priv fn closure_read_only_of(sig: blood.FactsSig, cap_n: u64) -> Vec<CapturePlace> {
+    let out: Vec<CapturePlace> = []
+    for row in sig.escapes {
+        if row.into_param.to_u64() < cap_n && row.sources.contains(blood.OriginSource.CopiedReadOnly) {
+            out.push(CapturePlace { capture: row.into_param.to_u64(), steps: row.into_steps.clone() })
+        }
+    }
+    out
+}
+
+/// Every one of `cap_n` captures, whole: what a closure with no summary may leave one in.
+priv fn closure_read_only_any(cap_n: u64) -> Vec<CapturePlace> { [CapturePlace { capture: k, steps: [] } for k in 0..cap_n] }
 
 /// Whether `arg` is closure-typed (`TyNode.Closure`, including closure-typed formals), given this
 /// body's argument types.

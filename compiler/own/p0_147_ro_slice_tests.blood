@@ -1120,6 +1120,41 @@ test "R13.6: catch-all and recursive folded fields keep descendant write paths" 
     }
 }
 
+test "a closure may leave a read-only handle in a capture, which its maker then may not write through" {
+    let hdr = "fn run(f: () -> ()) { f()\n f() }\nfn lit() -> [u8] { b\"hi\" }\n"
+    // A `from {}` result of an open type borrows nothing, but an instance may be a static literal.
+    let keep = "${hdr}fn keep<R>(f: () -> R from {}) -> std.Vec<R> { let out = std.Vec.new<R>()\n run { => std.Vec.push<R>(mut out, f()) }\n out }\n"
+    assert p0(keep, ".keep")? == "accepted"
+    let keep_arg = "${hdr}fn keep<R>(x: u64, f: (u64) -> R from {}) -> std.Vec<R> { let out = std.Vec.new<R>()\n run { => std.Vec.push<R>(mut out, f(x)) }\n out }\n"
+    assert p0(keep_arg, ".keep")? == "accepted"
+    let keep_deep = "${hdr}fn keep<R>(f: () -> R from {}) -> std.Vec<R> { let out = std.Vec.new<R>()\n run { => run { => std.Vec.push<R>(mut out, f()) } }\n out }\n"
+    assert p0(keep_deep, ".keep")? == "accepted"
+    let ok_use = "${keep}fn ok() { let v = keep<u64> { => 3u64 }\n v[0] = 4u64 }\n"
+    assert p0(ok_use, ".ok")? == "accepted"
+    // Without the promise the result may borrow what `f` caught, inside a closure as outside one.
+    let open = "${hdr}fn keep<R>(f: () -> R) -> std.Vec<R> { let out = std.Vec.new<R>()\n run { => std.Vec.push<R>(mut out, f()) }\n out }\n"
+    assert p0(open, ".keep")? == "view_escapes"
+
+    let ro = "cannot_mutate_immutable_borrow"
+    // What the closure leaves is read-only for its maker, its maker's caller, ...
+    let maker = "${hdr}fn bad() { let out = std.Vec.new<[u8]>()\n run { => std.Vec.push<[u8]>(mut out, lit()) }\n out[0][0] = 65u8 }\n"
+    assert p0(maker, ".bad")? == ro
+    let result = "${keep}fn bad() { let v = keep<[u8]> { => lit() }\n v[0][0] = 65u8 }\n"
+    assert p0(result, ".bad")? == ro
+    let param = "${hdr}fn fill(mut out: std.Vec<[u8]>) { run { => std.Vec.push<[u8]>(mut out, lit()) } }\nfn bad() { let out = std.Vec.new<[u8]>()\n fill(mut out)\n out[0][0] = 65u8 }\n"
+    assert p0(param, ".bad")? == ro
+    // ... the next closure, the closure's own next run, and a closure around it.
+    let other = "${hdr}fn bad() { let out = std.Vec.new<[u8]>()\n run { => std.Vec.push<[u8]>(mut out, lit()) }\n run { => out[0][0] = 65u8 } }\n"
+    assert p0(other, ".bad")? == ro
+    let again = "${hdr}fn bad() { let out = std.Vec.new<[u8]>()\n run { => { if out.len() != 0u64 { out[0][0] = 65u8 }\n std.Vec.push<[u8]>(mut out, lit()) } } }\n"
+    assert p0(again, ".bad")? == ro
+    let around = "${hdr}fn bad() { let out = std.Vec.new<[u8]>()\n run { => { if out.len() != 0u64 { out[0][0] = 65u8 }\n run { => std.Vec.push<[u8]>(mut out, lit()) } } } }\n"
+    assert p0(around, ".bad")? == ro
+    // Only the place it was left in is read-only.
+    let two = "${hdr}struct Two { a: std.Vec<[u8]>, b: std.Vec<u64> }\nfn ok() { let t = Two { a: std.Vec.new<[u8]>(), b: std.Vec.new<u64>() }\n run { => std.Vec.push<[u8]>(mut t.a, lit()) }\n std.Vec.push<u64>(mut t.b, 1u64)\n t.b[0] = 2u64 }\n"
+    assert p0(two, ".ok")? == "accepted"
+}
+
 test "static slice literals stay read-only across returns, bodiless calls, and mut rebinds" {
     let hdr = "struct Wrap { s: [u8] }\ntrait W { fn poke(mut x: Self) }\nimpl W for Wrap { fn poke(mut x: Wrap) { x.s[0] = 65u8 } }\nfn poke_g<T: W>(mut x: T) { W.poke(mut x) }\n"
     // Aggregate returns carrying a non-empty byte-slice literal or const slice.
@@ -1163,7 +1198,7 @@ test "static slice literals stay read-only across returns, bodiless calls, and m
     let fnptr_ret = "fn set_ro(mut s: [u8]) { s = b\"hi\" }\nfn bad() -> fn(mut [u8]) -> () { set_ro }\n"
     assert p0(fnptr_ret, ".bad")? == "view_escapes"
     let cl_cap = "fn run(f: () -> ()) { f() }\nfn bad(mut v: std.Vec<u8>) { let s = std.buf.slice_mut<u8>(mut v.items, 0u64, 2u64)\n run { => s = b\"hi\" }\n s[0] = 65u8 }\n"
-    assert p0(cl_cap, ".bad")? == "view_escapes"
+    assert p0(cl_cap, ".bad")? == "cannot_mutate_immutable_borrow"
     let cl_formal = "fn run(f: (mut [u8]) -> (), mut s: [u8]) { f(mut s) }\nfn bad(mut v: std.Vec<u8>) { let s = std.buf.slice_mut<u8>(mut v.items, 0u64, 2u64)\n run({ mut x: [u8] => x = b\"hi\" }, mut s)\n s[0] = 65u8 }\n"
     assert p0(cl_formal, ".bad")? == "view_escapes"
 

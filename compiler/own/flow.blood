@@ -265,6 +265,11 @@ pub struct OriginScratch {
     /// `origin_scratch_load_block`.
     priv behind_slots: Vec<bool> = []
 }
+/// A place in a closure's capture (`capture` its index, `steps` the way in from it).
+priv struct CapturePlace {
+    priv capture: u64
+    priv steps: Vec<blood.PathStep>
+}
 @derive(Eq)
 priv struct ClosureKeeps {
     priv site: blood.cfg.OpId
@@ -290,6 +295,10 @@ pub struct CalleeOracle {
     /// unique `Op.Closure` site in this body, and whether each capture can leave by a result, error
     /// or store.
     priv closure_keeps: Vec<Option<ClosureKeeps>> = []
+    /// Per closure in the enclosing flat table, for one with a `mut` capture that this body uses as
+    /// a value: where in its captures it may leave a read-only handle (`CopiedReadOnly`). Empty when
+    /// no closure does.
+    priv closure_read_only: Vec<Vec<CapturePlace>> = []
     /// Active OS bitmask (`blood.TARGET_OS_WORDS`, `255` = all OSes) for `@target`-filtering `host_reach`.
     target_os_mask: u8 = 255u8
     /// Empty backing vector returned as a borrowed slice by `oracle_op_args` for non-arg ops.
@@ -505,6 +514,11 @@ priv fn oracle_closure_changes(o: CalleeOracle, closure: blood.ClosureId, captur
         }
     }
     []
+}
+/// Where `closure` may leave a read-only handle in its captures (`CalleeOracle.closure_read_only`).
+priv fn oracle_closure_read_only(o: CalleeOracle, closure: blood.ClosureId) -> Vec<CapturePlace> {
+    let ci = blood.Ordinal.index(closure)
+    if ci < o.closure_read_only.len() { o.closure_read_only[ci].clone() } else { [] }
 }
 /// Whether result loan `li` borrows its lender's own slot, not what the lender refers to: a
 /// `Lend` (`&place`), a call's argument that lends its slot, or a seeded `Storage` loan whose

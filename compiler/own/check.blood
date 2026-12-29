@@ -127,6 +127,8 @@ priv fn check_body_rules_with(root: blood.cfg.Cfg, g: blood.cfg.Cfg, self_row: O
             let id = g.blocks.rows[bi].ops[pos]
             let oi = blood.Ordinal.index(id)
             let is_call = g.ops.rows[oi] is blood.cfg.Op.Call | blood.cfg.Op.Intrinsic | blood.cfg.Op.SpliceMut
+            // What a closure leaves in a capture is there before the capture itself is judged.
+            flow_closure_read_only(g, domains, flow.loans, oracle, mut cur, id)
             let tlo = domains.op_touch_off[oi].to_u64()
             let thi = domains.op_touch_off[oi + 1].to_u64()
             for ti in tlo..thi {
