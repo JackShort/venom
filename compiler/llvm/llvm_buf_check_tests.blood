@@ -4136,3 +4136,302 @@ test "cow hoist: Box<S>.view_of_mut()[0].vec[i] runtime parity across 0-trip, he
     assert svs[0u64].oy[0u64] == 0.0f32 && svs[0u64].oy[3u64] == 0.0f32
     assert COW_BOX_STATIC_F32[0u64] == 1.0f32 && COW_BOX_STATIC_F32[3u64] == 4.0f32
 }
+
+priv fn cow_t_aos_wire(id: u64, f: BirFunction) -> BirWire {
+    // Types: 0=Unit, 1=u64, 2=bool, 3=u32, 4=Pair{re:u64,im:u64}, 5=buf<Pair>,
+    //        6=VecPair{items:buf<Pair>}, 7=Row{cbuf:VecPair}, 8=buf<Row>, 9=VecRow{items:buf<Row>},
+    //        10=[u64] (Slice)
+    let m = empty_module()
+    m.refs = [
+        tcallee(id), tcallee(id + 1u64), tcallee(id + 2u64),
+        tlayout(id + 3u64), tlayout(id + 4u64), tlayout(id + 5u64), tlayout(id + 6u64),
+    ]
+    m.types = [
+        BirTypeNode.Unit,
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Bool,
+        BirTypeNode.Scalar { scalar: BirScalar.U32 },
+        BirTypeNode.Struct { def: 3u32 },
+        BirTypeNode.Buf { elem: 4u32 },
+        BirTypeNode.Struct { def: 4u32 },
+        BirTypeNode.Struct { def: 5u32 },
+        BirTypeNode.Buf { elem: 7u32 },
+        BirTypeNode.Struct { def: 6u32 },
+        BirTypeNode.Slice { elem: 1u32 },
+    ]
+    m.structs = [
+        BirStructDef { def: 3u32, fields: [BirField { name: "re", ty: 1u32 }, BirField { name: "im", ty: 1u32 }], field_ranges: [.None, .None], copy: true },
+        BirStructDef { def: 4u32, fields: [BirField { name: "items", ty: 5u32 }], field_ranges: [.None] },
+        BirStructDef { def: 5u32, fields: [BirField { name: "cbuf", ty: 6u32 }], field_ranges: [.None] },
+        BirStructDef { def: 6u32, fields: [BirField { name: "items", ty: 8u32 }], field_ranges: [.None] },
+    ]
+    m.struct_order = [3u32, 4u32, 5u32, 6u32]
+    m.functions.push(BirFunctionEntry { def: 0u32, function: f.clone() })
+    ir_probe_rt_args(mut m, 1u32, "std.rt.buf_free_sized", 3u64)
+    ir_probe_rt_args(mut m, 2u32, "std.rt.buf_copy_val_aligned", 6u64)
+    BirWire { target: ir_judge_host_target(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536u64, unchecked_bounds: false, module: m, library: Option.None }
+}
+
+test "cow hoist: fast loop handles AoS Read/Replace, conditional ScopeEnd/Drop, nested Vec<Row>, Slice, and u32 counter" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let rts: Vec<str> = ["std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"]
+
+        // 1. AoS OwnershipOp.Read + OwnershipOp.Replace (`xs[i].re = xs[i].re + 1`, unproved `n`).
+        let p_n = BirPlace { root: 1u32, projections: [] }
+        let p_i = BirPlace { root: 2u32, projections: [] }
+        let p_xs_re = BirPlace { root: 0u32, projections: [
+            BirProj.Field { field_idx: 0u64, field_ty: 5u32 },
+            BirProj.Index { index: 3u32, elem_ty: 4u32, bounds: Bounds.Checked },
+            BirProj.Field { field_idx: 0u64, field_ty: 1u32 },
+        ] }
+        let f_aos = BirFunction {
+            def: 0u32, always_inline: false, budget: .None, overflow: .None,
+            params: [BirParam { name: "xs", slot: 0u32, ty: 6u32, convention: .Inout }, BirParam { name: "n", slot: 1u32, ty: 1u32, convention: .Read }],
+            return_type: 1u32,
+            slots: [
+                BirSlot { id: 0u32, name: "xs", ty: 6u32, kind: .ParamInout },
+                BirSlot { id: 1u32, name: "n", ty: 1u32, kind: .ParamValue },
+                BirSlot { id: 2u32, name: "i", ty: 1u32, kind: .Local },
+            ],
+            reg_types: [1u32, 1u32, 2u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32],
+            blocks: [
+                BirBlock { id: 0u32, label: "entry", insts: [cow_t_const(8u32, .U64, 0u64), ir_probe_inst(.StorePlace { place: p_i.clone(), src: 8u32 })], term: .Jump { target: 1u32 }, loop_origin: .None },
+                BirBlock { id: 1u32, label: "hdr", insts: [
+                    ir_probe_inst(.LoadPlace { dst: 0u32, place: p_i.clone() }),
+                    ir_probe_inst(.LoadPlace { dst: 1u32, place: p_n.clone() }),
+                    ir_probe_inst(.Binary { dst: 2u32, operand_ty: 1u32, op: .Lt, lhs: 0u32, rhs: 1u32 }),
+                ], term: .Branch { cond: 2u32, then_bb: 2u32, else_bb: 3u32, weights: .None }, loop_origin: .None },
+                BirBlock { id: 2u32, label: "body", insts: [
+                    ir_probe_inst(.LoadPlace { dst: 3u32, place: p_i.clone() }),
+                    cow_t_own_inst(.LoadPlace { dst: 4u32, place: p_xs_re.clone() }, .Read { dst: 4u32, access: .Root { at: p_xs_re.clone() }, loan: 0u32 }),
+                    cow_t_const(5u32, .U64, 1u64),
+                    ir_probe_inst(.Binary { dst: 6u32, operand_ty: 1u32, op: .IntAddWrap, lhs: 4u32, rhs: 5u32 }),
+                    cow_t_own_inst(.StorePlace { place: p_xs_re.clone(), src: 6u32 }, .Replace { access: .Root { at: p_xs_re }, src: .Inspect { reg: 6u32 } }),
+                    ir_probe_inst(.Binary { dst: 7u32, operand_ty: 1u32, op: .IntAddWrap, lhs: 3u32, rhs: 5u32 }),
+                    ir_probe_inst(.StorePlace { place: p_i.clone(), src: 7u32 }),
+                ], term: .Jump { target: 1u32 }, loop_origin: .None },
+                BirBlock { id: 3u32, label: "exit", insts: [cow_t_const(9u32, .U64, 0u64)], term: .Return { value: 9u32, origin: .None }, loop_origin: .None },
+            ],
+            uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+        }
+        attach_slice_test_ownership(mut f_aos)
+        let ir_aos = cow_t_emit(cow_t_aos_wire(0x7630u64, f_aos), rts)?
+        assert ir_aos.contains("cow_pre_1:\n") && ir_aos.contains("bb_1_fv")
+        let fast_aos = std.text.split_once(std.text.split_once(ir_aos, "cow_fv_enter_")?.after, "\nbb_1:\n")?.before
+        assert !fast_aos.contains("bf_cow_") && !fast_aos.contains("idx_trap_")
+        ir_judge(cc, "cow_fast_aos_read_replace", ir_aos)?
+
+        // 2. Conditional AoS write with non-owning Drop/DropValue in merge block.
+        let p_xs_re_p = BirPlace { root: 0u32, projections: [
+            BirProj.Field { field_idx: 0u64, field_ty: 5u32 },
+            BirProj.Index { index: 3u32, elem_ty: 4u32, bounds: Bounds.Proved },
+            BirProj.Field { field_idx: 0u64, field_ty: 1u32 },
+        ] }
+        let p_xs_re_w = BirPlace { root: 0u32, projections: [
+            BirProj.Field { field_idx: 0u64, field_ty: 5u32 },
+            BirProj.Index { index: 13u32, elem_ty: 4u32, bounds: Bounds.Proved },
+            BirProj.Field { field_idx: 0u64, field_ty: 1u32 },
+        ] }
+        let p_u = BirPlace { root: 3u32, projections: [] }
+        let f_cond = BirFunction {
+            def: 0u32, always_inline: false, budget: .None, overflow: .None,
+            params: [BirParam { name: "xs", slot: 0u32, ty: 6u32, convention: .Inout }, BirParam { name: "n", slot: 1u32, ty: 1u32, convention: .Read }],
+            return_type: 1u32,
+            slots: [
+                BirSlot { id: 0u32, name: "xs", ty: 6u32, kind: .ParamInout },
+                BirSlot { id: 1u32, name: "n", ty: 1u32, kind: .ParamValue },
+                BirSlot { id: 2u32, name: "i", ty: 1u32, kind: .Local },
+                BirSlot { id: 3u32, name: "u", ty: 0u32, kind: .Temp },
+            ],
+            reg_types: [1u32, 1u32, 2u32, 1u32, 1u32, 1u32, 2u32, 1u32, 1u32, 0u32, 1u32, 1u32, 1u32, 1u32, 1u32],
+            blocks: [
+                BirBlock { id: 0u32, label: "entry", insts: [cow_t_const(11u32, .U64, 0u64), ir_probe_inst(.StorePlace { place: p_i.clone(), src: 11u32 })], term: .Jump { target: 1u32 }, loop_origin: .None },
+                BirBlock { id: 1u32, label: "hdr", insts: [
+                    ir_probe_inst(.LoadPlace { dst: 0u32, place: p_i.clone() }),
+                    ir_probe_inst(.LoadPlace { dst: 1u32, place: p_n.clone() }),
+                    ir_probe_inst(.Binary { dst: 2u32, operand_ty: 1u32, op: .Lt, lhs: 0u32, rhs: 1u32 }),
+                ], term: .Branch { cond: 2u32, then_bb: 2u32, else_bb: 5u32, weights: .None }, loop_origin: .None },
+                BirBlock { id: 2u32, label: "check", insts: [
+                    ir_probe_inst(.LoadPlace { dst: 3u32, place: p_i.clone() }),
+                    cow_t_own_inst(.LoadPlace { dst: 4u32, place: p_xs_re_p.clone() }, .Read { dst: 4u32, access: .Root { at: p_xs_re_p }, loan: 0u32 }),
+                    cow_t_const(5u32, .U64, 0u64),
+                    ir_probe_inst(.Binary { dst: 6u32, operand_ty: 1u32, op: .Gt, lhs: 4u32, rhs: 5u32 }),
+                ], term: .Branch { cond: 6u32, then_bb: 3u32, else_bb: 4u32, weights: .None }, loop_origin: .None },
+                BirBlock { id: 3u32, label: "then", insts: [
+                    ir_probe_inst(.LoadPlace { dst: 13u32, place: p_i.clone() }),
+                    cow_t_const(7u32, .U64, 9u64),
+                    cow_t_own_inst(.StorePlace { place: p_xs_re_w.clone(), src: 7u32 }, .Replace { access: .Root { at: p_xs_re_w }, src: .Inspect { reg: 7u32 } }),
+                    ir_probe_inst(.Const { dst: 9u32, value: .Unit }),
+                    ir_probe_inst(.StorePlace { place: p_u.clone(), src: 9u32 }),
+                ], term: .Jump { target: 4u32 }, loop_origin: .None },
+                BirBlock { id: 4u32, label: "latch", insts: [
+                    cow_t_own_inst(.DropSlot { slot: 3u32 }, .Drop { access: .Root { at: p_u }, flag: .None, reuse: .None }),
+                    ir_probe_inst(.LoadPlace { dst: 8u32, place: p_i.clone() }),
+                    cow_t_const(10u32, .U64, 1u64),
+                    ir_probe_inst(.Binary { dst: 12u32, operand_ty: 1u32, op: .IntAddWrap, lhs: 8u32, rhs: 10u32 }),
+                    ir_probe_inst(.StorePlace { place: p_i.clone(), src: 12u32 }),
+                ], term: .Jump { target: 1u32 }, loop_origin: .None },
+                BirBlock { id: 5u32, label: "exit", insts: [cow_t_const(14u32, .U64, 0u64)], term: .Return { value: 14u32, origin: .None }, loop_origin: .None },
+            ],
+            uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+        }
+        attach_slice_test_ownership(mut f_cond)
+        let ir_cond = cow_t_emit(cow_t_aos_wire(0x7634u64, f_cond), rts)?
+        assert ir_cond.contains("cow_pre_1:\n") && ir_cond.contains("bb_1_fv")
+        let fast_cond = std.text.split_once(std.text.split_once(ir_cond, "cow_fv_enter_")?.after, "\nbb_1:\n")?.before
+        assert !fast_cond.contains("bf_cow_") && !fast_cond.contains("idx_trap_")
+        ir_judge(cc, "cow_fast_aos_cond_drop", ir_cond)?
+
+        // 3. Nested `rows.items[r].cbuf.items[i].re = 7` (BOTH outer and inner buffers may be static!).
+        let p_r = BirPlace { root: 1u32, projections: [] }
+        let p_rn = BirPlace { root: 2u32, projections: [] }
+        let p_ri = BirPlace { root: 3u32, projections: [] }
+        let p_nested = BirPlace { root: 0u32, projections: [
+            BirProj.Field { field_idx: 0u64, field_ty: 8u32 },
+            BirProj.Index { index: 3u32, elem_ty: 7u32, bounds: Bounds.Proved },
+            BirProj.Field { field_idx: 0u64, field_ty: 6u32 },
+            BirProj.Field { field_idx: 0u64, field_ty: 5u32 },
+            BirProj.Index { index: 4u32, elem_ty: 4u32, bounds: Bounds.Checked },
+            BirProj.Field { field_idx: 0u64, field_ty: 1u32 },
+        ] }
+        let f_nest = BirFunction {
+            def: 0u32, always_inline: false, budget: .None, overflow: .None,
+            params: [
+                BirParam { name: "rows", slot: 0u32, ty: 9u32, convention: .Inout },
+                BirParam { name: "r", slot: 1u32, ty: 1u32, convention: .Read },
+                BirParam { name: "n", slot: 2u32, ty: 1u32, convention: .Read },
+            ],
+            return_type: 1u32,
+            slots: [
+                BirSlot { id: 0u32, name: "rows", ty: 9u32, kind: .ParamInout },
+                BirSlot { id: 1u32, name: "r", ty: 1u32, kind: .ParamValue },
+                BirSlot { id: 2u32, name: "n", ty: 1u32, kind: .ParamValue },
+                BirSlot { id: 3u32, name: "i", ty: 1u32, kind: .Local },
+            ],
+            reg_types: [1u32, 1u32, 2u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32],
+            blocks: [
+                BirBlock { id: 0u32, label: "entry", insts: [cow_t_const(8u32, .U64, 0u64), ir_probe_inst(.StorePlace { place: p_ri.clone(), src: 8u32 })], term: .Jump { target: 1u32 }, loop_origin: .None },
+                BirBlock { id: 1u32, label: "hdr", insts: [
+                    ir_probe_inst(.LoadPlace { dst: 0u32, place: p_ri.clone() }),
+                    ir_probe_inst(.LoadPlace { dst: 1u32, place: p_rn }),
+                    ir_probe_inst(.Binary { dst: 2u32, operand_ty: 1u32, op: .Lt, lhs: 0u32, rhs: 1u32 }),
+                ], term: .Branch { cond: 2u32, then_bb: 2u32, else_bb: 3u32, weights: .None }, loop_origin: .None },
+                BirBlock { id: 2u32, label: "body", insts: [
+                    ir_probe_inst(.LoadPlace { dst: 3u32, place: p_r }),
+                    ir_probe_inst(.LoadPlace { dst: 4u32, place: p_ri.clone() }),
+                    cow_t_const(5u32, .U64, 7u64),
+                    ir_probe_inst(.StorePlace { place: p_nested, src: 5u32 }),
+                    cow_t_const(6u32, .U64, 1u64),
+                    ir_probe_inst(.Binary { dst: 7u32, operand_ty: 1u32, op: .IntAddWrap, lhs: 4u32, rhs: 6u32 }),
+                    ir_probe_inst(.StorePlace { place: p_ri, src: 7u32 }),
+                ], term: .Jump { target: 1u32 }, loop_origin: .None },
+                BirBlock { id: 3u32, label: "exit", insts: [cow_t_const(9u32, .U64, 0u64)], term: .Return { value: 9u32, origin: .None }, loop_origin: .None },
+            ],
+            uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+        }
+        attach_slice_test_ownership(mut f_nest)
+        let ir_nest = cow_t_emit(cow_t_aos_wire(0x7638u64, f_nest), rts)?
+        assert ir_nest.contains("cow_pre_1:\n") && ir_nest.contains("%cp_oob_") && ir_nest.contains("bb_1_fv")
+        // Preheader checks BOTH outer `rows.items.cap != 0` and inner `cbuf.items.cap != 0`.
+        let pre_nest = std.text.split_once(std.text.split_once(ir_nest, "cow_pre_1:\n")?.after, "cow_fv_enter_")?.before
+        assert std.text.count(pre_nest, " = icmp ne i64 %flv_c_") == 2u64
+        let fast_nest = std.text.split_once(std.text.split_once(ir_nest, "cow_fv_enter_")?.after, "\nbb_1:\n")?.before
+        assert !fast_nest.contains("bf_cow_") && !fast_nest.contains("idx_trap_")
+        ir_judge(cc, "cow_fast_nested_vec_row", ir_nest)?
+
+        // 4. Counted slice loop with unproved `n` (`dst[i] = src[i] + 1`, `src` SsaSlice + `dst` Ptr Slice).
+        let p_sn = BirPlace { root: 2u32, projections: [] }
+        let p_si = BirPlace { root: 3u32, projections: [] }
+        let p_src_i = BirPlace { root: 1u32, projections: [BirProj.Index { index: 3u32, elem_ty: 1u32, bounds: Bounds.Checked }] }
+        let p_dst_i = BirPlace { root: 0u32, projections: [BirProj.Index { index: 3u32, elem_ty: 1u32, bounds: Bounds.Checked }] }
+        let f_sl = BirFunction {
+            def: 0u32, always_inline: false, budget: .None, overflow: .None,
+            params: [
+                BirParam { name: "dst", slot: 0u32, ty: 10u32, convention: .Inout },
+                BirParam { name: "src", slot: 1u32, ty: 10u32, convention: .Read },
+                BirParam { name: "n", slot: 2u32, ty: 1u32, convention: .Read },
+            ],
+            return_type: 1u32,
+            slots: [
+                BirSlot { id: 0u32, name: "dst", ty: 10u32, kind: .ParamInout },
+                BirSlot { id: 1u32, name: "src", ty: 10u32, kind: .ParamBorrow },
+                BirSlot { id: 2u32, name: "n", ty: 1u32, kind: .ParamValue },
+                BirSlot { id: 3u32, name: "i", ty: 1u32, kind: .Local },
+            ],
+            reg_types: [1u32, 1u32, 2u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32],
+            blocks: [
+                BirBlock { id: 0u32, label: "entry", insts: [cow_t_const(8u32, .U64, 0u64), ir_probe_inst(.StorePlace { place: p_si.clone(), src: 8u32 })], term: .Jump { target: 1u32 }, loop_origin: .None },
+                BirBlock { id: 1u32, label: "hdr", insts: [
+                    ir_probe_inst(.LoadPlace { dst: 0u32, place: p_si.clone() }),
+                    ir_probe_inst(.LoadPlace { dst: 1u32, place: p_sn }),
+                    ir_probe_inst(.Binary { dst: 2u32, operand_ty: 1u32, op: .Lt, lhs: 0u32, rhs: 1u32 }),
+                ], term: .Branch { cond: 2u32, then_bb: 2u32, else_bb: 3u32, weights: .None }, loop_origin: .None },
+                BirBlock { id: 2u32, label: "body", insts: [
+                    ir_probe_inst(.LoadPlace { dst: 3u32, place: p_si.clone() }),
+                    ir_probe_inst(.LoadPlace { dst: 4u32, place: p_src_i }),
+                    cow_t_const(5u32, .U64, 1u64),
+                    ir_probe_inst(.Binary { dst: 6u32, operand_ty: 1u32, op: .IntAddWrap, lhs: 4u32, rhs: 5u32 }),
+                    ir_probe_inst(.StorePlace { place: p_dst_i, src: 6u32 }),
+                    ir_probe_inst(.Binary { dst: 7u32, operand_ty: 1u32, op: .IntAddWrap, lhs: 3u32, rhs: 5u32 }),
+                    ir_probe_inst(.StorePlace { place: p_si, src: 7u32 }),
+                ], term: .Jump { target: 1u32 }, loop_origin: .None },
+                BirBlock { id: 3u32, label: "exit", insts: [cow_t_const(9u32, .U64, 0u64)], term: .Return { value: 9u32, origin: .None }, loop_origin: .None },
+            ],
+            uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+        }
+        attach_slice_test_ownership(mut f_sl)
+        let ir_sl = cow_t_emit(cow_t_aos_wire(0x763Cu64, f_sl), rts)?
+        assert ir_sl.contains("cow_pre_1:\n") && ir_sl.contains("bb_1_fv")
+        let fast_sl = std.text.split_once(std.text.split_once(ir_sl, "cow_fv_enter_")?.after, "\nbb_1:\n")?.before
+        assert !fast_sl.contains("idx_trap_") && !fast_sl.contains("oob_")
+        assert !fast_sl.contains("!alias.scope")
+        ir_judge(cc, "cow_fast_slice_unproved_n", ir_sl)?
+
+        // 5. `u32` counted loop (`for i in 0u32..n { xs[i.to_u64()].re = 1 }`).
+        let p_u32_n = BirPlace { root: 1u32, projections: [] }
+        let p_u32_i = BirPlace { root: 2u32, projections: [] }
+        let p_u32_xs = BirPlace { root: 0u32, projections: [
+            BirProj.Field { field_idx: 0u64, field_ty: 5u32 },
+            BirProj.Index { index: 4u32, elem_ty: 4u32, bounds: Bounds.Checked },
+            BirProj.Field { field_idx: 0u64, field_ty: 1u32 },
+        ] }
+        let f_u32 = BirFunction {
+            def: 0u32, always_inline: false, budget: .None, overflow: .None,
+            params: [BirParam { name: "xs", slot: 0u32, ty: 6u32, convention: .Inout }, BirParam { name: "n", slot: 1u32, ty: 3u32, convention: .Read }],
+            return_type: 1u32,
+            slots: [
+                BirSlot { id: 0u32, name: "xs", ty: 6u32, kind: .ParamInout },
+                BirSlot { id: 1u32, name: "n", ty: 3u32, kind: .ParamValue },
+                BirSlot { id: 2u32, name: "i", ty: 3u32, kind: .Local },
+            ],
+            reg_types: [3u32, 3u32, 2u32, 3u32, 1u32, 1u32, 3u32, 3u32, 3u32, 1u32],
+            blocks: [
+                BirBlock { id: 0u32, label: "entry", insts: [cow_t_const(8u32, .U32, 0u64), ir_probe_inst(.StorePlace { place: p_u32_i.clone(), src: 8u32 })], term: .Jump { target: 1u32 }, loop_origin: .None },
+                BirBlock { id: 1u32, label: "hdr", insts: [
+                    ir_probe_inst(.LoadPlace { dst: 0u32, place: p_u32_i.clone() }),
+                    ir_probe_inst(.LoadPlace { dst: 1u32, place: p_u32_n }),
+                    ir_probe_inst(.Binary { dst: 2u32, operand_ty: 3u32, op: .Lt, lhs: 0u32, rhs: 1u32 }),
+                ], term: .Branch { cond: 2u32, then_bb: 2u32, else_bb: 3u32, weights: .None }, loop_origin: .None },
+                BirBlock { id: 2u32, label: "body", insts: [
+                    ir_probe_inst(.LoadPlace { dst: 3u32, place: p_u32_i.clone() }),
+                    ir_probe_inst(.Cast { dst: 4u32, src_ty: 3u32, dst_ty: 1u32, kind: .IntExtendUnsigned, src: 3u32 }),
+                    cow_t_const(5u32, .U64, 1u64),
+                    ir_probe_inst(.StorePlace { place: p_u32_xs, src: 5u32 }),
+                    cow_t_const(6u32, .U32, 1u64),
+                    ir_probe_inst(.Binary { dst: 7u32, operand_ty: 3u32, op: .IntAddWrap, lhs: 3u32, rhs: 6u32 }),
+                    ir_probe_inst(.StorePlace { place: p_u32_i, src: 7u32 }),
+                ], term: .Jump { target: 1u32 }, loop_origin: .None },
+                BirBlock { id: 3u32, label: "exit", insts: [cow_t_const(9u32, .U64, 0u64)], term: .Return { value: 9u32, origin: .None }, loop_origin: .None },
+            ],
+            uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+        }
+        attach_slice_test_ownership(mut f_u32)
+        let ir_u32 = cow_t_emit(cow_t_aos_wire(0x7640u64, f_u32), rts)?
+        assert ir_u32.contains("cow_pre_1:\n") && ir_u32.contains("%flv_lim32_") && ir_u32.contains("bb_1_fv")
+        let fast_u32 = std.text.split_once(std.text.split_once(ir_u32, "cow_fv_enter_")?.after, "\nbb_1:\n")?.before
+        assert !fast_u32.contains("bf_cow_") && !fast_u32.contains("idx_trap_")
+        ir_judge(cc, "cow_fast_u32_counter", ir_u32)?
+    }
+}

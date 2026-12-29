@@ -811,7 +811,7 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
                 _ => fail BodyGap { reason: "invalid slice projection" }
             }
             let idx = reg_ssa(fe, index)
-            if !(bounds is Bounds.Proved) { bounds_branch(mut out, mut fe, idx, len) }
+            if !(bounds is Bounds.Proved) && !fe.bounds_proved_loop { bounds_branch(mut out, mut fe, idx, len) }
             let n = fresh_tmp(mut fe)
             first = step
             ty = elem_ty
