@@ -6,6 +6,7 @@
 ///   `wasm32`, BIR VM, and re-entrant calls).
 /// - `SimPool.par_chunks_mut`: provably disjoint contiguous mutable sub-slice processing using
 ///   `std.rt.SlicePin<T>` + `std.rt.rt_slice_mut_at<T>` with zero `unsafe` in user code.
+/// - Dispatches of several threads share the workers without waiting for each other.
 /// - `ColorGraphProof` + `SimPool.par_disjoint_scatter`: graph-colored parallel scatter where
 ///   `ColorGraphProof.verify` certifies every color batch's target indices are strictly in-bounds
 ///   and pairwise disjoint, granting exclusive `mut T` access per element in parallel with zero

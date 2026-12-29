@@ -154,3 +154,49 @@ test "SimPool nested re-entrant call runs serially without deadlock" {
     })
     assert Atomic.load<u64>(total, Ordering.Relaxed) == 64u64
 }
+
+/// What one of several threads does with the pool at the same time. Returns how much came out wrong.
+priv fn sim_pool_caller(who: u64) -> u64 {
+    let wrong: u64 = 0u64
+    let rows: Vec<u64> = Vec.filled(1000u64, 0u64)
+    for round in 0u64..400u64 {
+        let base = who * 1_000_000u64 + round * 1000u64
+        SimPool.par_chunks_mut<u64>(mut rows.slice_mut(0u64, 1000u64), 40u64, |c, mut some| {
+            for j in 0u64..some.len() { some[j] = base + c * 40u64 + j }
+        })
+        for j in 0u64..1000u64 { if rows[j] != base + j { wrong += 1u64 } }
+        // Each thread of a job has a number of its own below the job's size, and the caller has 0.
+        let taken = Atomic.new<u64>(0u64)
+        let taken_addr = std.rt.atomic_addr<u64>(taken)
+        let twice = Atomic.new<u64>(0u64)
+        let twice_addr = std.rt.atomic_addr<u64>(twice)
+        SimPool.run_scoped(5u64, |id| {
+            let before = std.rt.atomic_fetch_or_at<u64>(taken_addr, 1u64 << id, Ordering.AcqRel)
+            if id >= 5u64 || (before & (1u64 << id)) != 0u64 {
+                let _ = std.rt.atomic_fetch_add_at<u64>(twice_addr, 1u64, Ordering.Relaxed)
+            }
+        })
+        if (Atomic.load<u64>(taken, Ordering.Acquire) & 1u64) == 0u64 { wrong += 1u64 }
+        wrong += Atomic.load<u64>(twice, Ordering.Acquire)
+    }
+    wrong
+}
+
+@timeout(ms: 60000)
+test "SimPool dispatches of several threads run at the same time without mixing their work" {
+    if std.os.target() is .Wasm || std.perf.steps() != 0u64 { return }
+    provide { std.sys.Threads.Live } {
+        // More callers than slots, so that some have to work alone.
+        let callers: Vec<std.sys.Thread<u64>> = Vec.new_linear<std.sys.Thread<u64>>()
+        for who in 0u64..12u64 {
+            match std.sys.Thread.spawn(who, { move id => sim_pool_caller(id) }) {
+                .Ok(t) => callers.push_linear(move t)
+                .Err(_) => {}
+            }
+        }
+        assert callers.len() > 1u64
+        let wrong: u64 = 0u64
+        for t in move callers { wrong += std.sys.Thread.join(move t) }
+        assert wrong == 0u64
+    }
+}
