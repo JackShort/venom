@@ -3677,8 +3677,9 @@ test "emit leased batch helpers clamp slot acquisition to batch length and relea
         // Compile a tiny POSIX flock probe with the test C compiler instead of spawning python3:
         // writes the count of exclusively locked slot.{0..3} files to stderr using LOCK_SH so
         // concurrent probes never contend on unlocked slots, and when argv[2] is non-empty holds
-        // an exclusive lock there for 50 ms so overlapping children fail with exit code 42.
-        let c_src = "#define _DEFAULT_SOURCE\n#define _DARWIN_C_SOURCE\n#include <errno.h>\n#include <fcntl.h>\n#include <stdio.h>\n#include <sys/file.h>\n#include <time.h>\n#include <unistd.h>\nint main(int argc, char **argv) {\n  if (argc < 3) return 41;\n  const char *d = argv[1], *sp = argv[2];\n  int sfd = -1;\n  if (sp[0] != '\\0') {\n    sfd = open(sp, O_RDWR | O_CREAT, 0600);\n    if (sfd < 0) return 41;\n    if (flock(sfd, LOCK_EX | LOCK_NB) != 0) { close(sfd); return 42; }\n  }\n  int n = 0;\n  for (int i = 0; i < 4; i++) {\n    char p[4096];\n    int len = snprintf(p, sizeof(p), \"%s/slot.%d\", d, i);\n    if (len < 0 || (size_t)len >= sizeof(p)) { if (sfd >= 0) close(sfd); return 43; }\n    int fd = open(p, O_RDONLY);\n    if (fd < 0) { if (errno == ENOENT) continue; if (sfd >= 0) close(sfd); return 43; }\n    if (flock(fd, LOCK_SH | LOCK_NB) == 0) {\n      (void)flock(fd, LOCK_UN);\n    } else if (errno == EAGAIN || errno == EACCES || errno == EWOULDBLOCK) {\n      n++;\n    } else {\n      close(fd); if (sfd >= 0) close(sfd); return 43;\n    }\n    close(fd);\n  }\n  if (sp[0] != '\\0') { struct timespec ts = { 0, 50000000L }; (void)nanosleep(&ts, NULL); }\n  fprintf(stderr, \"%d\\n\", n);\n  if (sfd >= 0) close(sfd);\n  return 0;\n}\n"
+        // an exclusive lock there for 50 ms so overlapping children fail with exit code 42. With
+        // argv[3] and argv[4] it creates the first after counting and ends only once the second is there.
+        let c_src = "#define _DEFAULT_SOURCE\n#define _DARWIN_C_SOURCE\n#include <errno.h>\n#include <fcntl.h>\n#include <stdio.h>\n#include <sys/file.h>\n#include <time.h>\n#include <unistd.h>\nint main(int argc, char **argv) {\n  if (argc < 3) return 41;\n  const char *d = argv[1], *sp = argv[2];\n  int sfd = -1;\n  if (sp[0] != '\\0') {\n    sfd = open(sp, O_RDWR | O_CREAT, 0600);\n    if (sfd < 0) return 41;\n    if (flock(sfd, LOCK_EX | LOCK_NB) != 0) { close(sfd); return 42; }\n  }\n  int n = 0;\n  for (int i = 0; i < 4; i++) {\n    char p[4096];\n    int len = snprintf(p, sizeof(p), \"%s/slot.%d\", d, i);\n    if (len < 0 || (size_t)len >= sizeof(p)) { if (sfd >= 0) close(sfd); return 43; }\n    int fd = open(p, O_RDONLY);\n    if (fd < 0) { if (errno == ENOENT) continue; if (sfd >= 0) close(sfd); return 43; }\n    if (flock(fd, LOCK_SH | LOCK_NB) == 0) {\n      (void)flock(fd, LOCK_UN);\n    } else if (errno == EAGAIN || errno == EACCES || errno == EWOULDBLOCK) {\n      n++;\n    } else {\n      close(fd); if (sfd >= 0) close(sfd); return 43;\n    }\n    close(fd);\n  }\n  if (sp[0] != '\\0') { struct timespec ts = { 0, 50000000L }; (void)nanosleep(&ts, NULL); }\n  if (argc > 4) {\n    int made = open(argv[3], O_RDWR | O_CREAT, 0600);\n    if (made < 0) return 44;\n    close(made);\n    struct timespec step = { 0, 10000000L };\n    for (int i = 0; access(argv[4], F_OK) != 0; i++) {\n      if (i == 1000) return 45;\n      (void)nanosleep(&step, NULL);\n    }\n  }\n  fprintf(stderr, \"%d\\n\", n);\n  if (sfd >= 0) close(sfd);\n  return 0;\n}\n"
         {
             let fd = std.os.open(probe_c, std.os.O_CREAT | std.os.O_WRONLY | std.os.O_TRUNC, 0o644u32)?
             defer { std.os.close_quiet(move fd) }
@@ -3717,8 +3718,11 @@ test "emit leased batch helpers clamp slot acquisition to batch length and relea
         blood.drive_core.jobserver_release(mut check4)
 
         // Two-item run_batch with width=8 and cap=4 holds strictly 2 slots, then releases them.
-        let cmds: Vec<std.sys.Command> = [cc_test_probe_cmd(probe_bin, dir, ""), cc_test_probe_cmd(probe_bin, dir, "")]
-        let b_outs = emit_run_batch_leased(cmds, 8u64)?
+        // A batch gives a slot back as soon as a child ends, so both children count before either does.
+        let pair: Vec<std.sys.Command> = [cc_test_probe_cmd(probe_bin, dir, ""), cc_test_probe_cmd(probe_bin, dir, "")]
+        pair[0].args.push("$base/left"); pair[0].args.push("$base/right")
+        pair[1].args.push("$base/right"); pair[1].args.push("$base/left")
+        let b_outs = emit_run_batch_leased(pair, 8u64)?
         assert b_outs.len() == 2u64
         assert b_outs[0].status is std.sys.Exit.Code { code: 0 } && std.text.trim(b_outs[0].stderr) == "2"
         assert b_outs[1].status is std.sys.Exit.Code { code: 0 } && std.text.trim(b_outs[1].stderr) == "2"

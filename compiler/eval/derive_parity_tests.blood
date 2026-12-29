@@ -674,6 +674,9 @@ test "derive parity: std.Draw and std.SoA match across Reflect round-trips" {
         "std.Option",
         "std.NotFound",
         "std.Default",
+        "std.soa_vec_with_capacity_32",
+        "std.soa_vec_reserve_32",
+        "std.soa_vec_push_32",
     ]
     let s_soa = dp_seal("Point", dp_point_shape(), "SoA", "std.SoA", [], dp_base_types(), [], soa_uses, [])
     let direct = std.derive_soa(s_soa.schema.clone())
@@ -681,12 +684,13 @@ test "derive parity: std.Draw and std.SoA match across Reflect round-trips" {
     let from_rt = std.derive_soa(srt_soa.clone())
     let plan_rt = dp_roundtrip_plan(direct.clone())?
     let std.meta.DerivePlan.Items { items: i1, .. } = direct else { assert false; return }
-    assert i1.len() == 21u64
+    assert i1.len() == 25u64
     assert dp_item_key(i1[0]).starts_with("struct:${dp_str("Point.SoA")}:false:")
     assert i1[0] is std.meta.Item.Struct { fields: sf0, .. } && sf0.len() == 3u64 && sf0[0].private && sf0[1].private && sf0[2].private
     assert i1[1] is std.meta.Item.Struct { name: "Point.SoA.View", fields: sf1, .. } && sf1.len() == 3u64 && !sf1[0].private && !sf1[1].private && !sf1[2].private
     assert i1[2] is std.meta.Item.Struct { name: "Point.SoA.Ref", fields: sf2, .. } && sf2.len() == 3u64 && !sf2[0].private && !sf2[1].private && !sf2[2].private
     assert i1[3] is std.meta.Item.Struct { name: "Point.SoA.Iter", fields: sf3, .. } && sf3.len() == 3u64 && sf3[0].private && sf3[1].private && sf3[2].private
+    assert i1[21] is std.meta.Item.Struct { name: "Point.SoA.Chunk4", fields: sf4, .. } && sf4.len() == 3u64 && !sf4[0].private && !sf4[1].private && !sf4[2].private
     dp_check_items_equal(direct.clone(), plan_rt)?
     dp_check_items_equal(direct, from_rt)?
 

@@ -364,6 +364,24 @@ test "shared ThinLTO partition rejects replaced ld.lld, retargeted symlink, and 
     }
 }
 
+/// The digest the shared ThinLTO proof gives the stand-in `ld.lld` at `lld_path`. The stand-in cannot
+/// run, so on macOS the search prefers an `lld` that Homebrew installed. There [[tool_content]], which
+/// the proof asks, answers for the stand-in directly.
+priv fn thinlto_test_lld_digest(
+    tc_cache: str, clang: str, lld_path: str, choice: blood.drive_core.ElfLinkChoice,
+) -> Option<blood.Hash> needs { std.os.Libc } {
+    let target = blood.drive_core.LINUX_X64
+    if emit_thinlto_prove_linker(tc_cache, target, clang, clang, choice.clone(), []) is .Some(proved) {
+        return .Some(proved.digest)
+    }
+    let found = blood.drive_core.resolve_elf_lld(blood.drive_core.ElfLldRequest {
+        target, cc_path: clang.clone(), raw_cc: .Some(clang.clone()), ld_flags: [],
+        target_triple: .Some(choice.target_triple.clone()),
+    })
+    if !std.os.macos() || found.lld == choice.lld { return .None }
+    tool_content(tc_cache, lld_path, "elf-lld-at")
+}
+
 test "shared ThinLTO ELF proof follows tool_content build-ID contract and BLOOD_VERIFY=1" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc } {
@@ -398,37 +416,27 @@ test "shared ThinLTO ELF proof follows tool_content build-ID contract and BLOOD_
 
         // Default mode trusts the embedded NT_GNU_BUILD_ID (matching prove_native_inputs/clang).
         thinlto_test_write_exec_bytes(lld_path, elf_a.view_of())?
-        let .Some(proved_a) = emit_thinlto_prove_linker(
-            tc_cache, linux_x64, clang, clang, choice.clone(), [],
-        ) else { assert false; return }
+        let .Some(proved_a) = thinlto_test_lld_digest(tc_cache, clang, lld_path, choice) else { assert false; return }
         let want_id_a = blood.digest("b2.emit.tool-elf-build-id.v1", id_a.view_of())
-        assert proved_a.digest == want_id_a
+        assert proved_a == want_id_a
 
         // A changed build ID produces a distinct digest under default mode.
         thinlto_test_write_exec_bytes(lld_path, elf_b_id.view_of())?
-        let .Some(proved_b_id) = emit_thinlto_prove_linker(
-            tc_cache, linux_x64, clang, clang, choice.clone(), [],
-        ) else { assert false; return }
-        assert proved_b_id.digest != proved_a.digest
+        let .Some(proved_b_id) = thinlto_test_lld_digest(tc_cache, clang, lld_path, choice) else { assert false; return }
+        assert proved_b_id != proved_a
 
         // A same-build-ID payload edit keeps the ID digest by default, and diverges under
         // BLOOD_VERIFY=1 (full-file BLAKE3).
         thinlto_test_write_exec_bytes(lld_path, elf_a_patched.view_of())?
-        let .Some(proved_patched) = emit_thinlto_prove_linker(
-            tc_cache, linux_x64, clang, clang, choice.clone(), [],
-        ) else { assert false; return }
-        assert proved_patched.digest == proved_a.digest
+        let .Some(proved_patched) = thinlto_test_lld_digest(tc_cache, clang, lld_path, choice) else { assert false; return }
+        assert proved_patched == proved_a
 
         blood.drive_core.host_setenv("BLOOD_VERIFY", "1")
-        let .Some(verify_patched) = emit_thinlto_prove_linker(
-            tc_cache, linux_x64, clang, clang, choice.clone(), [],
-        ) else { assert false; return }
+        let .Some(verify_patched) = thinlto_test_lld_digest(tc_cache, clang, lld_path, choice) else { assert false; return }
         thinlto_test_write_exec_bytes(lld_path, elf_a.view_of())?
-        let .Some(verify_a) = emit_thinlto_prove_linker(
-            tc_cache, linux_x64, clang, clang, choice, [],
-        ) else { assert false; return }
-        assert verify_a.digest != verify_patched.digest
-        assert verify_a.digest != proved_a.digest
+        let .Some(verify_a) = thinlto_test_lld_digest(tc_cache, clang, lld_path, choice) else { assert false; return }
+        assert verify_a != verify_patched
+        assert verify_a != proved_a
     }
 }
 

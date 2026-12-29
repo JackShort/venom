@@ -312,7 +312,7 @@ test "native trap: every BirTrapKind maps to trap_name and BoundsWithIndex stays
             seen += 1
         }
     }
-    assert seen == 15
+    assert seen == 16
     assert NativeTrap.Kind(.BoundsCheck).symbol() == "bounds_check"
     assert NativeTrap.BoundsWithIndex.symbol() == "bounds"
     assert NativeTrap.BoundsWithIndex.loads_bounds_args()

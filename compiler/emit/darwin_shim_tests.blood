@@ -957,7 +957,8 @@ test "darwin shim: unverified driver identity never caches native objects" {
         }
         let wrap_src = "$root/wrap.c"
         let wrapper = "$root/cc-wrapper"
-        shim_test_build_wrapper(real_cc, wrap_src, wrapper, real_cc)?
+        // Built with the host's `cc`: on macOS the resolved driver behind it knows no SDK by itself.
+        shim_test_build_wrapper(host_cc, wrap_src, wrapper, real_cc)?
         let wrap_fd = std.os.open(wrapper, std.os.O_RDONLY, 0u32)?
         defer { std.os.close_quiet(move wrap_fd) }
         std.os.fchmod(wrap_fd.raw, 0o111u32)?

@@ -427,7 +427,7 @@ test "lift cfg remaps every op operand kind and refuses or names SelfRef" {
     blood.Column.append(mut locals, blood.cfg.CfgLocal { ty: u, binder: blood.Binder.View })
     let ids = Map.new<blood.ClosureId, blood.ClosureId>()
     ids.insert(blood.Ordinal.of(2), blood.Ordinal.of(0))
-    let out = lift_project(src.clone(), map, locals, ids, .NoSelfRef)?
+    let out = lift_project(src, map, locals, ids, .NoSelfRef)?
     let s0: blood.cfg.UseId = blood.Ordinal.of(0)
     assert out.ops.rows[0] == blood.cfg.Op.Read { dst: t0, site: s0 }
     assert out.ops.rows[1] == blood.cfg.Op.Fill { dst: blood.Ordinal.of(0), src: t0 }
