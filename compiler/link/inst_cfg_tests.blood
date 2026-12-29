@@ -694,7 +694,7 @@ test "EL-33: instantiation shifts closure and capture_facts header.from once and
     assert inst_cfg_cb_index(out.capture_facts[0].body.closures.rows[0].body.header.from[0]) == Option.Some(3u32)
 
     // Lifting closure 0 must bind the ceiling to lifted formal 0 (the callback), not state local 1.
-    let lifted0 = lift_cfg_body(out, 0)?
+    let lifted0 = lift_cfg_body(out, 0, .NoSelfRef)?
     lifted0.validate()?
     assert lifted0.header.param_count == 3
     assert lifted0.header.from.len() == 1
@@ -703,7 +703,7 @@ test "EL-33: instantiation shifts closure and capture_facts header.from once and
     assert lifted0.header.from[0].origins[0].param == 0u32
 
     // Lifting closure 1 must keep the empty ceiling on lifted formal 0 instead of dropping it.
-    let lifted1 = lift_cfg_body(out, 1)?
+    let lifted1 = lift_cfg_body(out, 1, .NoSelfRef)?
     lifted1.validate()?
     assert lifted1.header.param_count == 1
     assert lifted1.header.from.len() == 1
@@ -1375,6 +1375,13 @@ test "b1601: inst_self_calls_here short-circuits behind same_types and shares ev
     let r_empty = inst_self_calls_here(blood.Callee.SelfRef, mut empty_types, mut match_ev2, own_args, own_ev, evs, env, self_def)?
     assert r_empty is blood.Callee.SelfRef
     assert empty_types.len() == 0u64 && match_ev2.len() == 0u64
+
+    // A closure's body is lifted into a definition of its own, so its call keeps naming the instance.
+    let cl_types: Vec<blood.TyId> = []
+    let cl_ev: Vec<blood.EvidenceId> = [a_id, a_sub, other_id]
+    let r_closure = inst_self_calls_here(blood.Callee.SelfRef, mut cl_types, mut cl_ev, own_args, own_ev, evs, env, self_def, true)?
+    assert r_closure is blood.Callee.SelfRef
+    assert cl_types == own_args && cl_ev.len() == 3u64
 
     // Matching type args with later mismatched evidence returns Slot and keeps payload intact.
     let bad_types: Vec<blood.TyId> = [t0]

@@ -50,6 +50,8 @@ priv struct XOut {
     priv evidence: Vec<blood.Evidence>
     priv closures: blood.Column<blood.ClosureId, CfgClosure>
     priv linear_params: Vec<u32> = []
+    /// The caller's own `needs`, which a call of itself (`Callee.SelfRef`) takes.
+    priv needs: Vec<blood.SlotPath> = []
     /// Caller rigid type parameters carrying a `std.Storable` grant in `caller.evidence`,
     /// snapshotted once before splicing so `x_ty_walk(..., MayHoldRef)` honors existing bounds
     /// without being affected by spliced callees.
@@ -181,6 +183,7 @@ pub fn expand_cfg(caller: Cfg, env: blood.Sigs, own_def: blood.Hash, kind: blood
         env: env.clone(), kind: kind.clone(), bodies, types: caller.types.clone(), locals: caller.locals.clone(),
         evidence: caller.evidence.clone(), closures: caller.closures.clone(),
         linear_params: caller.header.linear_params.clone(),
+        needs: caller.header.needs.clone(),
         storable_params: x_storable_params(caller.types, env, caller.evidence, kind),
     }
     let first = x.closures.rows.len()

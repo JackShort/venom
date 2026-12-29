@@ -384,6 +384,7 @@ priv fn x_op_needs_arena_in(x: XOut, body: Cfg, op: Op) -> bool {
     // was met with names that method (`Impl.op_needs`, `Layer.needs`).
     if callee is blood.Callee.Slot || callee is blood.Callee.SelfRef { if x_evidence_needs_arena(x, evidence) { return true } }
     if callee is blood.Callee.Slot { slot } && x_slot_needs_arena(x, slot) { return true }
+    if callee is blood.Callee.SelfRef && x_needs_arena(x, std.u32.MAX, x.needs) { return true }
     // A service or layer op whose own signature takes the arena, or a bound met by an
     // impl whose method for it does (`Impl.op_needs`, `Layer.needs`): a lifted closure
     // has no `needs` slot and no open block, so the call would find no arena in its frame.
@@ -414,11 +415,11 @@ priv fn x_closure_liftable(x: XOut, cl: CfgClosure, depth: u64) -> bool {
             }
             Op.Call { callee, evidence, .. } => {
                 if callee is blood.Callee.Local { local } && cl.captures.contains(blood.Ordinal.of(local.to_u64())) { return false }
-                if callee is blood.Callee.SelfRef || callee is blood.Callee.Member { return false }
+                if callee is blood.Callee.Member { return false }
                 for ev in evidence { if x_ev_reaches_ambient_bound(x.kind, x.evidence, ev, 0) { return false } }
             }
             Op.Pure { scalar: Scalar.Const { target }, .. } => {
-                if target is blood.Callee.SelfRef || target is blood.Callee.Member { return false }
+                if target is blood.Callee.Member { return false }
             }
             Op.Intrinsic { closure: .Some(closure), .. } => {
                 let ci = blood.Ordinal.index(closure)
@@ -434,20 +435,20 @@ priv fn x_closure_liftable(x: XOut, cl: CfgClosure, depth: u64) -> bool {
 priv const X_BLOCK_DEPTH_MSG: str = "a block nested too deeply cannot be called inside a closure or forked task"
 
 /// Checks that a caller block literal can be spliced inside a lifted callee closure body: no
-/// enclosing recursive `SelfRef`/`Member` (which `lift_cfg` refuses) and no `std.mem.Arena` use
+/// recursion group's `Member` (a lifted graph states no group) and no `std.mem.Arena` use
 /// outside a local `Op.Enter .. Op.Leave` region inside the block itself. Unlike
 /// `x_closure_liftable`, `Evidence.Bound` (caller `needs`) and nested capturing closures remain
 /// allowed so `blood.own` and `crossing` check and instantiate them on the enclosing caller.
 priv fn x_block_ok_in_lifted(x: XOut, body: Cfg, depth: u64) -> Option<str> {
     if depth >= 16 { return Option.Some { value: X_BLOCK_DEPTH_MSG } }
-    let self_msg = "a block that calls its enclosing recursive function cannot be called inside a closure or forked task"
+    let group_msg = "a block that calls its enclosing recursion group cannot be called inside a closure or forked task"
     let arena_msg = "a block that uses the caller's arena region cannot be called inside a closure or forked task"
     let has_region = false
     for op in body.ops.rows {
         match op {
             Op.Enter | Op.Leave => { has_region = true }
-            Op.Call { callee, .. } => if callee is blood.Callee.SelfRef || callee is blood.Callee.Member { return Option.Some { value: self_msg } }
-            Op.Pure { scalar: Scalar.Const { target }, .. } => if target is blood.Callee.SelfRef || target is blood.Callee.Member { return Option.Some { value: self_msg } }
+            Op.Call { callee, .. } => if callee is blood.Callee.Member { return Option.Some { value: group_msg } }
+            Op.Pure { scalar: Scalar.Const { target }, .. } => if target is blood.Callee.Member { return Option.Some { value: group_msg } }
             Op.Pure | Op.Read | Op.Fill | Op.Bind | Op.Make | Op.Intrinsic | Op.Closure | Op.Assert | Op.ScopeEnd | Op.SpliceMut => ()
         }
     }

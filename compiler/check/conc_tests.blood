@@ -2036,7 +2036,8 @@ test "conc fork keeps Open..Seal in one block in if, loop, and defer and reuses 
     }
     let oi = outer_idx ?? fail emit_malformed()
     let ph = blood.Hash { a: 771, b: 0, c: 0, d: 0 }
-    let lifted = blood.link.lift_cfg(ph, g_nest, sigs, oi)?
+    let own = blood.DefSubject.Definition { hi: 771, lo: 1 }
+    let lifted = blood.link.lift_cfg(ph, own, g_nest, sigs, oi)?
     let l_spans = ct_all_fork_spans_single_block(lifted.cfg)
     assert l_spans >= 2u64
     let l_seen = Set.new<blood.ClosureId>()
@@ -2050,7 +2051,7 @@ test "conc fork keeps Open..Seal in one block in if, loop, and defer and reuses 
     assert l_opens == l_spans && l_seen.len() == 1u64
     // Every closure carried by the lifted outer worker (inner workers and cleanups) lifts too.
     for ci in 0..lifted.cfg.closures.rows.len() {
-        let _ = blood.link.lift_cfg(lifted.target, lifted.cfg, lifted.env, ci.to_u32())?
+        let _ = blood.link.lift_cfg(lifted.target, own, lifted.cfg, lifted.env, ci.to_u32())?
     }
 }
 

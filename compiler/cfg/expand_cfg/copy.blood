@@ -854,8 +854,8 @@ fn x_term(m: XMap, ids: Renames, term: Term, site: blood.Site) -> Term fails { E
 
 /// A separate graph copied whole into the shared tables: a callee's closure body. Calls to callee
 /// block formals (`XLocal.Block`) inside it are spliced inline here (rejecting exits that would
-/// leave the closure, and for lifted closures rejecting unscoped caller arenas or `SelfRef` /
-/// `Member` calls), returning every newly captured outer local for enclosing closures to capture.
+/// leave the closure, and for lifted closures rejecting unscoped caller arenas or `Member` calls),
+/// returning every newly captured outer local for enclosing closures to capture.
 priv fn x_copy_body(mut x: XOut, src: Cfg, m: XMap, move alias_targets: Vec<Option<XAlias>>, is_inline: bool, suppress_all: bool) -> (Cfg, Vec<(blood.LocalId, blood.Binder)>) fails { ExpandCfgStop } {
     if m.copy_depth >= 64u32 || src.closures.rows.len() != 0 { fail x_bad() }
     let site = blood.Site.Whole

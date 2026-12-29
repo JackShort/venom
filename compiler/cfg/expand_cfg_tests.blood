@@ -3548,7 +3548,7 @@ test "P173: @inline callee in lifted closure catches handled failure and refuses
     assert xt_lift_refusal(xt_raising_caller(sigs, err)?, sigs, move bodies_plain).contains("uncaught failure")
 }
 
-test "P173: @inline callee in lifted closure accepts local arena region and refuses caller arena or SelfRef" {
+test "P173: @inline callee in lifted closure accepts local arena region and SelfRef and refuses caller arena" {
     let sigs = xt_sigs_with_spawn()
 
     // Local `Op.Enter..Op.Leave` inside the block covers slice `Op.Make` cleanly.
@@ -3576,7 +3576,7 @@ test "P173: @inline callee in lifted closure accepts local arena region and refu
     b_arena.return_value(r_arena)?
     assert xt_lift_refusal(b_arena.finish(blood.Sigs.empty())?, sigs, xt_bodies_slots(xt_callee_in_lifted(false)?)).contains("arena")
 
-    // `Callee.SelfRef` inside the block is refused.
+    // `Callee.SelfRef` inside the block goes along: `lift_cfg` names the caller through a slot.
     let b_self = xt_builder(0)
     let ch_self = b_self.detached_block(blood.Ordinal.of(0), 0)
     let _ = ch_self.call(blood.Ordinal.of(0), blood.Callee.SelfRef, [], [], [], [])?
@@ -3585,7 +3585,19 @@ test "P173: @inline callee in lifted closure accepts local arena region and refu
     let ct_self = xt_closure(mut b_self, ch_self.finish(blood.Sigs.empty())?, [], [], [])?
     let r_self = xt_call(mut b_self, 0, [Arg.Temp { temp: ct_self }], [blood.Binder.Move], [])?
     b_self.return_value(r_self)?
-    assert xt_lift_refusal(b_self.finish(blood.Sigs.empty())?, sigs, xt_bodies_slots(xt_callee_in_lifted(false)?)).contains("recursive")
+    let g_self = b_self.finish(blood.Sigs.empty())?
+    let out_self = expand_cfg(g_self, sigs, blood.zero_hash(), xt_kind(), xt_bodies_slots(xt_callee_in_lifted(false)?))? ?? fail NotFound {}
+    assert out_self.cfg.closures.rows[0].body.ops.rows.any(|op| op is Op.Call { callee: blood.Callee.SelfRef, .. })
+    out_self.cfg.validate()?
+
+    // A caller that takes its own caller's arena may not call itself where that arena is out of reach.
+    let arena_sigs = xt_sigs_with_spawn()
+    arena_sigs.slot.push(arena_sigs.sigs.len().to_u32())
+    arena_sigs.defs.push(blood.Hash { a: 7174, b: 0, c: 0, d: 0 })
+    arena_sigs.sigs.push(blood.Sig { hash: blood.Hash { a: 7174, b: 0, c: 0, d: 0 }, generics: [], types: xt_types(), node: blood.SigNode.Service { origin: blood.own.STD_MEM_ARENA_ORIGIN, ops: [], foreign: false } })
+    arena_sigs.edges.push([])
+    g_self.header.needs = [blood.SlotPath { slots: [2u16] }]
+    assert xt_lift_refusal(g_self, arena_sigs, xt_bodies_slots(xt_callee_in_lifted(false)?)).contains("arena")
 }
 
 test "P173: calling block formal twice across outer/closure or using it as a value inside a closure is refused" {

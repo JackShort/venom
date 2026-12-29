@@ -1,0 +1,196 @@
+/// End-to-end coverage for a function that calls itself from a closure or `fork` body it writes. A
+/// lifted closure is a definition of its own, so its call must name the enclosing instance
+/// (`lift_cfg`): checked in the VM, in dev and release programs, and in dev and release wasm32 cdylibs.
+namespace blood.drive
+
+/// `wrong()` is `0`, or the number of the first shape whose answer is wrong.
+priv const SELF_CALL_FIXTURE: str = """
+namespace rec
+
+trait Weigh { fn weigh(x: Self) -> u64 }
+struct A { v: u64 }
+struct B { v: u64, name: str }
+impl Weigh for A { fn weigh(x: A) -> u64 { x.v } }
+impl Weigh for B { fn weigh(x: B) -> u64 { x.v + x.name.len() } }
+struct Deep { n: u64 }
+
+fn twice(f: || -> ()) { f(); f() }
+fn twice_or(f: || -> () fails E) fails E { f()?; f()? }
+@inline fn nested(f: || -> ()) { twice(|| { f() }) }
+fn both(f: |u64| -> u64, x: u64) -> u64 { f(x) + f(x) }
+fn hand(f: |u64| -> u64, x: u64) -> u64 { both(f, x) }
+
+fn direct(n: u64) -> u64 {
+    if n == 0u64 { return 1u64 }
+    let total = 0u64
+    twice(|| { total += direct(n - 1u64) })
+    total
+}
+
+fn inner(n: u64) -> u64 {
+    if n == 0u64 { return 1u64 }
+    let total = 0u64
+    twice(|| { twice(|| { total += inner(n - 1u64) }) })
+    total
+}
+
+fn even(n: u64) -> u64 {
+    if n == 0u64 { return 1u64 }
+    let total = 0u64
+    twice(|| { total += odd(n - 1u64) })
+    total
+}
+
+fn odd(n: u64) -> u64 {
+    if n == 0u64 { return 3u64 }
+    let total = 0u64
+    twice(|| { total += even(n - 1u64) })
+    total
+}
+
+fn plain<T>(n: u64, x: T) -> u64 {
+    if n == 0u64 { return 1u64 }
+    let total = 0u64
+    twice(|| { total += plain<T>(n - 1u64, x) })
+    total
+}
+
+fn bound<T: Weigh>(n: u64, x: T) -> u64 {
+    if n == 0u64 { return Weigh.weigh(x) }
+    let total = 0u64
+    twice(|| { total += bound(n - 1u64, x) })
+    total
+}
+
+fn passed(n: u64) -> u64 { if n == 0u64 { return 1u64 }; hand(|k: u64| -> u64 { passed(k) }, n - 1u64) }
+
+fn named(n: u64) -> u64 {
+    if n == 0u64 { return 1u64 }
+    let total = 0u64
+    twice(|| { total += both(named, n - 1u64) })
+    total
+}
+
+fn spliced(n: u64) -> u64 {
+    if n == 0u64 { return 1u64 }
+    let total = 0u64
+    nested(|| { total += spliced(n - 1u64) })
+    total
+}
+
+fn failing(n: u64, limit: u64) -> u64 fails { Deep } {
+    if n == 0u64 { return 1u64 }
+    if n > limit { fail Deep { n } }
+    let total = 0u64
+    twice_or(|| { total += failing(n - 1u64, limit)? })?
+    total
+}
+
+fn text(n: u64) -> str {
+    if n == 0u64 { return "." }
+    let s = ""
+    twice(|| { s.push(text(n - 1u64)); s.push("$$n") })
+    s
+}
+
+fn forked(n: u64) -> u64 needs { std.tasks.Tasks } {
+    if n < 2u64 { return 1u64 }
+    scope {
+        let left: std.tasks.Task<u64, std.tasks.NoError> = fork { forked(n - 1u64) }
+        let right = forked(n - 2u64)
+        left.join_ok() + right
+    }
+}
+
+fn wrong() -> u8 {
+    if direct(5u64) != 32u64 { return 1u8 }
+    if inner(3u64) != 64u64 { return 2u8 }
+    if even(4u64) != 16u64 || even(3u64) != 24u64 { return 3u8 }
+    let a = A { v: 3u64 }
+    let b = B { v: 4u64, name: "seven" }
+    if plain(3u64, a) != 8u64 || plain(2u64, b) != 4u64 { return 4u8 }
+    if bound(3u64, a) != 24u64 || bound(2u64, b) != 36u64 { return 5u8 }
+    if passed(5u64) != 32u64 { return 6u8 }
+    if named(3u64) != 64u64 { return 7u8 }
+    if spliced(5u64) != 32u64 { return 8u8 }
+    let fine = failing(4u64, 9u64) catch { Deep { .. } => 0u64 }
+    let deep = failing(4u64, 3u64) catch { Deep { n } => 100u64 + n }
+    if fine != 16u64 || deep != 104u64 { return 9u8 }
+    if text(2u64) != ".1.12.1.12" { return 10u8 }
+    0u8
+}
+
+@export("rec_main")
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks } { if forked(10u64) != 89u64 { return 11u8 } }
+    wrong()
+}
+
+test "each shape gives its answer" { assert wrong() == 0u8 }
+"""
+
+priv fn sc_build(mut lib: QueryStd, id: blood.emit.BinaryIdentity, db: str, root: str, cmd: Command)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts }
+    fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused }
+{
+    let done = tgt_run_with_std(CliInvocation { format: .Compact, ..tgt_inv(db, cmd) }, root, mut lib, id)?
+    if done.code != 0 { std.os.eprint("${done.text}\n") ?? () }
+    assert done.code == 0
+}
+
+/// The fixture as a package in `dir`: its root, its database, and the library to build it with.
+priv fn sc_stage(dir: str) -> (str, str, QueryStd, blood.emit.BinaryIdentity)
+    needs { std.os.Libc, std.sys.Fs, std.r#test.Asserts }
+    fails { NotFound, std.sys.IoError, blood.emit.EmitFault }
+{
+    let root = "$dir/app"
+    b2b_put(root, "package.blood", "Package { name: \"rec\", entry: \"rec.main\", ffi: Ffi { symbols: [\"rec_*\"] } }\n")
+    b2b_put(root, "main.blood", SELF_CALL_FIXTURE)
+    let (std_lib, std_id, std_mounted) = drive_stage_std(root)?
+    b2b_put(root, "workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })
+    (root, "$dir/db", move std_lib, move std_id)
+}
+
+test "e2e: a function calls itself from its closures and forks in the VM and in dev and release programs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-self-call")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+
+        let (root, db, std_lib, std_id) = sc_stage(dir)?
+        tgt_test_with_std(db, root, "main.blood", .Vm, 1, mut std_lib, std_id)?
+        for dev in [true, false] {
+            let out = "$dir/out/rec-$dev"
+            sc_build(mut std_lib, std_id, db, root, .Build { entry: "rec.main", out: out.clone(), dev })?
+            let ran = std.sys.Process.run_status(std.sys.command(out))?
+            assert ran.status is .Code { code: 0 }
+        }
+    }
+}
+
+test "e2e: a function calls itself from its closures and forks in dev and release wasm32 cdylibs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        if !bp_have_wasm_ld() { std.test.skip("requires wasm-ld"); return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-self-call-wasm")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+
+        let (root, db, std_lib, std_id) = sc_stage(dir)?
+        let outs: Vec<str> = []
+        for dev in [true, false] {
+            let out = "$dir/rec-$dev.wasm"
+            sc_build(mut std_lib, std_id, db, root, .Build { entry: "rec", out: out.clone(), target: "wasm32-unknown-unknown", kind: .CDylib, dev })?
+            assert bp_wasm_magic(std.sys.Fs.read(out)?.view_of())
+            outs.push(out)
+        }
+        if bt_js_runtime() is .Some(js) {
+            let script = "const fs = require('node:fs'); for (const path of process.argv.slice(-2)) { const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(path)), {}).exports; if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors(); const wrong = e.rec_main(); if (wrong !== 0) process.exit(wrong); }"
+            let ran = std.sys.Process.run_status(std.sys.argv_command([js, "-e", script, outs[0].clone(), outs[1].clone()]))?
+            assert ran.status is .Code { code: 0 }
+        } else { bt_skip_no_js(dir) }
+    }
+}

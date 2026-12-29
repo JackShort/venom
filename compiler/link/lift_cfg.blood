@@ -139,13 +139,13 @@ priv fn lift_fact_locals(mut body: blood.cfg.Cfg, src_locals: blood.Column<blood
 
 /// A kept literal body (`Cfg.capture_facts`) in the lifted coordinates: its own closure table
 /// keeps its own ids, each row projected the same way.
-priv fn lift_project_facts(cf: blood.cfg.CfgClosure, map: Map<blood.LocalId, blood.LocalId>, locals: blood.Column<blood.LocalId, blood.cfg.CfgLocal>) -> blood.cfg.CfgClosure fails { blood.Unsupported } {
+priv fn lift_project_facts(cf: blood.cfg.CfgClosure, map: Map<blood.LocalId, blood.LocalId>, locals: blood.Column<blood.LocalId, blood.cfg.CfgLocal>, callees: blood.cfg.CalleePolicy) -> blood.cfg.CfgClosure fails { blood.Unsupported } {
     let own = Map.new<blood.ClosureId, blood.ClosureId>()
     for i in 0..cf.body.closures.rows.len() { own.insert(blood.Ordinal.of(i), blood.Ordinal.of(i)) }
-    let body = lift_project(cf.body, map, locals, own)?
+    let body = lift_project(cf.body, map, locals, own, callees)?
     lift_fact_locals(mut body, cf.body.locals, map)?
     for inner in cf.body.closures.rows {
-        let ib = lift_project(inner.body, map, locals, own)?
+        let ib = lift_project(inner.body, map, locals, own, callees)?
         lift_fact_locals(mut ib, inner.body.locals, map)?
         blood.Column.append(mut body.closures, blood.cfg.CfgClosure { params: lift_locals(inner.params, map)?, captures: lift_locals(inner.captures, map)?, capture_modes: inner.capture_modes.clone(), ret: inner.ret, body: ib, adapter: inner.adapter })
     }
@@ -174,7 +174,8 @@ priv fn lift_place_req(places: Vec<Option<blood.cfg.PlaceId>>, id: blood.cfg.Pla
 /// `src` in the lifted coordinates: pre-interned enclosing locals dropped, every place of an
 /// admitted local kept (including untouched siblings needed by ownership). Every body of one lifted
 /// graph shares its one local table (`map`, `locals`) and its one flat closure table (`ids`).
-priv fn lift_project(src: blood.cfg.Cfg, map: Map<blood.LocalId, blood.LocalId>, locals: blood.Column<blood.LocalId, blood.cfg.CfgLocal>, ids: Map<blood.ClosureId, blood.ClosureId>) -> blood.cfg.Cfg fails { blood.Unsupported } {
+/// `callees` says how the body names the definition it leaves (`lift_self_slot`).
+priv fn lift_project(src: blood.cfg.Cfg, map: Map<blood.LocalId, blood.LocalId>, locals: blood.Column<blood.LocalId, blood.cfg.CfgLocal>, ids: Map<blood.ClosureId, blood.ClosureId>, callees: blood.cfg.CalleePolicy) -> blood.cfg.Cfg fails { blood.Unsupported } {
     let g = blood.cfg.Cfg {
         header: src.header.clone(),
         types: src.types.clone(),
@@ -233,7 +234,7 @@ priv fn lift_project(src: blood.cfg.Cfg, map: Map<blood.LocalId, blood.LocalId>,
     let renames = blood.cfg.Renames {
         blocks: .Same, temps: .Same, sites: .Required(sites.view_of()), places: .Required(places.view_of()),
         locals: .Required(local_rows.view_of()), closures: .Required(closure_rows.view_of()),
-        types: .Same, evidence: .Same, ops: .Same, scopes: .DropMissing, callees: .NoSelfRef
+        types: .Same, evidence: .Same, ops: .Same, scopes: .DropMissing, callees
     }
     blood.Column.reserve(mut g.ops, src.ops.rows.len())
     for i in 0..src.ops.rows.len() {
@@ -244,7 +245,7 @@ priv fn lift_project(src: blood.cfg.Cfg, map: Map<blood.LocalId, blood.LocalId>,
     // into the lifted coordinates, and only the kept bodies its splices name come along.
     let named = lift_named_facts(src)?
     let facts: Vec<blood.cfg.CfgClosure> = Vec.with_capacity(named.len())
-    for fi in named { facts.push(lift_project_facts(src.capture_facts[fi.to_u64()], map, locals)?) }
+    for fi in named { facts.push(lift_project_facts(src.capture_facts[fi.to_u64()], map, locals, callees)?) }
     let spliced: Vec<blood.cfg.SplicedCallSite> = Vec.with_capacity(src.spliced_calls.len())
     for sc in src.spliced_calls {
         let args: Vec<blood.cfg.SplicedArg> = Vec.with_capacity(sc.args.len())
@@ -324,7 +325,7 @@ priv fn lift_ensure_bool_in_graph(mut g: blood.cfg.Cfg, pub_local_idx: u64, pub_
 /// modes), then every local any body it reaches binds. The closures it makes, at any depth, move
 /// into the lifted graph's one flat table, every body sharing its one local table, as the
 /// checker lays a graph out.
-priv fn lift_cfg_body(enclosing: blood.cfg.Cfg, index: u32) -> blood.cfg.Cfg fails { blood.Unsupported } {
+priv fn lift_cfg_body(enclosing: blood.cfg.Cfg, index: u32, callees: blood.cfg.CalleePolicy) -> blood.cfg.Cfg fails { blood.Unsupported } {
     if index.to_u64() >= enclosing.closures.rows.len() { fail link_stop(LinkStop.BadCallback) }
     let cl = enclosing.closures.rows[index.to_u64()]
     lift_plain(cl)?
@@ -370,14 +371,14 @@ priv fn lift_cfg_body(enclosing: blood.cfg.Cfg, index: u32) -> blood.cfg.Cfg fai
     // Last, the locals only a spliced call's kept literal bodies name, so every body's own come first.
     lift_admit_facts(cl.body, mut map, mut locals)?
     for c in order { lift_admit_facts(enclosing.closures.rows[blood.Ordinal.index(c)].body, mut map, mut locals)? }
-    let g = lift_project(cl.body, map, locals, ids)?
+    let g = lift_project(cl.body, map, locals, ids, callees)?
     for c in order {
         let inner = enclosing.closures.rows[blood.Ordinal.index(c)]
         let params: Vec<blood.LocalId> = []
         for p in inner.params { params.push(map.get(p) ?? fail link_stop(LinkStop.BadCallback)) }
         let caps: Vec<blood.LocalId> = []
         for cap in inner.captures { caps.push(map.get(cap) ?? fail link_stop(LinkStop.BadCallback)) }
-        let body = lift_project(inner.body, map, locals, ids)?
+        let body = lift_project(inner.body, map, locals, ids, callees)?
         blood.Column.append(mut g.closures, blood.cfg.CfgClosure { params, captures: caps, capture_modes: inner.capture_modes.clone(), ret: inner.ret, body, adapter: inner.adapter })
     }
     if added_bool || (has_publish && (g.capture_facts.len() != 0 || g.closures.rows.len() != 0)) {
@@ -637,8 +638,36 @@ priv fn lift_thread_publish(mut g: blood.cfg.Cfg, parent_adapter: blood.cfg.Call
     }
 }
 
-pub fn lift_cfg(parent: blood.Hash, enclosing: blood.cfg.Cfg, env: blood.Sigs, index: u32) -> LiftedCallback fails { blood.Unsupported } {
-    let cfg = lift_cfg_body(enclosing, index)?
+/// Whether `body`, or a literal body its spliced calls keep, names the definition it was written in.
+priv fn lift_names_self(body: blood.cfg.Cfg) -> bool {
+    for op in body.ops.rows {
+        if op is blood.cfg.Op.Call { callee: blood.Callee.SelfRef, .. } | blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Const { target: blood.Callee.SelfRef }, .. } { return true }
+    }
+    for cf in body.capture_facts {
+        if lift_names_self(cf.body) { return true }
+        for inner in cf.body.closures.rows { if lift_names_self(inner.body) { return true } }
+    }
+    false
+}
+
+/// The slot of `env` that names `own`, the definition whose closures are lifted. `own`'s body calls
+/// itself as `Callee.SelfRef` and may hold no such slot, so one is added; a lifted closure is a
+/// definition of its own, for which that call is an ordinary one.
+priv fn lift_self_slot(mut env: blood.Sigs, own: blood.DefSubject) -> u16 fails { blood.Unsupported } {
+    let row = inst_row(env, own)?
+    for i in 0..env.slot.len() { if env.slot[i].to_u64() == row { return i.to_u16() } }
+    if !blood.slot_index_fits(env.slot.len()) { fail link_stop(LinkStop.BadCallback) }
+    env.slot.push(row.to_u32())
+    (env.slot.len() - 1).to_u16()
+}
+
+/// Closure `index` of `enclosing`, the body of instance `parent` of definition `own`, as a
+/// definition of its own: its graph, its signature, and `env` with its row.
+pub fn lift_cfg(parent: blood.Hash, own: blood.DefSubject, enclosing: blood.cfg.Cfg, env: blood.Sigs, index: u32) -> LiftedCallback fails { blood.Unsupported } {
+    let installed = env.clone()
+    let names_self = for cl in enclosing.closures.rows { if lift_names_self(cl.body) { break true } } else { false }
+    let callees: blood.cfg.CalleePolicy = if names_self { .SelfSlot { slot: lift_self_slot(mut installed, own)? } } else { .NoSelfRef }
+    let cfg = lift_cfg_body(enclosing, index, callees)?
     let target = lift_target(parent, blood.Ordinal.of(index.to_u64()))
     let k = key_blank(blood.DefSubject.Lifted { parent, ordinal: index }, Option.None)
     // One `close_types` batch for the whole signature: one interner over every formal and the
@@ -651,7 +680,6 @@ pub fn lift_cfg(parent: blood.Hash, enclosing: blood.cfg.Cfg, env: blood.Sigs, i
     let ps: Vec<blood.SigParam> = [blood.SigParam { binder: cfg.locals.rows[i].binder, ty: closed[i] } for i in 0..n]
     let node = blood.SigNode.Fn { params: ps, ret: closed[n], needs: [], fails: [], has_requires: false, inline: false, budget: Option.None, intrinsic: Option.None, from: [] }
     let sig = blood.Sig { hash: blood.check.sig_digest([], k.types, node, [], [], k.sigs), generics: [], types: k.types, node }
-    let installed = env.clone()
     if installed.defs.contains(target) || installed.defs.len() != installed.sig_count() || installed.sig_count() != installed.edges.len() { fail link_stop(LinkStop.BadCallback) }
     let edges: Vec<Option<u32>> = if k.defs.len() == 0 { [] }
         else if k.defs.len() == 1 { [Option.Some(inst_row(env, k.defs[0])?.to_u32())] }

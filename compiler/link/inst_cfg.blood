@@ -657,9 +657,10 @@ priv fn inst_cfg_self_slot(env: blood.Sigs, self_def: blood.Hash) -> u16 fails {
     } else { fail link_stop(LinkStop.BadInstance) }
 }
 
-/// A same-instance recursive call drops its generic/evidence payload. A rebound provide
-/// names the template slot, so instance_scan schedules the other specialization.
-priv fn inst_self_calls_here(callee: blood.Callee, mut types: Vec<blood.TyId>, mut evidence: Vec<blood.EvidenceId>, own_args: Vec<blood.TyId>, own: Vec<blood.EvidenceId>, evs: Vec<blood.Evidence>, env: blood.Sigs, self_def: blood.Hash) -> blood.Callee fails { blood.Unsupported } {
+/// A same-instance recursive call drops its generic/evidence payload, but not in a closure's body:
+/// lifted, that body calls this instance from outside and has to name it (`lift_cfg`). A rebound
+/// provide names the template slot, so instance_scan schedules the other specialization.
+priv fn inst_self_calls_here(callee: blood.Callee, mut types: Vec<blood.TyId>, mut evidence: Vec<blood.EvidenceId>, own_args: Vec<blood.TyId>, own: Vec<blood.EvidenceId>, evs: Vec<blood.Evidence>, env: blood.Sigs, self_def: blood.Hash, in_closure: bool = false) -> blood.Callee fails { blood.Unsupported } {
     if !(callee is blood.Callee.SelfRef) { return callee }
     let same_types = types.len() == 0 || types == own_args
     if !same_types || evidence.len() != own.len() {
@@ -672,8 +673,12 @@ priv fn inst_self_calls_here(callee: blood.Callee, mut types: Vec<blood.TyId>, m
             return blood.Callee.Slot { slot: inst_cfg_self_slot(env, self_def)? }
         }
     }
-    types = []
-    evidence = []
+    if in_closure {
+        types = own_args.clone()
+    } else {
+        types = []
+        evidence = []
+    }
     blood.Callee.SelfRef
 }
 
@@ -690,6 +695,8 @@ priv struct InstCfgCtx {
     priv from: u32
     priv env: view blood.Sigs
     priv self_def: view blood.Hash
+    /// Whether the graph is a closure's body, which lifting makes a definition of its own.
+    priv in_closure: bool = false
 }
 
 priv fn inst_cfg_callee(callee: blood.Callee, from: u32, delta: u32) -> blood.Callee {
@@ -866,7 +873,7 @@ priv fn inst_cfg_graph(mut g: blood.cfg.Cfg, move types: blood.Types, ctx: InstC
                     args = move all
                     conventions = move modes
                 }
-                let target = inst_self_calls_here(mapped_callee, mut type_args, mut evidence, ctx.own_args, ctx.own, evs, ctx.env, ctx.self_def)?
+                let target = inst_self_calls_here(mapped_callee, mut type_args, mut evidence, ctx.own_args, ctx.own, evs, ctx.env, ctx.self_def, ctx.in_closure)?
                 blood.cfg.Op.Call { dst, callee: target, args, type_args, evidence, conventions }
             }
             blood.cfg.Op.Intrinsic { dst, row, args, type_args, closure } => {
@@ -927,7 +934,7 @@ priv fn inst_cfg_closure(mut cl: blood.cfg.CfgClosure, move types: blood.Types, 
         for p in mut cl.params { p = inst_cfg_local(p, ctx.from, delta) }
         for c in mut cl.captures { c = inst_cfg_local(c, ctx.from, delta) }
     }
-    inst_cfg_graph(mut cl.body, move types, ctx, mut evs)?
+    inst_cfg_graph(mut cl.body, move types, InstCfgCtx { in_closure: true, ..ctx }, mut evs)?
 }
 
 priv fn inst_cfg_state_used(g: blood.cfg.Cfg, local: blood.LocalId, pool: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>) -> bool {
