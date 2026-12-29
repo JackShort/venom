@@ -162,8 +162,10 @@ priv fn emit_direct_leaf_pool_of(all: [DirectFnUnit], pick_at: Vec<u64>, w_n: u6
 /// per-shard marked budget and `DIRECT_SHARD_TIER1_MAX_DEPTH` for ordinary builds; `StdArchive`
 /// admits tiny marked leaves (`<= LEAF_TIER0_MAX_WOPS`) without spending the marked or chain
 /// w-op budget and follows them up to `DIRECT_LEAF_MAX_DEPTH` inside once-built `std` archives.
+/// `QuickStdArchive`, the `Dev` and `Test` archives, budgets like `Program` but leaves out the
+/// wrapper closure of [[emit_direct_close_inline_callees]], which is for Release code.
 @derive(Copy)
-priv enum LeafPolicy { Program, StdArchive }
+priv enum LeafPolicy { Program, StdArchive, QuickStdArchive }
 
 /// What every bucket's leaf selection reads: the eligible leaves' facts, the acyclic ones among
 /// them, each unit's weighted ops, the implicit runtime fast-path leaves, and the budget policy.
@@ -518,9 +520,11 @@ priv fn emit_direct_bucket_leaf_ids(
         DIRECT_SHARD_FAST_MAX_LEAVES, mut out,
     )
     for id in move tail { out.push(id) }
-    emit_direct_close_inline_callees(
-        sel, own_set, admitted_always, reached, all, unit_by_id, lab, mut out,
-    )
+    if !(sel.policy is .QuickStdArchive) {
+        emit_direct_close_inline_callees(
+            sel, own_set, admitted_always, reached, all, unit_by_id, lab, mut out,
+        )
+    }
     emit_direct_keep_reachable(sel, own_set, reached, move out)
 }
 

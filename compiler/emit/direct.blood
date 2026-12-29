@@ -93,7 +93,8 @@ pub struct DirectEmitInput {
     /// None selects it from `fn_units`, which must then hold every unit.
     leaf_plan: Option<ReleaseLeafPlan> = Option.None
     /// Cross-shard leaf-mirroring budget policy; `StdArchive` is set only for precompiled
-    /// `.Release` `std` archives so tiny marked helpers are not evicted in 64-way buckets.
+    /// `.Release` `std` archives so tiny marked helpers are not evicted in 64-way buckets, and
+    /// `QuickStdArchive` for the `.Dev` and `.Test` ones.
     priv leaf_policy: LeafPolicy = .Program
     /// Concrete units carrying an `export_name` (`@export` / `@c_fn`), populated in Release LTO
     /// builds so LTO leaf suppression keeps cross-shard leaves only for buckets holding an export
