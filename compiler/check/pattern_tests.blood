@@ -312,6 +312,48 @@ test "checker match: nested view view Option and Struct accept qualified, leadin
     let _ = seal_check_last(st)?
 }
 
+test "checker match: pat_peel_has_linear follows a chain of references of any length" {
+    let field: fn(str, blood.TyId) -> blood.SigField = { n, ty => blood.SigField { name: n.clone(), ty, has_default: false, private: false } }
+    let t0: blood.TyId = blood.Ordinal.of(0)
+    let t1: blood.TyId = blood.Ordinal.of(1)
+    for linear in [true, false] {
+        // Row 0 ends the chain; row k is struct Lk { next: view L(k-1) }.
+        let sigs = blood.Sigs.empty()
+        let last = blood.Sigs.push_instance(mut sigs, fx_hash(200), fx_sig([.Bool], .Struct {
+            origin: blood.NominalOrigin { a: 42, b: 0 }, ownership: if linear { .Linear } else { .Affine }, interior_mut: !linear, fields: [field("on", t0)],
+        }), [])
+        for k in 1u64..400 {
+            last = blood.Sigs.push_instance(mut sigs, fx_hash(200 + k), fx_sig([
+                .Named { slot: blood.SlotPath { slots: [0] }, args: [] }, .View { elem: t0 },
+            ], .Struct { origin: blood.NominalOrigin { a: 42, b: k }, ownership: .Affine, fields: [field("next", t1)] }), [.Some(last)])
+        }
+        // struct Grow<T> { next: view Grow<[T]> }
+        let grow_sig = fx_sig([
+            .Param { index: 0 }, .Slice { elem: t0 },
+            .Named { slot: blood.SlotPath { slots: [] }, args: [t1] }, .View { elem: blood.Ordinal.of(2) },
+        ], .Struct { origin: blood.NominalOrigin { a: 42, b: 999 }, ownership: .Affine, fields: [field("next", blood.Ordinal.of(3))] })
+        grow_sig.generics = [blood.SigGeneric { bounds: [] }]
+        let grow = blood.Sigs.push_instance(mut sigs, fx_hash(999), grow_sig, [])
+        sigs.slot = [last, grow]
+        let env = fx_env([], fx_sig([], blood.SigNode.Bundle))
+        env.sigs = sigs
+        let s = fx_state(env)
+        let chain = ty(mut s, .Named { slot: blood.SlotPath { slots: [0] }, args: [] }, fx_at(0))?
+        assert pat_peel_has_linear(env, mut s, chain, fx_at(0))? == linear
+        assert pat_peel_reaches(env, mut s, chain, .InteriorMut, fx_at(0))? == !linear
+        // The rule for a `const` looks behind references, too.
+        assert call_type_ok(env, mut s, chain, .NoInteriorMut, fx_at(0))? == linear
+        // A type that grows at every step is given up on.
+        let bool_ty = ty(mut s, .Bool, fx_at(0))?
+        let grows = ty(mut s, .Named { slot: blood.SlotPath { slots: [1] }, args: [bool_ty] }, fx_at(0))?
+        let before = s.b.g.types.nodes.len()
+        assert try { let _ = pat_peel_has_linear(env, mut s, grows, fx_at(0))?; false } catch {
+            blood.Unsupported { feature, .. } => feature is .Budget
+        }
+        assert s.b.g.types.nodes.len() == before
+    }
+}
+
 test "checker match: pat_peel_has_linear walks arrays, non-linear wrappers, nested generics, and recursive cycles" {
     let lin_sig = fx_sig([blood.TyNode.Bool], blood.SigNode.Struct {
         origin: blood.NominalOrigin { a: 41, b: 1 },

@@ -612,6 +612,15 @@ priv fn blocker_walk_selected(env: Env, mut s: State, generics: [blood.SigGeneri
             err => {
                 ty_cut_back(mut s, cut)
                 if bc.cache is .Hit && err.feature is .Ownership { continue(.Bypass) }
+                // Only this rule looks behind references, where linked types make paths of any
+                // length: it is answered by a walk with no depth, which can't say where.
+                if rule is .NoInteriorMut && err.feature is .Ownership {
+                    for i in 0..args.len() {
+                        if (i < generics.len() && generics[i].linear) != want_linear { continue }
+                        if pat_peel_reaches(env, mut s, args[i], .InteriorMut, at)? { return .Some((i, .InteriorMut)) }
+                    }
+                    return .None
+                }
                 fail err
             }
         }

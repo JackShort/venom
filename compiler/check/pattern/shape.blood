@@ -12,16 +12,45 @@ priv fn pat_peel_views(types: blood.Types, start: blood.TyId, at: blood.Site) ->
     fail missing(at, blood.Construct.Malformed)
 }
 
-/// Recursion state for the linear-peel walk: active nominal stack and cleared canonical keys
-/// (modulo active ancestors; any `true` immediately aborts `pat_peel_has_linear` and drops `peel`).
-priv struct PeelState { priv active: Vec<u64>, priv cleared: Set<u64>, priv shapes: BlockerContext, priv tuple_steps: u64 = 0, priv cleared_tuples: Set<u64> = Set.new() }
+/// What the peel walk looks for: a linear type (or an open parameter that may stand for one), or an
+/// `@interior_mut` struct.
+@derive(Copy)
+priv enum PeelFor { Linear, InteriorMut }
 
-priv fn pat_peel_fields_have_linear(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, sub: Subst, fields: Vec<blood.SigField>, at: blood.Site, mut peel: PeelState) -> bool fails { blood.Unsupported } {
-    for field in fields {
-        let ft = import_inst(env, mut s, sig.types, path, field.ty, sub, at)?
-        if pat_peel_walk(env, mut s, ft, at, mut peel)? { return true }
+/// The peel walk: the types still to look into, and what was taken up already (nominals by
+/// canonical key, tuples by id). Work is listed, not recursed into: a path through the references
+/// of linked types is as long as the program makes it, so there is no depth to stop at.
+priv struct PeelState {
+    priv want: PeelFor
+    priv work: Vec<blood.TyId>
+    priv seen: Set<u64> = Set.new()
+    priv shapes: BlockerContext
+    priv nests: Map<u64, u64> = Map.new()
+    priv tuple_steps: u64 = 0
+    priv seen_tuples: Set<u64> = Set.new()
+}
+
+/// Type arguments nested deeper than this come from a type that grows at every step of its own
+/// recursion, as `struct G<T> { next: view G<Vec<T>> }` does: no key of it ever repeats.
+priv const PEEL_MAX_NEST: u64 = 256
+
+/// How deep type `t` of the body's table nests.
+priv fn pat_ty_nest(types: blood.Types, t: blood.TyId, at: blood.Site, mut nests: Map<u64, u64>) -> u64 fails { blood.Unsupported } {
+    let i = blood.Ordinal.index(t)
+    if nests.get_cloned(i) is .Some(n) { return n }
+    let node = pat_node(types, t, at)?
+    let n: u64 = 0
+    let ci: u64 = 0
+    while blood.ty_child_at(node, ci) is .Some(c) {
+        n = std.num.max(n, 1 + self(types, below(t, c, at)?, at, mut nests)?)
+        ci += 1
     }
-    false
+    nests.insert(i, n)
+    n
+}
+
+priv fn pat_peel_fields(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, sub: Subst, fields: Vec<blood.SigField>, at: blood.Site, mut peel: PeelState) fails { blood.Unsupported } {
+    for field in fields { peel.work.push(import_inst(env, mut s, sig.types, path, field.ty, sub, at)?) }
 }
 
 priv fn pat_peel_nominal_key(env: Env, s: State, peeled: blood.TyId, slot: blood.SlotPath, args: Vec<blood.TyId>, only_variant: Option<u32>, at: blood.Site, mut peel: PeelState) -> u64 fails { blood.Unsupported } {
@@ -32,69 +61,59 @@ priv fn pat_peel_nominal_key(env: Env, s: State, peeled: blood.TyId, slot: blood
             return (r_tag << 32) | v_tag
         }
     }
+    if args.len() != 0 && pat_ty_nest(s.b.g.types, peeled, at, mut peel.nests)? > PEEL_MAX_NEST { fail gap(at, .Budget) }
     (1u64 << 63) | blocker_shape(env, s, mut peel.shapes, peeled)?
 }
 
-priv fn pat_peel_nominal(env: Env, mut s: State, sig: blood.Sig, peeled: blood.TyId, key: u64, slot: blood.SlotPath, args: Vec<blood.TyId>, only_variant: Option<u32>, at: blood.Site, mut peel: PeelState) -> bool fails { blood.Unsupported } {
+/// Whether the nominal `peeled` is what the walk looks for; what it holds goes onto the work list.
+priv fn pat_peel_nominal(env: Env, mut s: State, peeled: blood.TyId, slot: blood.SlotPath, args: Vec<blood.TyId>, only_variant: Option<u32>, at: blood.Site, mut peel: PeelState) -> bool fails { blood.Unsupported } {
+    let key = pat_peel_nominal_key(env, s, peeled, slot, args, only_variant, at, mut peel)?
+    if !peel.seen.insert(key) { return false }
+    let sig = nominal_sig_view(env, slot, at)?
     if only_variant is Option.None {
         if args.len() != sig.generics.len() { fail gap(at, blood.Feature.Generics) }
         for arg in args { let _ = below(peeled, arg, at)? }
     }
     let sub: Subst = if only_variant is Option.None && sig.generics.len() != 0 { Subst.Concrete { args: args.clone(), self_ty: Option.None } } else { args_subst([]) }
-    peel.active.push(key)
-    let found = match sig.node {
-        blood.SigNode.Struct { fields, ownership, .. } if only_variant is Option.None =>
-            ownership.is_linear() || pat_peel_fields_have_linear(env, mut s, sig, slot, sub, fields, at, mut peel)?
-        blood.SigNode.Enum { variants, ownership, .. } =>
-            if ownership.is_linear() { true } else {
-                match only_variant {
-                    Option.Some(variant) => variant.to_u64() < variants.len() && pat_peel_fields_have_linear(env, mut s, sig, slot, sub, variants[variant.to_u64()].fields, at, mut peel)?
-                    Option.None => for v in variants {
-                        if pat_peel_fields_have_linear(env, mut s, sig, slot, sub, v.fields, at, mut peel)? { break true }
-                    } else { false }
-                }
-            }
-        blood.SigNode.Refined { base, .. } if only_variant is Option.None => {
-            let bt = import_inst(env, mut s, sig.types, slot, base, sub, at)?
-            pat_peel_walk(env, mut s, bt, at, mut peel)?
+    match sig.node {
+        blood.SigNode.Struct { fields, ownership, interior_mut, .. } if only_variant is Option.None => {
+            if match peel.want { .Linear => ownership.is_linear(), .InteriorMut => interior_mut } { return true }
+            pat_peel_fields(env, mut s, sig, slot, sub, fields, at, mut peel)?
         }
-        _ => false
+        blood.SigNode.Enum { variants, ownership, .. } => {
+            if peel.want is .Linear && ownership.is_linear() { return true }
+            for i in 0..variants.len() {
+                if only_variant is Option.Some(v) && v.to_u64() != i { continue }
+                pat_peel_fields(env, mut s, sig, slot, sub, variants[i].fields, at, mut peel)?
+            }
+        }
+        blood.SigNode.Refined { base, .. } if only_variant is Option.None =>
+            peel.work.push(import_inst(env, mut s, sig.types, slot, base, sub, at)?)
+        _ => ()
     }
-    let top = peel.active.len() - 1
-    peel.active.truncate(top)
-    if !found { let _ = peel.cleared.insert(key) }
-    found
+    false
 }
 
-priv fn pat_peel_nominal_at(env: Env, mut s: State, peeled: blood.TyId, slot: blood.SlotPath, args: Vec<blood.TyId>, only_variant: Option<u32>, at: blood.Site, mut peel: PeelState) -> bool fails { blood.Unsupported } {
-    let key = pat_peel_nominal_key(env, s, peeled, slot, args, only_variant, at, mut peel)?
-    if peel.cleared.contains(key) || peel.active.contains(key) { return false }
-    if peel.active.len() >= 128 { fail gap(at, .Ownership) }
-    let sig = nominal_sig_view(env, slot, at)?
-    pat_peel_nominal(env, mut s, sig, peeled, key, slot, args, only_variant, at, mut peel)?
-}
-
-priv fn pat_peel_walk(env: Env, mut s: State, start: blood.TyId, at: blood.Site, mut peel: PeelState) -> bool fails { blood.Unsupported } {
+/// Whether the type `start` is what the walk looks for; what it holds or refers to goes onto the
+/// work list.
+priv fn pat_peel_step(env: Env, mut s: State, start: blood.TyId, at: blood.Site, mut peel: PeelState) -> bool fails { blood.Unsupported } {
     let peeled = pat_peel_views(s.b.g.types, start, at)?
-    let idx = blood.Ordinal.index(peeled)
-    if peel.tuple_steps > TY_SAME_INLINE_STEPS && peel.cleared_tuples.contains(idx) { return false }
     match pat_node(s.b.g.types, peeled, at)? {
-        blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Bool | blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Str | blood.TyNode.Fn | blood.TyNode.Closure | blood.TyNode.Simd => false
-        blood.TyNode.Param { index } => !call_param_discardable(env, index, at)?
+        blood.TyNode.Param { index } => return peel.want is .Linear && !call_param_discardable(env, index, at)?
+        blood.TyNode.Mut { elem } if peel.want is .InteriorMut => peel.work.push(below(peeled, elem, at)?)
         blood.TyNode.Slice { elem } | blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } =>
-            pat_peel_walk(env, mut s, below(peeled, elem, at)?, at, mut peel)?
+            peel.work.push(below(peeled, elem, at)?)
         blood.TyNode.Tuple { items } => {
-            if peel.tuple_steps <= TY_SAME_INLINE_STEPS { peel.tuple_steps += 1 }
-            for it in items {
-                if pat_peel_walk(env, mut s, below(peeled, it, at)?, at, mut peel)? { return true }
-            }
-            if peel.tuple_steps > TY_SAME_INLINE_STEPS { let _ = peel.cleared_tuples.insert(idx) }
-            false
+            if peel.tuple_steps > TY_SAME_INLINE_STEPS {
+                if !peel.seen_tuples.insert(blood.Ordinal.index(peeled)) { return false }
+            } else { peel.tuple_steps += 1 }
+            for it in items { peel.work.push(below(peeled, it, at)?) }
         }
-        blood.TyNode.Named { slot, args } => pat_peel_nominal_at(env, mut s, peeled, slot, args, Option.None, at, mut peel)?
-        blood.TyNode.Variant { slot, variant } => pat_peel_nominal_at(env, mut s, peeled, slot, [], Option.Some(variant), at, mut peel)?
-        _ => false
+        blood.TyNode.Named { slot, args } => return pat_peel_nominal(env, mut s, peeled, slot, args, Option.None, at, mut peel)?
+        blood.TyNode.Variant { slot, variant } => return pat_peel_nominal(env, mut s, peeled, slot, [], Option.Some(variant), at, mut peel)?
+        _ => ()
     }
+    false
 }
 
 /// Whether `start` reaches a linear type (including through nested `view`, slice, array, buffer,
@@ -107,10 +126,18 @@ priv fn pat_peel_has_linear(env: Env, mut s: State, start: blood.TyId, at: blood
         blood.TyNode.Int | blood.TyNode.Float | blood.TyNode.Bool | blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Str | blood.TyNode.Fn | blood.TyNode.Closure | blood.TyNode.Simd => return false
         _ => ()
     }
+    pat_peel_reaches(env, mut s, peeled, .Linear, at)?
+}
+
+/// Whether `start` is or reaches, through whatever it holds or refers to, what `want` names.
+priv fn pat_peel_reaches(env: Env, mut s: State, start: blood.TyId, want: PeelFor, at: blood.Site) -> bool fails { blood.Unsupported } {
     let cut = ty_cut(s)
     defer { ty_cut_back(mut s, cut) }
-    let peel = PeelState { active: [], cleared: Set.new<u64>(), shapes: BlockerContext { rule: .Discardable, at } }
-    pat_peel_walk(env, mut s, peeled, at, mut peel)?
+    let peel = PeelState { want, work: [start], shapes: BlockerContext { rule: .Discardable, at } }
+    while peel.work.try_pop() is .Some(t) {
+        if pat_peel_step(env, mut s, t, at, mut peel)? { return true }
+    }
+    false
 }
 
 priv const PAT_INHAB_MASK_BITS: u64 = 64
