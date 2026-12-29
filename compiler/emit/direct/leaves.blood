@@ -144,6 +144,7 @@ priv struct ReleaseLeafPlan {
     priv const_pool: Vec<MirroredConst> = []
     priv const_idxs_by_bucket: Map<ShardBucket, Vec<u32>> = Map.new()
     priv const_digests_by_bucket: Map<ShardBucket, Vec<(str, blood.Hash)>> = Map.new()
+    priv enum_takes_by_bucket: Map<ShardBucket, Vec<(blood.link.UnitId, u32)>> = Map.new()
     priv recipe: LeafRecipe = LeafRecipe {}
     /// On a cold cached plan, the closed-world buffer walk's decoded `fn_units` bodies, one slot per
     /// `fn_units.values_view()` entry with `predecoded_ids[i]` naming slot `i`'s unit. The cold

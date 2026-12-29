@@ -1,0 +1,2391 @@
+/// In-place 2-variant enum mutation elimination (`std.mem.replace`, `std.Option.take`,
+/// `std.mem.take`, and proven single-variant take wrappers).
+///
+/// Recognizes the move-out / mutate / move-back pattern on an addressable 2-variant enum place `P`
+/// whose empty variant carries 0 fields and whose dataful variant carries 1 inline `uses_reg_cell`
+/// field (both `Tagged` and `NicheWords` layouts):
+///   let .Some(b) = replace/take(mut P, .None) else { ... };
+///   mutate(mut b);
+///   P = .Some(move b);
+///
+/// Instead of allocating stack temporaries and copying the full payload out and back on every call
+/// or iteration, binds `slot_pay` directly to the payload pointer inside `P`, loads the tag
+/// directly from `P`, elides the take/extract/put-back copies, and stores the empty variant tag
+/// only on non-put-back exits from the active region (early `return`, `break`, `continue`, `fail`).
+namespace compiler;
+
+priv const INPLACE_MAX_BLOCKS: u64 = 2048u64
+
+@derive(Copy)
+pub enum InplaceEnumKind {
+    Tagged,
+    NicheWords,
+}
+
+@derive(Copy)
+pub enum InplaceInstAction {
+    Normal,
+    Skip,
+    EmitTakePtr { plan_idx: u64 },
+    EmitTag { plan_idx: u64 },
+}
+
+@derive(Copy)
+priv enum InplacePlaceKind {
+    Static { byte_off: u64 },
+    Dynamic,
+}
+
+pub struct InplaceEnumPlan {
+    pub plan_id: u64,
+    pub place: BirPlace,
+    pub is_dynamic: bool,
+    pub p_byte_off: u64,
+    pub enum_hash: u32,
+    pub enum_ty: u32,
+    pub pay_ty: u32,
+    pub empty_v: u32,
+    pub some_v: u32,
+    pub pay_off: u64,
+    pub kind: InplaceEnumKind,
+    pub niche_size: u64,
+    pub niche_empty_raw: u64,
+    pub bb_take: u64,
+    pub bb_extract: u64,
+    pub take_flat: u64,
+    pub tag_flat: u64,
+    pub r_tag: u32,
+    pub slot_old: Option<u32>,
+    pub slot_pay: u32,
+    pub opt_ptr: str = "",
+    pub pay_ptr: str = "",
+    pub skip_insts: Vec<u64> = [],
+    pub region_blocks: Vec<bool> = [],
+    pub pb_blocks: Vec<bool> = [],
+}
+
+@derive(Copy)
+priv struct InplaceLayoutInfo {
+    priv kind: InplaceEnumKind,
+    priv pay_ty: u32,
+    priv pay_off: u64,
+    priv niche_size: u64,
+    priv niche_empty_raw: u64,
+}
+
+@derive(Copy)
+priv struct InplacePbSite {
+    priv block: u64,
+    priv pb_j: u64,
+    priv load_flat: u64,
+    priv make_flat: u64,
+    priv store_flat: u64,
+    priv r_pay_val: u32,
+    priv r_put: u32,
+}
+
+priv struct InplacePbMatch {
+    priv site: InplacePbSite,
+    priv extra_skips: Vec<u64>,
+    priv extra_regs: Vec<u32>,
+}
+
+priv struct InplaceTakeMatch {
+    priv callee_empty_v: u32,
+    priv enum_hash: u32,
+    priv enum_ty: u32,
+    priv place: BirPlace,
+    priv place_kind: InplacePlaceKind,
+    priv r_call: u32,
+    priv empty_flat: Option<u64>,
+    priv r_empty: Option<u32>,
+}
+
+priv struct InplaceExtractMatch {
+    priv bb_extract: u64,
+    priv bb_none: u64,
+    priv tag_flat: u64,
+    priv r_tag: u32,
+    priv slot_old: Option<u32>,
+    priv slot_pay: u32,
+    priv ext_j: u64,
+    priv sp_j: u64,
+    priv skip_insts: Vec<u64>,
+    priv dead_regs: Vec<u32>,
+}
+
+priv struct InplaceFnScan {
+    priv bstart: buf<u64>,
+    priv reg_def_count: Vec<u32>,
+    priv reg_def_flat: Vec<u64>,
+    priv reg_def_blk: Vec<u64>,
+    priv reg_use_count: Vec<u32>,
+    priv join_targets: Vec<bool>,
+    priv dest_field_slot_root: Vec<bool>,
+    priv hard_escaped_slots: Vec<bool>,
+    priv buf_push_insts: Set<u64>,
+    priv buf_push_regs: Set<u32>,
+    priv succs: Vec<Vec<u64>>,
+    priv pred_count: Vec<u32>,
+    priv only_pred: Vec<u64>,
+    priv reachable: Vec<bool>,
+}
+
+/// Whether `op` is a whole-slot load/take of `slot` into `dst`.
+priv fn inplace_whole_slot_read(op: BirOp) -> Option<(u32, u32)> {
+    match op {
+        BirOp.TakeSlot { dst, slot } => Option.Some((dst, slot)),
+        BirOp.LoadPlace { dst, place } if place.projections.len() == 0u64 => Option.Some((dst, place.root)),
+        _ => Option.None,
+    }
+}
+
+/// Whether `op` is a whole-slot store of `src` into `slot`.
+priv fn inplace_whole_slot_store(op: BirOp) -> Option<(u32, u32)> {
+    match op {
+        BirOp.StorePlace { place, src } if place.projections.len() == 0u64 => Option.Some((place.root, src)),
+        _ => Option.None,
+    }
+}
+
+/// Normalized single-step action for tiny 1-block prover functions (`body_is_mem_replace_*`,
+/// `body_unit_enum_ctor`, `body_enum_take_empty`), honoring `inst.ownership` ahead of `inst.op`.
+@derive(Copy)
+priv enum InplaceSmallStep {
+    Noop,
+    ReadSlot { dst: u32, slot: u32 },
+    CopyReg { dst: u32, src: u32 },
+    WriteSlot { slot: u32, src: u32, is_replace: bool },
+    DropSlot { slot: u32 },
+    DropTouches { hits_s0: bool },
+    DropReg { src: u32 },
+    MakeEnum { dst: u32, enum_hash: u32, variant_idx: u32, fields_len: u64 },
+    Call,
+    Other,
+}
+
+priv fn inplace_classify_small_step(inst: BirInst, watch_slot: Option<u32>) -> InplaceSmallStep {
+    match inst.ownership {
+        Option.Some(own) => match own {
+            OwnershipOp.Take { dst, access: BirMem.Root { at } }
+            | OwnershipOp.Read { dst, access: BirMem.Root { at }, .. }
+            | OwnershipOp.Copy { dst, access: BirMem.Root { at } } if at.projections.len() == 0u64 =>
+                InplaceSmallStep.ReadSlot { dst, slot: at.root },
+            OwnershipOp.CopyReg { dst, src } =>
+                InplaceSmallStep.CopyReg { dst, src: operand_reg(src) },
+            OwnershipOp.Fill { access: BirMem.Root { at }, src } if at.projections.len() == 0u64 =>
+                InplaceSmallStep.WriteSlot { slot: at.root, src: operand_reg(src), is_replace: false },
+            OwnershipOp.Replace { access: BirMem.Root { at }, src } if at.projections.len() == 0u64 =>
+                InplaceSmallStep.WriteSlot { slot: at.root, src: operand_reg(src), is_replace: true },
+            OwnershipOp.Lend { .. } | OwnershipOp.LendValue { .. } | OwnershipOp.End { .. } =>
+                InplaceSmallStep.Noop,
+            OwnershipOp.Drop { access: BirMem.Root { at }, .. } if at.projections.len() == 0u64 =>
+                InplaceSmallStep.DropSlot { slot: at.root },
+            OwnershipOp.ScopeEnd { slots } => {
+                let hits_s0 = match watch_slot {
+                    Option.Some(s0) => slots.contains(s0),
+                    Option.None => false,
+                }
+                InplaceSmallStep.DropTouches { hits_s0 }
+            }
+            OwnershipOp.DropValue { src } =>
+                InplaceSmallStep.DropReg { src: operand_reg(src) },
+            _ => InplaceSmallStep.Other,
+        },
+        Option.None => match inst.op {
+            BirOp.TakeSlot { dst, slot } => InplaceSmallStep.ReadSlot { dst, slot },
+            BirOp.LoadPlace { dst, place } if place.projections.len() == 0u64 =>
+                InplaceSmallStep.ReadSlot { dst, slot: place.root },
+            BirOp.Copy { dst, src } => InplaceSmallStep.CopyReg { dst, src },
+            BirOp.StorePlace { place, src } if place.projections.len() == 0u64 =>
+                InplaceSmallStep.WriteSlot { slot: place.root, src, is_replace: false },
+            BirOp.DropSlot { slot } => InplaceSmallStep.DropSlot { slot },
+            BirOp.MakeEnum { dst, enum_hash, variant_idx, fields } =>
+                InplaceSmallStep.MakeEnum { dst, enum_hash, variant_idx, fields_len: fields.len() },
+            BirOp.Call { .. } => InplaceSmallStep.Call,
+            BirOp.Const { value: BirLiteral.Unit, .. } | BirOp.ContractBegin | BirOp.ContractEnd => InplaceSmallStep.Noop,
+            _ => InplaceSmallStep.Other,
+        },
+    }
+}
+
+/// Whether `f` is a direct 1-block `mem_replace(mut place: T, move value: T) -> T` body
+/// (moves `arg0` out, stores `arg1` into `arg0`, returns the old `arg0`).
+pub fn body_is_mem_replace_direct(f: BirFunction, types: Vec<BirTypeNode>) -> bool {
+    if f.params.len() != 2u64 || f.blocks.len() != 1u64 || f.fails is Option.Some || f.budget is Option.Some || f.signal_safe {
+        return false
+    }
+    if !(f.params[0].convention is ParamConvention.Inout) { return false }
+    if !(f.params[1].convention is ParamConvention.Move | ParamConvention.Read) { return false }
+    let s0 = f.params[0].slot
+    let s1 = f.params[1].slot
+    if s0 == s1 { return false }
+    let BirTerminator.Return { value: ret_reg, .. } = f.blocks[0].term else { return false }
+    let t0 = f.params[0].ty
+    let t1 = f.params[1].ty
+    if t0.to_u64() >= types.len() || t1.to_u64() >= types.len() || f.return_type.to_u64() >= types.len() {
+        return false
+    }
+    let old_regs = Set.new<u32>()
+    let val_regs = Set.new<u32>()
+    let old_slots = Set.new<u32>()
+    let val_slots = Set.new<u32>()
+    val_slots.insert(s1); ()
+    let took_s0 = false
+    let stored_s0 = false
+    for inst in f.blocks[0].insts {
+        match inplace_classify_small_step(inst, Option.Some(s0)) {
+            InplaceSmallStep.ReadSlot { dst, slot } => {
+                if slot == s0 {
+                    if took_s0 || stored_s0 { return false }
+                    took_s0 = true
+                    old_regs.insert(dst); ()
+                } else if val_slots.contains(slot) {
+                    val_regs.insert(dst); ()
+                } else if old_slots.contains(slot) {
+                    old_regs.insert(dst); ()
+                } else {
+                    return false
+                }
+            }
+            InplaceSmallStep.CopyReg { dst, src } => {
+                if old_regs.contains(src) { old_regs.insert(dst); () }
+                else if val_regs.contains(src) { val_regs.insert(dst); () }
+                else { return false }
+            }
+            InplaceSmallStep.WriteSlot { slot, src, is_replace } => {
+                if slot == s0 {
+                    if is_replace || !took_s0 || stored_s0 || !val_regs.contains(src) { return false }
+                    stored_s0 = true
+                } else if slot != s1 && old_regs.contains(src) {
+                    old_slots.insert(slot); ()
+                } else if slot != s1 && val_regs.contains(src) {
+                    val_slots.insert(slot); ()
+                } else {
+                    return false
+                }
+            }
+            InplaceSmallStep.DropSlot { slot } => {
+                if slot == s0 { return false }
+            }
+            InplaceSmallStep.DropTouches { hits_s0 } => {
+                if hits_s0 { return false }
+            }
+            InplaceSmallStep.DropReg { src } => {
+                if old_regs.contains(src) || val_regs.contains(src) { return false }
+            }
+            InplaceSmallStep.Noop => ()
+            _ => return false,
+        }
+    }
+    took_s0 && stored_s0 && old_regs.contains(ret_reg)
+}
+
+/// Whether `f` is a 1-block wrapper forwarding `(mut arg0, move arg1)` straight to a proven
+/// `mem_replace` callee in `replace_defs` and returning its result.
+pub fn body_is_mem_replace_wrapper(f: BirFunction, types: Vec<BirTypeNode>, replace_defs: Set<u32>) -> bool {
+    if f.params.len() != 2u64 || f.blocks.len() != 1u64 || f.fails is Option.Some || f.budget is Option.Some || f.signal_safe {
+        return false
+    }
+    if !(f.params[0].convention is ParamConvention.Inout) { return false }
+    if !(f.params[1].convention is ParamConvention.Move | ParamConvention.Read) { return false }
+    let s0 = f.params[0].slot
+    let s1 = f.params[1].slot
+    if s0 == s1 { return false }
+    let BirTerminator.Return { value: ret_reg, .. } = f.blocks[0].term else { return false }
+    if f.params[0].ty.to_u64() >= types.len() || f.return_type.to_u64() >= types.len() { return false }
+    let val_regs = Set.new<u32>()
+    let val_slots = Set.new<u32>()
+    val_slots.insert(s1); ()
+    let res_regs = Set.new<u32>()
+    let res_slots = Set.new<u32>()
+    let called = false
+    for inst in f.blocks[0].insts {
+        match inplace_classify_small_step(inst, Option.Some(s0)) {
+            InplaceSmallStep.ReadSlot { dst, slot } => {
+                if slot == s0 { return false }
+                if val_slots.contains(slot) { val_regs.insert(dst); () }
+                else if res_slots.contains(slot) { res_regs.insert(dst); () }
+                else { return false }
+            }
+            InplaceSmallStep.CopyReg { dst, src } => {
+                if val_regs.contains(src) { val_regs.insert(dst); () }
+                else if res_regs.contains(src) { res_regs.insert(dst); () }
+                else { return false }
+            }
+            InplaceSmallStep.WriteSlot { slot, src, .. } => {
+                if slot == s0 || slot == s1 { return false }
+                if res_regs.contains(src) { res_slots.insert(slot); () }
+                else if val_regs.contains(src) { val_slots.insert(slot); () }
+                else { return false }
+            }
+            InplaceSmallStep.Call => {
+                let BirOp.Call { dst, callee, args } = inst.op else { return false }
+                if called || !replace_defs.contains(callee) || args.len() != 2u64 { return false }
+                let BirCallArg.ByPlace { place, convention: ParamConvention.Inout } = args[0] else { return false }
+                if place.root != s0 || place.projections.len() != 0u64 { return false }
+                let arg1_ok = match args[1] {
+                    BirCallArg.ByValue { reg, convention } =>
+                        (convention is ParamConvention.Move | ParamConvention.Read) && val_regs.contains(reg)
+                    BirCallArg.ByPlace { place: p1, convention } =>
+                        (convention is ParamConvention.Move | ParamConvention.Read) && p1.projections.len() == 0u64 && val_slots.contains(p1.root)
+                }
+                if !arg1_ok { return false }
+                called = true
+                res_regs.insert(dst); ()
+            }
+            InplaceSmallStep.DropSlot { slot } => {
+                if slot == s0 { return false }
+            }
+            InplaceSmallStep.DropTouches { hits_s0 } => {
+                if hits_s0 { return false }
+            }
+            InplaceSmallStep.DropReg { src } => {
+                if res_regs.contains(src) || val_regs.contains(src) { return false }
+            }
+            InplaceSmallStep.Noop => ()
+            _ => return false,
+        }
+    }
+    called && res_regs.contains(ret_reg)
+}
+
+/// Whether `f` is a pure 0-argument function returning a single 0-field unit variant `ev` of its
+/// return enum (such as `impl Default for Option<T>` returning `Option.None`).
+pub fn body_unit_enum_ctor(f: BirFunction, types: Vec<BirTypeNode>) -> Option<u32> {
+    if f.params.len() != 0u64 || f.blocks.len() != 1u64 || f.fails is Option.Some || f.budget is Option.Some || f.signal_safe {
+        return Option.None
+    }
+    let rti = f.return_type.to_u64()
+    if rti >= types.len() { return Option.None }
+    let BirTypeNode.Enum { def: ret_enum } = types[rti] else { return Option.None }
+    let BirTerminator.Return { value: ret_reg, .. } = f.blocks[0].term else { return Option.None }
+    let reg_ev = Map.new<u32, u32>()
+    let slot_ev = Map.new<u32, u32>()
+    for inst in f.blocks[0].insts {
+        match inplace_classify_small_step(inst, Option.None) {
+            InplaceSmallStep.MakeEnum { dst, enum_hash, variant_idx, fields_len } => {
+                if enum_hash != ret_enum || fields_len != 0u64 { return Option.None }
+                reg_ev.insert(dst, variant_idx)
+            }
+            InplaceSmallStep.CopyReg { dst, src } => {
+                let Option.Some(ev) = reg_ev.get_cloned(src) else { return Option.None }
+                reg_ev.insert(dst, ev)
+            }
+            InplaceSmallStep.WriteSlot { slot, src, .. } => {
+                let Option.Some(ev) = reg_ev.get_cloned(src) else { return Option.None }
+                slot_ev.insert(slot, ev)
+            }
+            InplaceSmallStep.ReadSlot { dst, slot } => {
+                let Option.Some(ev) = slot_ev.get_cloned(slot) else { return Option.None }
+                reg_ev.insert(dst, ev)
+            }
+            InplaceSmallStep.DropSlot { .. } | InplaceSmallStep.DropTouches { .. }
+            | InplaceSmallStep.DropReg { .. } | InplaceSmallStep.Noop => ()
+            _ => return Option.None,
+        }
+    }
+    reg_ev.get_cloned(ret_reg)
+}
+
+/// Whether `f(mut place: E) -> E` is a 1-block function that replaces `place` with unit variant
+/// `ev` (via `MakeEnum(E, ev, [])` or a 0-arg call in `unit_ctors`, stored via a proven
+/// `replace_defs` callee or direct move+store) and returns the previous value of `place`.
+pub fn body_enum_take_empty(
+    f: BirFunction,
+    types: Vec<BirTypeNode>,
+    unit_ctors: Map<u32, u32>,
+    replace_defs: Set<u32>,
+) -> Option<u32> {
+    if f.params.len() != 1u64 || f.blocks.len() != 1u64 || f.fails is Option.Some || f.budget is Option.Some || f.signal_safe {
+        return Option.None
+    }
+    if !(f.params[0].convention is ParamConvention.Inout) { return Option.None }
+    let s0 = f.params[0].slot
+    let pti = f.params[0].ty.to_u64()
+    let rti = f.return_type.to_u64()
+    if pti >= types.len() || rti >= types.len() { return Option.None }
+    let BirTypeNode.Enum { def: pe } = types[pti] else { return Option.None }
+    let BirTypeNode.Enum { def: re } = types[rti] else { return Option.None }
+    if pe != re { return Option.None }
+    let BirTerminator.Return { value: ret_reg, .. } = f.blocks[0].term else { return Option.None }
+
+    let reg_ev = Map.new<u32, u32>()
+    let slot_ev = Map.new<u32, u32>()
+    let res_regs = Set.new<u32>()
+    let res_slots = Set.new<u32>()
+    let took_direct = false
+    let replaced_ev: Option<u32> = Option.None
+
+    for inst in f.blocks[0].insts {
+        match inplace_classify_small_step(inst, Option.Some(s0)) {
+            InplaceSmallStep.MakeEnum { dst, enum_hash, variant_idx, fields_len } => {
+                if enum_hash != pe || fields_len != 0u64 { return Option.None }
+                reg_ev.insert(dst, variant_idx)
+            }
+            InplaceSmallStep.Call => {
+                let BirOp.Call { dst, callee, args } = inst.op else { return Option.None }
+                if args.len() == 0u64 {
+                    let Option.Some(ev) = unit_ctors.get_cloned(callee) else { return Option.None }
+                    reg_ev.insert(dst, ev)
+                } else if args.len() == 2u64 && replace_defs.contains(callee) {
+                    if replaced_ev is Option.Some || took_direct { return Option.None }
+                    let BirCallArg.ByPlace { place, convention: ParamConvention.Inout } = args[0] else { return Option.None }
+                    if place.root != s0 || place.projections.len() != 0u64 { return Option.None }
+                    let arg1_ev: Option<u32> = match args[1] {
+                        BirCallArg.ByValue { reg, convention } if convention is ParamConvention.Move | ParamConvention.Read =>
+                            reg_ev.get_cloned(reg)
+                        BirCallArg.ByPlace { place: p1, convention } if (convention is ParamConvention.Move | ParamConvention.Read) && p1.projections.len() == 0u64 =>
+                            slot_ev.get_cloned(p1.root)
+                        _ => Option.None,
+                    }
+                    let Option.Some(ev) = arg1_ev else { return Option.None }
+                    replaced_ev = Option.Some(ev)
+                    res_regs.insert(dst); ()
+                } else {
+                    return Option.None
+                }
+            }
+            InplaceSmallStep.ReadSlot { dst, slot } => {
+                if slot == s0 {
+                    if took_direct || replaced_ev is Option.Some { return Option.None }
+                    took_direct = true
+                    res_regs.insert(dst); ()
+                } else if slot_ev.get_cloned(slot) is Option.Some(ev) {
+                    reg_ev.insert(dst, ev)
+                } else if res_slots.contains(slot) {
+                    res_regs.insert(dst); ()
+                } else {
+                    return Option.None
+                }
+            }
+            InplaceSmallStep.CopyReg { dst, src } => {
+                if reg_ev.get_cloned(src) is Option.Some(ev) { reg_ev.insert(dst, ev) }
+                else if res_regs.contains(src) { res_regs.insert(dst); () }
+                else { return Option.None }
+            }
+            InplaceSmallStep.WriteSlot { slot, src, is_replace } => {
+                if slot == s0 {
+                    if is_replace || !took_direct || replaced_ev is Option.Some { return Option.None }
+                    let Option.Some(ev) = reg_ev.get_cloned(src) else { return Option.None }
+                    replaced_ev = Option.Some(ev)
+                } else if reg_ev.get_cloned(src) is Option.Some(ev) {
+                    slot_ev.insert(slot, ev)
+                } else if res_regs.contains(src) {
+                    res_slots.insert(slot); ()
+                } else {
+                    return Option.None
+                }
+            }
+            InplaceSmallStep.DropSlot { slot } => {
+                if slot == s0 { return Option.None }
+            }
+            InplaceSmallStep.DropTouches { hits_s0 } => {
+                if hits_s0 { return Option.None }
+            }
+            InplaceSmallStep.DropReg { src } => {
+                if res_regs.contains(src) { return Option.None }
+            }
+            InplaceSmallStep.Noop => ()
+            _ => return Option.None,
+        }
+    }
+    if res_regs.contains(ret_reg) { replaced_ev } else { Option.None }
+}
+
+/// Structurally prove 1-arg enum-take facts from attached unit leaves and insert into `out`.
+pub fn unit_leaf_enum_take_facts(leaves: Vec<UnitLeaf>, types: Vec<BirTypeNode>, mut out: Map<u32, u32>) {
+    let replace_defs = Set.new<u32>()
+    let unit_ctors = Map.new<u32, u32>()
+    for leaf in leaves {
+        let f = leaf.function
+        if f.blocks.len() != 1u64 { continue }
+        if body_is_mem_replace_direct(f, types) { replace_defs.insert(f.def); () }
+        if body_unit_enum_ctor(f, types) is Option.Some(ev) { unit_ctors.insert(f.def, ev) }
+    }
+    for leaf in leaves {
+        let f = leaf.function
+        if f.blocks.len() == 1u64 && !replace_defs.contains(f.def) {
+            if body_is_mem_replace_wrapper(f, types, replace_defs) { replace_defs.insert(f.def); () }
+        }
+    }
+    for leaf in leaves {
+        let f = leaf.function
+        if f.blocks.len() == 1u64 && !(out.get_cloned(f.def) is Option.Some) {
+            if body_enum_take_empty(f, types, unit_ctors, replace_defs) is Option.Some(ev) {
+                out.insert(f.def, ev)
+            }
+        }
+    }
+}
+
+priv fn inplace_sym_is_mem_replace(sym: str) -> bool {
+    std.text.starts_with(sym, "@blood$$std.mem.replace_")
+        || std.text.starts_with(sym, "@blood$$std.rt.mem_replace_")
+        || sym == "@std.mem.replace"
+        || sym == "@std.rt.mem_replace"
+}
+
+priv fn inplace_sym_is_option_take(sym: str) -> bool {
+    std.text.starts_with(sym, "@blood$$std.Option.take_")
+        || sym == "@std.Option.take"
+}
+
+priv fn inplace_callee_sym(m: BirModule, memo: EmitMemo, callee: u32) -> str {
+    match try memo_fn_symbol(m, memo, callee) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+/// Whole-module fallback: inspect non-stub callee bodies in `m.functions` to discover proven
+/// `mem_replace` and 1-arg `enum_take` callees even when no cross-shard map was supplied.
+priv fn inplace_module_callee_facts(m: BirModule) -> (Set<u32>, Map<u32, u32>) {
+    let replace_defs = Set.new<u32>()
+    let unit_ctors = Map.new<u32, u32>()
+    let take_empty = Map.new<u32, u32>()
+    let any_body = false
+    for fe in m.functions {
+        if fe.function.blocks.len() == 1u64 {
+            any_body = true
+            if body_is_mem_replace_direct(fe.function, m.types) {
+                replace_defs.insert(fe.def); ()
+            }
+            if body_unit_enum_ctor(fe.function, m.types) is Option.Some(ev) {
+                unit_ctors.insert(fe.def, ev)
+            }
+        }
+    }
+    if !any_body { return (replace_defs, take_empty) }
+    for fe in m.functions {
+        if fe.function.blocks.len() == 1u64 && !replace_defs.contains(fe.def) {
+            if body_is_mem_replace_wrapper(fe.function, m.types, replace_defs) {
+                replace_defs.insert(fe.def); ()
+            }
+        }
+    }
+    for fe in m.functions {
+        if fe.function.blocks.len() == 1u64 {
+            if body_enum_take_empty(fe.function, m.types, unit_ctors, replace_defs) is Option.Some(ev) {
+                take_empty.insert(fe.def, ev)
+            }
+        }
+    }
+    (replace_defs, take_empty)
+}
+
+/// Whether `a` and `b` share `root` and are provably non-overlapping through differing
+/// `BirProj.Field` projections on a common struct/tuple prefix.
+priv fn inplace_places_disjoint_fields(a: BirPlace, b: BirPlace) -> bool {
+    if a.root != b.root { return true }
+    let na = a.projections.len()
+    let nb = b.projections.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0u64..n {
+        match (a.projections[i], b.projections[i]) {
+            (BirProj.Field { field_idx: fa, .. }, BirProj.Field { field_idx: fb, .. }) => {
+                if fa != fb { return true }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether `op` is a forbidden operation inside the active mutation region `R` (external C call,
+/// raw address escape, fork, closure capture, or unwinding/interrupt).
+priv fn inplace_op_forbidden_in_region(op: BirOp) -> bool {
+    match op {
+        BirOp.CCall { .. } | BirOp.Fork { .. } | BirOp.MakeStackFn { .. }
+        | BirOp.RtBindBorrow { .. } | BirOp.RtSliceFromParts { .. } | BirOp.AtomicAddr { .. }
+        | BirOp.UnwindBegin { .. } | BirOp.UnwindEnd { .. } | BirOp.InterruptTake { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn inplace_op_escapes_slot(op: BirOp) -> bool {
+    match op {
+        BirOp.CCall { .. } | BirOp.Fork { .. } | BirOp.MakeStackFn { .. }
+        | BirOp.RtBindBorrow { .. } | BirOp.RtSliceFromParts { .. } | BirOp.AtomicAddr { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether `inst` touches `target` at any path not provably disjoint via `BirProj.Field`.
+priv fn inplace_inst_overlaps_place(inst: BirInst, op: BirOp, target: BirPlace, mut loc: LocalOperands) -> bool {
+    loc.defs.clear(); loc.reads.clear(); loc.slots.clear(); loc.writes.clear(); loc.places.clear()
+    loc.capture = LocalOperands.Capture.Full
+    BirIds.push_locals(op, mut loc)
+    if inst.ownership is Option.Some(own) {
+        BirIds.push_locals(own, mut loc)
+    }
+    let root = target.root
+    let slot_hits: u64 = 0u64
+    for s in loc.slots {
+        if s == root { slot_hits += 1u64 }
+    }
+    if slot_hits == 0u64 { return false }
+    let place_hits: u64 = 0u64
+    for pl in loc.places {
+        if pl.root == root {
+            place_hits += 1u64
+            if !inplace_places_disjoint_fields(target, pl) { return true }
+        }
+    }
+    // A bare slot ref (e.g. DropSlot / ScopeEnd / TakeSlot / TakeRec) with no covering BirPlace
+    // touches the whole root slot and therefore overlaps `target`.
+    slot_hits > place_hits
+}
+
+/// Whether `inst` mentions `slot` anywhere in its op or ownership op.
+priv fn inplace_inst_mentions_slot(inst: BirInst, op: BirOp, slot: u32, mut loc: LocalOperands) -> bool {
+    loc.defs.clear(); loc.reads.clear(); loc.slots.clear(); loc.writes.clear(); loc.places.clear()
+    loc.capture = LocalOperands.Capture.IdsOnly
+    BirIds.push_locals(op, mut loc)
+    if inst.ownership is Option.Some(own) {
+        BirIds.push_locals(own, mut loc)
+    }
+    for s in loc.slots {
+        if s == slot { return true }
+    }
+    false
+}
+
+/// Validate `P` and compute either its static byte offset from `P.root` (when `Field`-only) or
+/// `InplacePlaceKind.Dynamic` (when `P` includes `BirProj.Index`).
+priv fn inplace_validate_place(
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    homes: FrameHomes,
+    scan: InplaceFnScan,
+    place: BirPlace,
+) -> Option<(InplacePlaceKind, u32)> {
+    let ru = place.root.to_u64()
+    if ru >= c.f.slots.len() || ru >= homes.slots.len() { return Option.None }
+    if scan.hard_escaped_slots[ru] { return Option.None }
+    let root_slot = c.f.slots[ru]
+    if root_slot.guarded { return Option.None }
+    let has_index = false
+    for pr in place.projections {
+        if pr is BirProj.Index { .. } { has_index = true }
+    }
+    let root_ok = match root_slot.kind {
+        BirSlotKind.ParamInout => {
+            if has_index { true }
+            else {
+                // Static byte-GEP needs a single `SlotStorage.Ptr` root (not an unpacked slice).
+                !(m.types[root_slot.ty.to_u64()] is BirTypeNode.Slice)
+            }
+        }
+        BirSlotKind.Local | BirSlotKind.Temp => {
+            match homes.slots[ru] {
+                SlotHome.Own => true,
+                SlotHome.Join { root } => {
+                    let jru = root.to_u64()
+                    jru < homes.slots.len() && homes.slots[jru] is SlotHome.Own
+                }
+                _ => false,
+            }
+        }
+        BirSlotKind.ParamValue | BirSlotKind.ParamSink => {
+            if has_index { true }
+            else {
+                !(m.types[root_slot.ty.to_u64()] is BirTypeNode.Slice)
+                    && !(homes.slots[ru] is SlotHome.Dead | SlotHome.Staged | SlotHome.BorrowPtr | SlotHome.SretOut | SlotHome.InplacePtr | SlotHome.InplaceDyn)
+            }
+        }
+        BirSlotKind.ParamBorrow => false,
+    }
+    if !root_ok { return Option.None }
+    let cur_ty = root_slot.ty
+    let byte_off: u64 = 0u64
+    for pr in place.projections {
+        if cur_ty.to_u64() >= m.types.len() { return Option.None }
+        match pr {
+            BirProj.Field { field_idx, field_ty } => {
+                if compact_field(m, memo.abi, cur_ty, field_ty) is Option.Some { return Option.None }
+                if !has_index {
+                    let Option.Some(off) = field_offset(m, mut memo.abi, cur_ty, field_idx) else { return Option.None }
+                    byte_off = byte_off + off
+                }
+                cur_ty = field_ty
+            }
+            BirProj.Index { elem_ty, .. } => {
+                match m.types[cur_ty.to_u64()] {
+                    BirTypeNode.Buf { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Array { .. } => {
+                        if compact_field(m, memo.abi, cur_ty, elem_ty) is Option.Some { return Option.None }
+                        cur_ty = elem_ty
+                    }
+                    _ => return Option.None,
+                }
+            }
+            BirProj.Deref { .. } | BirProj.Variant { .. } | BirProj.UnionField { .. } => return Option.None,
+        }
+    }
+    let pk = if has_index { InplacePlaceKind.Dynamic } else { InplacePlaceKind.Static { byte_off } }
+    Option.Some((pk, cur_ty))
+}
+
+/// Validate that `enum_hash` is a 2-variant inline enum with 0-field `empty_v` and 1-field
+/// `uses_reg_cell` `some_v`, supporting `Tagged` (`LargeAggregate`/`WordPair`) or `NicheWords`.
+priv fn inplace_check_enum_layout(
+    m: BirModule,
+    mut memo: EmitMemo,
+    enum_ty: u32,
+    enum_hash: u32,
+    empty_v: u32,
+) -> Option<InplaceLayoutInfo> {
+    if empty_v >= 2u32 { return Option.None }
+    let some_v: u32 = 1u32 - empty_v
+    let Option.Some(row) = memo_enum_row(memo.abi, enum_hash) else { return Option.None }
+    let ri = row.to_u64()
+    if ri >= m.enums.len() { return Option.None }
+    let e = m.enums[ri]
+    if e.variants.len() != 2u64 { return Option.None }
+    if e.variants[empty_v.to_u64()].fields.len() != 0u64 { return Option.None }
+    if e.variants[some_v.to_u64()].fields.len() != 1u64 { return Option.None }
+    if is_cell(e, m, some_v) { return Option.None }
+    let pay_ty = e.variants[some_v.to_u64()].fields[0].ty
+    if pay_ty.to_u64() >= m.types.len() || enum_ty.to_u64() >= m.types.len() { return Option.None }
+    if !uses_reg_cell(m, mut memo.abi, enum_ty) || !uses_reg_cell(m, mut memo.abi, pay_ty) { return Option.None }
+    let pay_sa = type_size_align(m, mut memo.abi, pay_ty)
+    if pay_sa.size == 0u64 { return Option.None }
+    let Option.Some(layout) = enum_layout(m, mut memo.abi, enum_hash) else { return Option.None }
+    let Option.Some(kind) = enum_abi_kind(m, mut memo.abi, enum_hash) else { return Option.None }
+    match kind {
+        EnumAbiKind.NicheWords { size, align: _ } => {
+            let EnumEncoding.Niche { niche } = layout.encoding else { return Option.None }
+            if niche.is_ptr || is_cell_niche(m, memo.abi, enum_hash, layout) { return Option.None }
+            let Option.Some(empty_raw) = encoded_unit(layout, empty_v) else { return Option.None }
+            if encoded_unit(layout, some_v) is Option.Some { return Option.None }
+            let off = niche_offset(layout)
+            if size == 0u64 || size % 8u64 != 0u64 || off % 8u64 != 0u64 || off >= size || layout.tag_size != 8u64 {
+                return Option.None
+            }
+            Option.Some(InplaceLayoutInfo {
+                kind: InplaceEnumKind.NicheWords,
+                pay_ty,
+                pay_off: 0u64,
+                niche_size: size,
+                niche_empty_raw: empty_raw,
+            })
+        }
+        EnumAbiKind.LargeAggregate { .. } | EnumAbiKind.WordPair { .. } => {
+            if !(layout.encoding is EnumEncoding.Tagged) { return Option.None }
+            let vrepr = variant_layout_repr(m, e, some_v)
+            if compact_c_words(m, memo.abi, vrepr, pay_ty) is Option.Some { return Option.None }
+            let Option.Some(voff) = (try require_variant_payload_offset(m, mut memo.abi, enum_hash, some_v)).ok() else { return Option.None }
+            let Option.Some(foff) = variant_field_byte_offset(m, mut memo.abi, enum_hash, some_v, 0u64) else { return Option.None }
+            Option.Some(InplaceLayoutInfo {
+                kind: InplaceEnumKind.Tagged,
+                pay_ty,
+                pay_off: voff + foff,
+                niche_size: 0u64,
+                niche_empty_raw: 0u64,
+            })
+        }
+        _ => Option.None,
+    }
+}
+
+/// Build the once-per-function summary tables for `plan_inplace_enums`.
+priv fn inplace_scan_fn(c: FnCtx, ops: Vec<BirOp>, homes: FrameHomes) -> InplaceFnScan {
+    let f = c.f
+    let nb = f.blocks.len()
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    let bstart = block_starts(f)
+    let reg_def_count = Vec.filled<u32>(nr, 0u32)
+    let reg_def_flat = Vec.filled<u64>(nr, std.u64.MAX)
+    let reg_def_blk = Vec.filled<u64>(nr, std.u64.MAX)
+    let reg_use_count = Vec.filled<u32>(nr, 0u32)
+    let join_targets = Vec.filled<bool>(ns, false)
+    for si in 0u64..ns {
+        if homes.slots[si] is SlotHome.Join { root } && root.to_u64() < ns {
+            join_targets[root.to_u64()] = true
+        }
+    }
+    let dest_field_slot_root = Vec.filled<bool>(ns, false)
+    for ri in 0u64..nr {
+        if homes.regs[ri] is RegHome.DestField { .. } {
+            let cur = ri
+            let hops: u64 = 0u64
+            while hops < 32u64 && cur < nr {
+                match homes.regs[cur] {
+                    RegHome.DestField { parent, .. } => { cur = parent.to_u64(); hops += 1u64 }
+                    RegHome.DestPlace { slot, .. } | RegHome.BorrowedPtr { slot } | RegHome.BorrowPlace { slot } => {
+                        if slot.to_u64() < ns { dest_field_slot_root[slot.to_u64()] = true }
+                        break
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    let hard_escaped_slots = Vec.filled<bool>(ns, false)
+    let loc = LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [], capture: LocalOperands.Capture.IdsOnly }
+    for b in 0u64..nb {
+        let bs = bstart.get(b)
+        let insts = f.blocks[b].insts
+        for j in 0u64..insts.len() {
+            let flat = bs + j
+            let op = ops[flat]
+            loc.defs.clear(); loc.reads.clear(); loc.slots.clear(); loc.writes.clear(); loc.places.clear()
+            loc.capture = LocalOperands.Capture.IdsOnly
+            BirIds.push_locals(op, mut loc)
+            for d in loc.defs {
+                let du = d.to_u64()
+                if du < nr {
+                    reg_def_count[du] = reg_def_count[du] + 1u32
+                    reg_def_flat[du] = flat
+                    reg_def_blk[du] = b
+                }
+            }
+            for r in loc.reads {
+                let ru = r.to_u64()
+                if ru < nr { reg_use_count[ru] = reg_use_count[ru] + 1u32 }
+            }
+            if inplace_op_escapes_slot(op) {
+                for s in loc.slots {
+                    if s.to_u64() < ns { hard_escaped_slots[s.to_u64()] = true }
+                }
+            }
+            if insts[j].ownership is Option.Some(own) {
+                // Count ownership reads except pure DropValue (which is a kill, not a value use).
+                if !(own is OwnershipOp.DropValue { .. }) {
+                    loc.reads.clear()
+                    BirIds.push_reads(own, mut loc.reads)
+                    for r in loc.reads {
+                        let ru = r.to_u64()
+                        if ru < nr {
+                            // Avoid double-counting when op already read the same register.
+                            let op_has = false
+                            let tmp_r: Vec<u32> = []
+                            op_push_reads(op, mut tmp_r)
+                            for tr in tmp_r { if tr == r { op_has = true; break } }
+                            if !op_has { reg_use_count[ru] = reg_use_count[ru] + 1u32 }
+                        }
+                    }
+                }
+            }
+        }
+        if term_read(f.blocks[b].term) is Option.Some(tr) && tr.to_u64() < nr {
+            reg_use_count[tr.to_u64()] = reg_use_count[tr.to_u64()] + 1u32
+        }
+    }
+    let buf_push_insts = Set.new<u64>()
+    let buf_push_regs = Set.new<u32>()
+    for bp in homes.buf_pushes {
+        buf_push_regs.insert(bp.elem); ()
+        for fr in bp.fields { buf_push_regs.insert(fr); () }
+        let k = bp.reserve_inst
+        while k <= bp.push_inst {
+            buf_push_insts.insert(k); ()
+            k += 1u64
+        }
+    }
+    let succs: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    let pred_count = Vec.filled<u32>(nb, 0u32)
+    let only_pred = Vec.filled<u64>(nb, std.u64.MAX)
+    let raw_succs: Vec<u32> = []
+    for b in 0u64..nb {
+        raw_succs.clear()
+        term_push_succs(f.blocks[b].term, mut raw_succs)
+        let row: Vec<u64> = []
+        for sid in raw_succs {
+            if find_bir_block(f.blocks, sid) is Option.Some(si) {
+                if !row.contains(si) {
+                    row.push(si)
+                    pred_count[si] = pred_count[si] + 1u32
+                    only_pred[si] = b
+                }
+            }
+        }
+        succs.push(move row)
+    }
+    let reachable = Vec.filled<bool>(nb, false)
+    let q: Vec<u64> = [0u64]
+    reachable[0] = true
+    let qi: u64 = 0u64
+    while qi < q.len() {
+        let u = q[qi]
+        qi += 1u64
+        for s in succs[u] {
+            if !reachable[s] {
+                reachable[s] = true
+                q.push(s)
+            }
+        }
+    }
+    InplaceFnScan {
+        bstart,
+        reg_def_count,
+        reg_def_flat,
+        reg_def_blk,
+        reg_use_count,
+        join_targets,
+        dest_field_slot_root,
+        hard_escaped_slots,
+        buf_push_insts,
+        buf_push_regs,
+        succs,
+        pred_count,
+        only_pred,
+        reachable,
+    }
+}
+
+/// Match a `BirOp.Call` at `(bb_take, take_j)` as a recognized 2-arg `mem_replace` or 1-arg
+/// unit-variant enum take on an addressable place `P`.
+priv fn inplace_match_take_call(
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    ops: Vec<BirOp>,
+    homes: FrameHomes,
+    scan: InplaceFnScan,
+    wm_replace_defs: Set<u32>,
+    wm_take_empty: Map<u32, u32>,
+    bb_take: u64,
+    take_j: u64,
+) -> Option<InplaceTakeMatch> {
+    let flat_take = scan.bstart.get(bb_take) + take_j
+    let BirOp.Call { dst: r_call, callee, args } = ops[flat_take] else { return Option.None }
+    if c.f.blocks[bb_take].insts[take_j].ownership is Option.Some { return Option.None }
+    let sym = inplace_callee_sym(m, memo, callee)
+    let r_call_ty = body_reg_ty(c, r_call)
+    if r_call_ty.to_u64() >= m.types.len() { return Option.None }
+    let BirTypeNode.Enum { def: enum_hash } = m.types[r_call_ty.to_u64()] else { return Option.None }
+
+    if args.len() == 2u64 && (inplace_sym_is_mem_replace(sym) || wm_replace_defs.contains(callee)) {
+        let BirCallArg.ByPlace { place, convention: ParamConvention.Inout } = args[0] else { return Option.None }
+        let BirCallArg.ByValue { reg: r_empty, convention } = args[1] else { return Option.None }
+        if !(convention is ParamConvention.Move | ParamConvention.Read) { return Option.None }
+        let reu = r_empty.to_u64()
+        if reu >= scan.reg_def_count.len() || scan.reg_def_count[reu] != 1u32 || scan.reg_use_count[reu] != 1u32 {
+            return Option.None
+        }
+        if scan.reg_def_blk[reu] != bb_take { return Option.None }
+        let empty_flat = scan.reg_def_flat[reu]
+        if empty_flat >= flat_take { return Option.None }
+        let empty_j = empty_flat - scan.bstart.get(bb_take)
+        if c.f.blocks[bb_take].insts[empty_j].ownership is Option.Some { return Option.None }
+        let BirOp.MakeEnum { dst, enum_hash: eh2, variant_idx: ev, fields } = ops[empty_flat] else { return Option.None }
+        if dst != r_empty || eh2 != enum_hash || fields.len() != 0u64 { return Option.None }
+        let Option.Some((place_kind, place_ty)) = inplace_validate_place(c, m, mut memo, homes, scan, place) else { return Option.None }
+        if !same_bir_ty(m, place_ty, r_call_ty) { return Option.None }
+        return Option.Some(InplaceTakeMatch {
+            callee_empty_v: ev,
+            enum_hash,
+            enum_ty: r_call_ty,
+            place: place.clone(),
+            place_kind,
+            r_call,
+            empty_flat: Option.Some(empty_flat),
+            r_empty: Option.Some(r_empty),
+        })
+    }
+
+    if args.len() == 1u64 {
+        let empty_opt: Option<u32> = if inplace_sym_is_option_take(sym) {
+            Option.Some(0u32)
+        } else if c.enum_take_empty.get_cloned(callee) is Option.Some(ev) {
+            Option.Some(ev)
+        } else {
+            wm_take_empty.get_cloned(callee)
+        }
+        let Option.Some(ev) = empty_opt else { return Option.None }
+        let BirCallArg.ByPlace { place, convention: ParamConvention.Inout } = args[0] else { return Option.None }
+        let Option.Some((place_kind, place_ty)) = inplace_validate_place(c, m, mut memo, homes, scan, place) else { return Option.None }
+        if !same_bir_ty(m, place_ty, r_call_ty) { return Option.None }
+        return Option.Some(InplaceTakeMatch {
+            callee_empty_v: ev,
+            enum_hash,
+            enum_ty: r_call_ty,
+            place: place.clone(),
+            place_kind,
+            r_call,
+            empty_flat: Option.None,
+            r_empty: Option.None,
+        })
+    }
+
+    Option.None
+}
+
+/// Resolve `(bb_extract, bb_none)` from `bb_take`'s terminator branching on `r_tag`.
+priv fn inplace_resolve_tag_branch(
+    c: FnCtx,
+    ops: Vec<BirOp>,
+    scan: InplaceFnScan,
+    bb_take: u64,
+    tag_j: u64,
+    r_tag: u32,
+    empty_v: u32,
+    some_v: u32,
+) -> Option<(u64, u64)> {
+    let f = c.f
+    let bs = scan.bstart.get(bb_take)
+    let term = f.blocks[bb_take].term
+    match term {
+        BirTerminator.Switch { discr, cases, default_bb, .. } => {
+            if discr != r_tag { return Option.None }
+            let t_some = switch_case_target(cases, some_v.to_u64(), default_bb)
+            let t_empty = switch_case_target(cases, empty_v.to_u64(), default_bb)
+            if t_some == t_empty { return Option.None }
+            let Option.Some(bi_some) = find_bir_block(f.blocks, t_some) else { return Option.None }
+            let Option.Some(bi_empty) = find_bir_block(f.blocks, t_empty) else { return Option.None }
+            if scan.reg_use_count[r_tag.to_u64()] != 1u32 { return Option.None }
+            Option.Some((bi_some, bi_empty))
+        }
+        BirTerminator.Branch { cond, then_bb, else_bb, .. } => {
+            if then_bb == else_bb { return Option.None }
+            let cu = cond.to_u64()
+            if cu >= scan.reg_def_count.len() || scan.reg_def_count[cu] != 1u32 || scan.reg_def_blk[cu] != bb_take {
+                return Option.None
+            }
+            let cflat = scan.reg_def_flat[cu]
+            if cflat <= bs + tag_j { return Option.None }
+            let BirOp.Binary { dst, op: bop, lhs, rhs } = ops[cflat] else { return Option.None }
+            if dst != cond || !(bop is BirBinOp.Eq | BirBinOp.Ne) { return Option.None }
+            let lit_reg: u32 = if lhs == r_tag { rhs } else if rhs == r_tag { lhs } else { return Option.None }
+            let lru = lit_reg.to_u64()
+            if lru >= scan.reg_def_count.len() || scan.reg_def_count[lru] != 1u32 { return Option.None }
+            let BirOp.Const { value: BirLiteral.Scalar { bits, .. }, .. } = ops[scan.reg_def_flat[lru]] else { return Option.None }
+            if bits != 0u64 && bits != 1u64 { return Option.None }
+            if scan.reg_use_count[r_tag.to_u64()] != 1u32 { return Option.None }
+            let eq_some = (bop is BirBinOp.Eq && bits == some_v.to_u64()) || (bop is BirBinOp.Ne && bits == empty_v.to_u64())
+            let t_some = if eq_some { then_bb } else { else_bb }
+            let t_empty = if eq_some { else_bb } else { then_bb }
+            let Option.Some(bi_some) = find_bir_block(f.blocks, t_some) else { return Option.None }
+            let Option.Some(bi_empty) = find_bir_block(f.blocks, t_empty) else { return Option.None }
+            Option.Some((bi_some, bi_empty))
+        }
+        _ => Option.None,
+    }
+}
+
+/// Trace from `take` in `bb_take` through `ExtractEnumTag`/`ReadRecTag`, terminator, and
+/// `ExtractEnumField -> StorePlace(slot_pay)` in `bb_extract`.
+priv fn inplace_match_extract(
+    c: FnCtx,
+    m: BirModule,
+    ops: Vec<BirOp>,
+    homes: FrameHomes,
+    scan: InplaceFnScan,
+    take: InplaceTakeMatch,
+    info: InplaceLayoutInfo,
+    bb_take: u64,
+    take_j: u64,
+) -> Option<InplaceExtractMatch> {
+    let f = c.f
+    let bs_take = scan.bstart.get(bb_take)
+    let insts_take = f.blocks[bb_take].insts
+    let some_v: u32 = 1u32 - take.callee_empty_v
+    let skip_insts: Vec<u64> = []
+    let dead_regs: Vec<u32> = []
+    if take.empty_flat is Option.Some(ef) { skip_insts.push(ef) }
+    if take.r_empty is Option.Some(re) { dead_regs.push(re) }
+    // `take_flat` is either skipped (Static) or replaced with EmitTakePtr (Dynamic).
+    dead_regs.push(take.r_call)
+
+    let scrut_regs = Set.new<u32>()
+    scrut_regs.insert(take.r_call); ()
+    let slot_old: Option<u32> = Option.None
+    let tag_j: u64 = std.u64.MAX
+    let r_tag: u32 = 0u32
+    let loc = LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [], capture: LocalOperands.Capture.Full }
+
+    for j in (take_j + 1u64)..insts_take.len() {
+        let flat = bs_take + j
+        let inst = insts_take[j]
+        let op = ops[flat]
+        if inplace_op_forbidden_in_region(op) { return Option.None }
+        if inplace_inst_overlaps_place(inst, op, take.place, mut loc) { return Option.None }
+        // Before tag_j, trace r_call -> slot_old / scrut_regs -> ExtractEnumTag/ReadRecTag.
+        if tag_j == std.u64.MAX {
+            if inplace_whole_slot_store(op) is Option.Some((sl, src)) && scrut_regs.contains(src) {
+                if slot_old is Option.Some || sl == take.place.root { return Option.None }
+                let slu = sl.to_u64()
+                if slu >= f.slots.len() || f.slots[slu].guarded || !(homes.slots[slu] is SlotHome.Own) || scan.join_targets[slu] {
+                    return Option.None
+                }
+                if !(f.slots[slu].kind is BirSlotKind.Local | BirSlotKind.Temp) { return Option.None }
+                if !same_bir_ty(m, f.slots[slu].ty, take.enum_ty) { return Option.None }
+                slot_old = Option.Some(sl)
+                skip_insts.push(flat)
+                continue
+            }
+            if inplace_whole_slot_read(op) is Option.Some((dst, sl)) && slot_old == Option.Some(sl) {
+                scrut_regs.insert(dst); ()
+                dead_regs.push(dst)
+                skip_insts.push(flat)
+                continue
+            }
+            if op is BirOp.Copy { dst, src } && scrut_regs.contains(src) {
+                scrut_regs.insert(dst); ()
+                dead_regs.push(dst)
+                skip_insts.push(flat)
+                continue
+            }
+            match op {
+                BirOp.ExtractEnumTag { dst, enum_hash, src } if enum_hash == take.enum_hash && scrut_regs.contains(src) => {
+                    tag_j = j
+                    r_tag = dst
+                    continue
+                }
+                BirOp.ReadRecTag { dst, enum_hash, place } if enum_hash == take.enum_hash && place.projections.len() == 0u64 && slot_old == Option.Some(place.root) => {
+                    tag_j = j
+                    r_tag = dst
+                    continue
+                }
+                BirOp.Call { .. } => return Option.None,
+                _ => (),
+            }
+        } else {
+            if op is BirOp.Call { .. } { return Option.None }
+        }
+    }
+    if tag_j == std.u64.MAX { return Option.None }
+
+    let Option.Some((bb_extract, bb_none)) = inplace_resolve_tag_branch(
+        c, ops, scan, bb_take, tag_j, r_tag, take.callee_empty_v, some_v,
+    ) else { return Option.None }
+    if bb_extract == 0u64 || bb_extract == bb_take || bb_extract == bb_none { return Option.None }
+    if !scan.reachable[bb_extract] || scan.pred_count[bb_extract] != 1u32 || scan.only_pred[bb_extract] != bb_take {
+        return Option.None
+    }
+
+    // Walk `bb_extract` to find `ExtractEnumField(enum_hash, some_v, 0, scrut)` -> `StorePlace(slot_pay, ext)`.
+    let bs_ext = scan.bstart.get(bb_extract)
+    let insts_ext = f.blocks[bb_extract].insts
+    let ext_j: u64 = std.u64.MAX
+    let sp_j: u64 = std.u64.MAX
+    let ext_regs = Set.new<u32>()
+    let slot_pay: u32 = std.u32.MAX
+
+    for j in 0u64..insts_ext.len() {
+        let flat = bs_ext + j
+        let inst = insts_ext[j]
+        let op = ops[flat]
+        if inplace_op_forbidden_in_region(op) { return Option.None }
+        if inplace_inst_overlaps_place(inst, op, take.place, mut loc) { return Option.None }
+        if ext_j == std.u64.MAX {
+            if inplace_whole_slot_read(op) is Option.Some((dst, sl)) && slot_old == Option.Some(sl) {
+                scrut_regs.insert(dst); ()
+                dead_regs.push(dst)
+                skip_insts.push(flat)
+                continue
+            }
+            if op is BirOp.Copy { dst, src } && scrut_regs.contains(src) {
+                scrut_regs.insert(dst); ()
+                dead_regs.push(dst)
+                skip_insts.push(flat)
+                continue
+            }
+            if op is BirOp.ExtractEnumField { dst, enum_hash, variant_idx, field_idx, src }
+                && enum_hash == take.enum_hash && variant_idx == some_v && field_idx == 0u64 && scrut_regs.contains(src)
+            {
+                ext_j = j
+                ext_regs.insert(dst); ()
+                dead_regs.push(dst)
+                skip_insts.push(flat)
+                continue
+            }
+            if op is BirOp.Call { .. } { return Option.None }
+        } else if sp_j == std.u64.MAX {
+            if op is BirOp.Copy { dst, src } && ext_regs.contains(src) {
+                ext_regs.insert(dst); ()
+                dead_regs.push(dst)
+                skip_insts.push(flat)
+                continue
+            }
+            if inplace_whole_slot_store(op) is Option.Some((sl, src)) && ext_regs.contains(src) {
+                sp_j = j
+                slot_pay = sl
+                skip_insts.push(flat)
+                break
+            }
+            if op is BirOp.Call { .. } { return Option.None }
+        }
+    }
+    if ext_j == std.u64.MAX || sp_j == std.u64.MAX || slot_pay == std.u32.MAX { return Option.None }
+    if slot_pay == take.place.root || slot_old == Option.Some(slot_pay) { return Option.None }
+    let spu = slot_pay.to_u64()
+    if spu >= f.slots.len() || f.slots[spu].guarded { return Option.None }
+    if !(f.slots[spu].kind is BirSlotKind.Local | BirSlotKind.Temp) { return Option.None }
+    if !(homes.slots[spu] is SlotHome.Own) || scan.join_targets[spu] { return Option.None }
+    if !same_bir_ty(m, f.slots[spu].ty, info.pay_ty) { return Option.None }
+    if take.place_kind is InplacePlaceKind.Dynamic && scan.dest_field_slot_root[spu] { return Option.None }
+    // Ensure `slot_pay` wasn't mentioned in `bb_extract` before `sp_j`.
+    for j in 0u64..sp_j {
+        let flat = bs_ext + j
+        if inplace_inst_mentions_slot(insts_ext[j], ops[flat], slot_pay, mut loc) { return Option.None }
+    }
+
+    // Verify `slot_old` (if any) has NO uses outside our elided chain + DropSlot/ScopeEnd,
+    // and collect any DropSlot/ScopeEnd on `slot_old` into `skip_insts`.
+    let skip_set = Set.new<u64>()
+    for sk in skip_insts { skip_set.insert(sk); () }
+    skip_set.insert(bs_take + take_j); ()
+    skip_set.insert(bs_take + tag_j); ()
+    if slot_old is Option.Some(so) {
+        let sou = so.to_u64()
+        // Reject if any non-elided register is homed at `slot_old`.
+        let dead_set = Set.new<u32>()
+        for dr in dead_regs { dead_set.insert(dr); () }
+        for ri in 0u64..homes.regs.len() {
+            if dead_set.contains(ri.to_u32()) { continue }
+            match homes.regs[ri] {
+                RegHome.DestPlace { slot, .. } | RegHome.BorrowedPtr { slot } | RegHome.BorrowPlace { slot } if slot == so => return Option.None,
+                _ => (),
+            }
+        }
+        if scan.dest_field_slot_root[sou] { return Option.None }
+        for b in 0u64..f.blocks.len() {
+            let bs = scan.bstart.get(b)
+            for j in 0u64..f.blocks[b].insts.len() {
+                let flat = bs + j
+                if skip_set.contains(flat) { continue }
+                let inst = f.blocks[b].insts[j]
+                let op = ops[flat]
+                if !inplace_inst_mentions_slot(inst, op, so, mut loc) { continue }
+                let is_pure_drop = match (op, inst.ownership) {
+                    (BirOp.DropSlot { slot }, Option.None) if slot == so => true,
+                    (BirOp.DropSlot { slot }, Option.Some(OwnershipOp.Drop { access, .. })) if slot == so && access_place(access).root == so && access_place(access).projections.len() == 0u64 => true,
+                    (BirOp.ContractEnd, Option.Some(OwnershipOp.ScopeEnd { slots })) if slots.len() == 1u64 && slots[0] == so => true,
+                    (_, Option.Some(OwnershipOp.End { .. })) => false,
+                    _ => false,
+                }
+                if !is_pure_drop { return Option.None }
+                skip_insts.push(flat)
+                skip_set.insert(flat); ()
+            }
+        }
+    }
+
+    // Verify every `dead_reg` (r_empty, r_call, scrut_regs, ext_regs) has no uses outside
+    // `skip_set`, `tag_flat`, and pure `DropValue` instructions (which we also add to `skip_insts`).
+    let dead_set2 = Set.new<u32>()
+    for dr in dead_regs { dead_set2.insert(dr); () }
+    // Ensure no non-dead register has DestField pointing into a dead register.
+    for ri in 0u64..homes.regs.len() {
+        if dead_set2.contains(ri.to_u32()) { continue }
+        if homes.regs[ri] is RegHome.DestField { parent, .. } && dead_set2.contains(parent) {
+            return Option.None
+        }
+    }
+    for b in 0u64..f.blocks.len() {
+        let bs = scan.bstart.get(b)
+        for j in 0u64..f.blocks[b].insts.len() {
+            let flat = bs + j
+            if skip_set.contains(flat) { continue }
+            let inst = f.blocks[b].insts[j]
+            let op = ops[flat]
+            loc.defs.clear(); loc.reads.clear(); loc.slots.clear(); loc.writes.clear(); loc.places.clear()
+            loc.capture = LocalOperands.Capture.IdsOnly
+            BirIds.push_locals(op, mut loc)
+            if inst.ownership is Option.Some(own) { BirIds.push_locals(own, mut loc) }
+            let hits_dead = for r in loc.reads { if dead_set2.contains(r) { break true } } else { false }
+            if !hits_dead {
+                hits_dead = for d in loc.defs { if dead_set2.contains(d) { break true } } else { false }
+            }
+            if !hits_dead { continue }
+            if inst.ownership is Option.Some(OwnershipOp.DropValue { src }) && dead_set2.contains(operand_reg(src)) {
+                skip_insts.push(flat)
+                skip_set.insert(flat); ()
+            } else {
+                return Option.None
+            }
+        }
+        if term_read(f.blocks[b].term) is Option.Some(tr) && dead_set2.contains(tr) {
+            return Option.None
+        }
+    }
+
+    Option.Some(InplaceExtractMatch {
+        bb_extract,
+        bb_none,
+        tag_flat: bs_take + tag_j,
+        r_tag,
+        slot_old,
+        slot_pay,
+        ext_j,
+        sp_j,
+        skip_insts,
+        dead_regs,
+    })
+}
+
+/// Chase up to 4 single-def `Copy`/`CopyReg` hops and classify an index register as either a
+/// scalar constant or a whole-slot load from an unescaped, unguarded slot.
+@derive(Copy)
+priv enum InplaceIdxKey {
+    Const { scalar: BirScalar, bits: u64 },
+    Slot { slot: u32 },
+    None,
+}
+
+priv fn inplace_index_reg_key(c: FnCtx, ops: Vec<BirOp>, scan: InplaceFnScan, reg: u32) -> InplaceIdxKey {
+    let cur = reg
+    for _hop in 0u64..4u64 {
+        let cu = cur.to_u64()
+        if cu >= scan.reg_def_count.len() || scan.reg_def_count[cu] != 1u32 { return InplaceIdxKey.None }
+        let df = scan.reg_def_flat[cu]
+        let db = scan.reg_def_blk[cu]
+        let dj = df - scan.bstart.get(db)
+        let inst = c.f.blocks[db].insts[dj]
+        match inst.ownership {
+            Option.Some(OwnershipOp.CopyReg { src, .. }) => { cur = operand_reg(src) }
+            Option.Some(OwnershipOp.Read { access: BirMem.Root { at }, .. })
+            | Option.Some(OwnershipOp.Copy { access: BirMem.Root { at }, .. }) => {
+                if at.projections.len() != 0u64 { return InplaceIdxKey.None }
+                let su = at.root.to_u64()
+                if su >= c.f.slots.len() || c.f.slots[su].guarded || scan.hard_escaped_slots[su] { return InplaceIdxKey.None }
+                return InplaceIdxKey.Slot { slot: at.root }
+            }
+            Option.Some(_) => return InplaceIdxKey.None,
+            Option.None => match ops[df] {
+                BirOp.Copy { src, .. } => { cur = src }
+                BirOp.Const { value: BirLiteral.Scalar { scalar, bits }, .. } =>
+                    return InplaceIdxKey.Const { scalar, bits },
+                BirOp.LoadPlace { place, .. } => {
+                    if place.projections.len() != 0u64 { return InplaceIdxKey.None }
+                    let su = place.root.to_u64()
+                    if su >= c.f.slots.len() || c.f.slots[su].guarded || scan.hard_escaped_slots[su] { return InplaceIdxKey.None }
+                    return InplaceIdxKey.Slot { slot: place.root }
+                }
+                _ => return InplaceIdxKey.None,
+            },
+        }
+    }
+    InplaceIdxKey.None
+}
+
+/// Whether two index registers `r_take` (at `bb_take`) and `r_pb` (at `bb_pb`) are provably equal
+/// values, recording any backing local slot in `idx_slots` so the caller can verify it is unmodified.
+priv fn inplace_index_regs_match(
+    c: FnCtx,
+    ops: Vec<BirOp>,
+    scan: InplaceFnScan,
+    r_take: u32,
+    r_pb: u32,
+    mut idx_regs: Vec<u32>,
+    mut idx_slots: Vec<u32>,
+) -> bool {
+    if r_take == r_pb {
+        if !idx_regs.contains(r_take) { idx_regs.push(r_take) }
+        return true
+    }
+    match (inplace_index_reg_key(c, ops, scan, r_take), inplace_index_reg_key(c, ops, scan, r_pb)) {
+        (InplaceIdxKey.Const { scalar: s1, bits: b1 }, InplaceIdxKey.Const { scalar: s2, bits: b2 }) => s1 == s2 && b1 == b2,
+        (InplaceIdxKey.Slot { slot: s1 }, InplaceIdxKey.Slot { slot: s2 }) if s1 == s2 => {
+            if !idx_slots.contains(s1) { idx_slots.push(s1) }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether `buf_place[pb_idx]` (from `BirOp.BufSet`) denotes the exact same location as `take_place`.
+priv fn inplace_buf_set_matches_take(
+    c: FnCtx,
+    ops: Vec<BirOp>,
+    scan: InplaceFnScan,
+    take_place: BirPlace,
+    buf_place: BirPlace,
+    pb_idx: u32,
+    mut idx_regs: Vec<u32>,
+    mut idx_slots: Vec<u32>,
+) -> bool {
+    let bn = buf_place.projections.len()
+    if take_place.root != buf_place.root || take_place.projections.len() != bn + 1u64 {
+        return false
+    }
+    for i in 0u64..bn {
+        match (take_place.projections[i], buf_place.projections[i]) {
+            (BirProj.Field { field_idx: fa, .. }, BirProj.Field { field_idx: fb, .. }) => {
+                if fa != fb { return false }
+            }
+            (BirProj.Index { index: ia, .. }, BirProj.Index { index: ib, .. }) => {
+                if !inplace_index_regs_match(c, ops, scan, ia, ib, mut idx_regs, mut idx_slots) { return false }
+            }
+            _ => return false,
+        }
+    }
+    match take_place.projections[bn] {
+        BirProj.Index { index: take_idx, .. } =>
+            inplace_index_regs_match(c, ops, scan, take_idx, pb_idx, mut idx_regs, mut idx_slots),
+        _ => false,
+    }
+}
+
+/// Whether `pb_place` at a put-back store provably denotes the exact same location as `take_place`.
+priv fn inplace_places_equal_for_pb(
+    c: FnCtx,
+    ops: Vec<BirOp>,
+    scan: InplaceFnScan,
+    take_place: BirPlace,
+    pb_place: BirPlace,
+    mut idx_regs: Vec<u32>,
+    mut idx_slots: Vec<u32>,
+) -> bool {
+    if take_place.root != pb_place.root || take_place.projections.len() != pb_place.projections.len() {
+        return false
+    }
+    for i in 0u64..take_place.projections.len() {
+        match (take_place.projections[i], pb_place.projections[i]) {
+            (BirProj.Field { field_idx: fa, .. }, BirProj.Field { field_idx: fb, .. }) => {
+                if fa != fb { return false }
+            }
+            (BirProj.Index { index: ia, .. }, BirProj.Index { index: ib, .. }) => {
+                if !inplace_index_regs_match(c, ops, scan, ia, ib, mut idx_regs, mut idx_slots) { return false }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Try to match a put-back store `P = MakeEnum(some_v, [load/take(slot_pay)])` inside block `b`
+/// (at or after `min_j`). Returns the FIRST matching put-back site in `b`, if any.
+priv fn inplace_find_pb_in_block(
+    c: FnCtx,
+    ops: Vec<BirOp>,
+    scan: InplaceFnScan,
+    take: InplaceTakeMatch,
+    some_v: u32,
+    slot_pay: u32,
+    b: u64,
+    min_j: u64,
+    mut idx_regs: Vec<u32>,
+    mut idx_slots: Vec<u32>,
+) -> Option<InplacePbMatch> {
+    let f = c.f
+    let bs = scan.bstart.get(b)
+    let insts = f.blocks[b].insts
+    let loc = LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [], capture: LocalOperands.Capture.IdsOnly }
+    for j in min_j..insts.len() {
+        let store_flat = bs + j
+        let save_ir = idx_regs.len()
+        let save_is = idx_slots.len()
+        let extra_skips: Vec<u64> = []
+        let extra_regs: Vec<u32> = []
+        let r_put_in: u32 = match ops[store_flat] {
+            BirOp.StorePlace { place, src } => {
+                if !inplace_places_equal_for_pb(c, ops, scan, take.place, place, mut idx_regs, mut idx_slots) {
+                    idx_regs.truncate(save_ir); idx_slots.truncate(save_is)
+                    continue
+                }
+                if insts[j].ownership is Option.Some(own) {
+                    if !(own is OwnershipOp.Fill { .. } | OwnershipOp.Replace { .. }) {
+                        idx_regs.truncate(save_ir); idx_slots.truncate(save_is)
+                        return Option.None
+                    }
+                }
+                src
+            }
+            BirOp.BufSet { place: buf_place, index: pb_idx, elem, taken: false, .. } if insts[j].ownership is Option.None => {
+                if !inplace_buf_set_matches_take(c, ops, scan, take.place, buf_place, pb_idx, mut idx_regs, mut idx_slots) {
+                    idx_regs.truncate(save_ir); idx_slots.truncate(save_is)
+                    continue
+                }
+                // `BufSet` is preceded by an unused borrow-check `LoadPlace`/`Read` of `buf_place`;
+                // mark it for elision so it does not trip overlap checks inside `R`.
+                if j > min_j {
+                    let prev_flat = store_flat - 1u64
+                    let prev_inst = insts[j - 1u64]
+                    let dead_reg: Option<u32> = match (ops[prev_flat], prev_inst.ownership) {
+                        (BirOp.LoadPlace { dst, place: lp }, Option.None) =>
+                            if inplace_places_equal_for_pb(c, ops, scan, buf_place, lp, mut idx_regs, mut idx_slots) { Option.Some(dst) } else { Option.None },
+                        (BirOp.LoadPlace { dst, .. }, Option.Some(OwnershipOp.Read { dst: odst, access: BirMem.Root { at }, .. })) if dst == odst =>
+                            if inplace_places_equal_for_pb(c, ops, scan, buf_place, at, mut idx_regs, mut idx_slots) { Option.Some(dst) } else { Option.None },
+                        _ => Option.None,
+                    }
+                    if dead_reg is Option.Some(r_dead) {
+                        let rdu = r_dead.to_u64()
+                        if rdu < scan.reg_use_count.len() && scan.reg_use_count[rdu] == 0u32 && scan.reg_def_count[rdu] == 1u32 {
+                            extra_skips.push(prev_flat)
+                            extra_regs.push(r_dead)
+                        }
+                    }
+                }
+                elem
+            }
+            _ => continue,
+        }
+        // Trace `r_put_in` backwards in block `b` through optional Copy hops to `MakeEnum`.
+        let cur_put = r_put_in
+        let hops: u64 = 0u64
+        let make_flat: u64 = std.u64.MAX
+        let r_pay_in: u32 = std.u32.MAX
+        let ok = true
+        while hops < 8u64 {
+            let cu = cur_put.to_u64()
+            if cu >= scan.reg_def_count.len() || scan.reg_def_count[cu] != 1u32 || scan.reg_use_count[cu] != 1u32 || scan.reg_def_blk[cu] != b {
+                ok = false; break
+            }
+            let df = scan.reg_def_flat[cu]
+            if df >= store_flat || df < bs + min_j { ok = false; break }
+            match ops[df] {
+                BirOp.Copy { src, .. } => {
+                    extra_skips.push(df)
+                    extra_regs.push(cur_put)
+                    cur_put = src
+                    hops += 1u64
+                }
+                BirOp.MakeEnum { enum_hash, variant_idx, fields, .. } => {
+                    if enum_hash != take.enum_hash || variant_idx != some_v || fields.len() != 1u64 {
+                        ok = false; break
+                    }
+                    if insts[df - bs].ownership is Option.Some { ok = false; break }
+                    make_flat = df
+                    r_pay_in = fields[0]
+                    break
+                }
+                _ => { ok = false; break }
+            }
+        }
+        if !ok || make_flat == std.u64.MAX || r_pay_in == std.u32.MAX {
+            idx_regs.truncate(save_ir); idx_slots.truncate(save_is)
+            return Option.None
+        }
+        // Trace `r_pay_in` backwards in block `b` through optional Copy hops to whole-slot read of `slot_pay`.
+        let cur_pay = r_pay_in
+        let phops: u64 = 0u64
+        let load_flat: u64 = std.u64.MAX
+        while phops < 8u64 {
+            let cu = cur_pay.to_u64()
+            if cu >= scan.reg_def_count.len() || scan.reg_def_count[cu] != 1u32 || scan.reg_use_count[cu] != 1u32 || scan.reg_def_blk[cu] != b {
+                ok = false; break
+            }
+            let df = scan.reg_def_flat[cu]
+            if df >= make_flat || df < bs + min_j { ok = false; break }
+            match ops[df] {
+                BirOp.Copy { src, .. } => {
+                    extra_skips.push(df)
+                    extra_regs.push(cur_pay)
+                    cur_pay = src
+                    phops += 1u64
+                }
+                _ => match inplace_whole_slot_read(ops[df]) {
+                    Option.Some((_, sl)) if sl == slot_pay => {
+                        if insts[df - bs].ownership is Option.Some(own) {
+                            if !(own is OwnershipOp.Take { .. } | OwnershipOp.Read { .. } | OwnershipOp.Copy { .. }) {
+                                ok = false; break
+                            }
+                        }
+                        load_flat = df
+                        break
+                    }
+                    _ => { ok = false; break }
+                }
+            }
+        }
+        if !ok || load_flat == std.u64.MAX {
+            idx_regs.truncate(save_ir); idx_slots.truncate(save_is)
+            return Option.None
+        }
+        // Verify nothing between `load_flat` and `store_flat` writes to `slot_pay` or calls out.
+        let k = load_flat + 1u64
+        while k < store_flat {
+            let kop = ops[k]
+            if kop is BirOp.Call { .. } || inplace_op_forbidden_in_region(kop) {
+                idx_regs.truncate(save_ir); idx_slots.truncate(save_is)
+                return Option.None
+            }
+            loc.writes.clear()
+            op_push_writes(kop, mut loc.writes)
+            for ws in loc.writes {
+                if ws == slot_pay {
+                    idx_regs.truncate(save_ir); idx_slots.truncate(save_is)
+                    return Option.None
+                }
+            }
+            k += 1u64
+        }
+        return Option.Some(InplacePbMatch {
+            site: InplacePbSite {
+                block: b,
+                pb_j: j,
+                load_flat,
+                make_flat,
+                store_flat,
+                r_pay_val: cur_pay,
+                r_put: cur_put,
+            },
+            extra_skips,
+            extra_regs,
+        })
+    }
+    Option.None
+}
+
+/// Whether `r` may be read directly from `slot_pay`'s storage during `BirTerminator.Return`
+/// (which would be clobbered if `emit_inplace_store_empty` ran immediately before `Return`).
+priv fn inplace_ret_reg_aliases_slot(homes: FrameHomes, reg: u32, slot_pay: u32) -> bool {
+    let cur = reg.to_u64()
+    let hops: u64 = 0u64
+    while hops < 32u64 && cur < homes.regs.len() {
+        match homes.regs[cur] {
+            RegHome.BorrowedPtr { slot } | RegHome.DestPlace { slot, .. } | RegHome.BorrowPlace { slot } => {
+                return slot == slot_pay
+            }
+            RegHome.InlinePlace { .. } => return true,
+            RegHome.DestField { parent, .. } => { cur = parent.to_u64(); hops += 1u64 }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether `inst` in an outside-region block (or post-put-back in a put-back block) is a harmless
+/// no-op cleanup on an already-`Uninit` `slot_pay`.
+priv fn inplace_is_uninit_slot_cleanup(inst: BirInst, op: BirOp, slot_pay: u32, state: SlotState) -> bool {
+    if !(state is SlotState.Uninit) { return false }
+    match (op, inst.ownership) {
+        (BirOp.DropSlot { slot }, Option.None) if slot == slot_pay => true,
+        (BirOp.DropSlot { slot }, Option.Some(OwnershipOp.Drop { access, .. })) if slot == slot_pay && access_place(access).root == slot_pay && access_place(access).projections.len() == 0u64 => true,
+        (BirOp.ContractEnd, Option.Some(OwnershipOp.ScopeEnd { slots })) => {
+            for s in slots { if s == slot_pay { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Plan all sound in-place 2-variant enum mutations in `c.f`, rewriting `homes` so elided slots
+/// and registers emit no `alloca`s or `lifetime` markers and `slot_pay` binds directly to `P`.
+pub fn plan_inplace_enums(
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    ops: Vec<BirOp>,
+    mut homes: FrameHomes,
+    steps: StepCount,
+    fuel_on: bool,
+) -> Vec<InplaceEnumPlan> {
+    let out: Vec<InplaceEnumPlan> = []
+    let f = c.f
+    let nb = f.blocks.len()
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    if nb == 0u64 || nb > INPLACE_MAX_BLOCKS || ns == 0u64 || nr == 0u64 { return out }
+    if !(steps is StepCount.Off) || fuel_on || c.recoverable_handles || f.signal_safe || c.f.budget is Option.Some {
+        return out
+    }
+    if !cow_slots_identity(f) || !cow_ops_match_blocks(f, ops.len()) { return out }
+    if c.ownership.blocks.len() != nb || c.ownership.slots.len() != ns { return out }
+    if homes.slots.len() != ns || homes.regs.len() != nr { return out }
+
+    // Quick pre-check: skip functions with no `BirOp.Call` at all.
+    let has_call = for op in ops {
+        if op is BirOp.Call { .. } { break true }
+    } else { false }
+    if !has_call { return out }
+
+    let (wm_replace_defs, wm_take_empty) = inplace_module_callee_facts(m)
+    let scan = inplace_scan_fn(c, ops, homes)
+    let used_slots = Set.new<u32>()
+    let used_insts = Set.new<u64>()
+    let used_regs = Set.new<u32>()
+    let loc = LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [], capture: LocalOperands.Capture.Full }
+
+    for bb_take in 0u64..nb {
+        if !scan.reachable[bb_take] { continue }
+        let bs_take = scan.bstart.get(bb_take)
+        let insts_take = f.blocks[bb_take].insts
+        for take_j in 0u64..insts_take.len() {
+            let take_flat = bs_take + take_j
+            if used_insts.contains(take_flat) { continue }
+            if !(ops[take_flat] is BirOp.Call { .. }) { continue }
+            let Option.Some(take) = inplace_match_take_call(
+                c, m, mut memo, ops, homes, scan, wm_replace_defs, wm_take_empty, bb_take, take_j,
+            ) else { continue }
+            // Reject overlapping root slots with already-committed plans (distinct sibling fields allowed).
+            let place_conflict = for prev in out {
+                if prev.slot_pay == take.place.root || prev.slot_old == Option.Some(take.place.root) {
+                    break true
+                }
+                if !inplace_places_disjoint_fields(prev.place, take.place) {
+                    break true
+                }
+            } else { false }
+            if place_conflict { continue }
+            let Option.Some(info) = inplace_check_enum_layout(m, mut memo, take.enum_ty, take.enum_hash, take.callee_empty_v) else {
+                continue
+            }
+            let some_v: u32 = 1u32 - take.callee_empty_v
+            let Option.Some(ext) = inplace_match_extract(
+                c, m, ops, homes, scan, take, info, bb_take, take_j,
+            ) else { continue }
+            if used_slots.contains(ext.slot_pay) { continue }
+            if ext.slot_old is Option.Some(so) && used_slots.contains(so) { continue }
+
+            // Compute blocks reachable from `0` WITHOUT crossing `bb_extract`.
+            // Any block `u` reachable from `bb_extract` with `!without_ext[u]` is dominated by `bb_extract`.
+            let without_ext = Vec.filled<bool>(nb, false)
+            if ext.bb_extract != 0u64 {
+                let wq: Vec<u64> = [0u64]
+                without_ext[0] = true
+                let wqi: u64 = 0u64
+                while wqi < wq.len() {
+                    let u = wq[wqi]
+                    wqi += 1u64
+                    for s in scan.succs[u] {
+                        if s != ext.bb_extract && !without_ext[s] {
+                            without_ext[s] = true
+                            wq.push(s)
+                        }
+                    }
+                }
+            }
+
+            // BFS from `bb_extract` over dominated blocks, stopping at put-back blocks.
+            let region_blocks = Vec.filled<bool>(nb, false)
+            let pb_blocks = Vec.filled<bool>(nb, false)
+            let pb_j_of = Vec.filled<u64>(nb, std.u64.MAX)
+            let pb_matches: Vec<InplacePbMatch> = []
+            let idx_regs: Vec<u32> = []
+            let idx_slots: Vec<u32> = []
+            for pr in take.place.projections {
+                if pr is BirProj.Index { index, .. } {
+                    let iu = index.to_u64()
+                    if iu < scan.reg_def_count.len() && scan.reg_def_count[iu] == 1u32 {
+                        if ops[scan.reg_def_flat[iu]] is BirOp.LoadPlace { place: lp, .. } && lp.projections.len() == 0u64 {
+                            if !idx_slots.contains(lp.root) { idx_slots.push(lp.root) }
+                        }
+                    }
+                    if !idx_regs.contains(index) { idx_regs.push(index) }
+                }
+            }
+            let rq: Vec<u64> = [ext.bb_extract]
+            region_blocks[ext.bb_extract] = true
+            let rqi: u64 = 0u64
+            while rqi < rq.len() {
+                let u = rq[rqi]
+                rqi += 1u64
+                let min_j: u64 = if u == ext.bb_extract { ext.sp_j + 1u64 } else { 0u64 }
+                if inplace_find_pb_in_block(c, ops, scan, take, some_v, ext.slot_pay, u, min_j, mut idx_regs, mut idx_slots) is Option.Some(pbm) {
+                    pb_blocks[u] = true
+                    pb_j_of[u] = pbm.site.pb_j
+                    pb_matches.push(move pbm)
+                } else {
+                    for s in scan.succs[u] {
+                        if !without_ext[s] && !region_blocks[s] {
+                            region_blocks[s] = true
+                            rq.push(s)
+                        }
+                    }
+                }
+            }
+            if pb_matches.len() == 0u64 || region_blocks[bb_take] { continue }
+
+            // Single-entry verification across ALL blocks (including unreachable/dead blocks):
+            // no block outside `R` (nor any put-back block) may branch into `R`, except `bb_take -> bb_extract`.
+            let cfg_ok = true
+            for w in 0u64..nb {
+                if region_blocks[w] && !pb_blocks[w] { continue }
+                for s in scan.succs[w] {
+                    if region_blocks[s] {
+                        if !(w == bb_take && s == ext.bb_extract) {
+                            cfg_ok = false; break
+                        }
+                    }
+                }
+                if !cfg_ok { break }
+            }
+            if !cfg_ok { continue }
+
+            // Collect full candidate elided instructions & dead registers.
+            let cand_skips: Vec<u64> = []
+            let cand_skip_set = Set.new<u64>()
+            let cand_dead_regs: Vec<u32> = []
+            let cand_dead_set = Set.new<u32>()
+            for sk in ext.skip_insts {
+                if cand_skip_set.insert(sk) { cand_skips.push(sk) }
+            }
+            for dr in ext.dead_regs {
+                if cand_dead_set.insert(dr) { cand_dead_regs.push(dr) }
+            }
+            let is_dynamic = take.place_kind is InplacePlaceKind.Dynamic
+            if !is_dynamic {
+                if cand_skip_set.insert(take_flat) { cand_skips.push(take_flat) }
+            }
+            for pbm in pb_matches {
+                for sk in [pbm.site.load_flat, pbm.site.make_flat, pbm.site.store_flat] {
+                    if cand_skip_set.insert(sk) { cand_skips.push(sk) }
+                }
+                for sk in pbm.extra_skips {
+                    if cand_skip_set.insert(sk) { cand_skips.push(sk) }
+                }
+                for dr in [pbm.site.r_pay_val, pbm.site.r_put] {
+                    if cand_dead_set.insert(dr) { cand_dead_regs.push(dr) }
+                }
+                for dr in pbm.extra_regs {
+                    if cand_dead_set.insert(dr) { cand_dead_regs.push(dr) }
+                }
+            }
+
+            // Reject if any elided inst/reg collides with previously committed plans or H7 DestBuf.
+            let overlap_ok = !used_insts.contains(take_flat) && !used_insts.contains(ext.tag_flat)
+                && !scan.buf_push_insts.contains(take_flat) && !scan.buf_push_insts.contains(ext.tag_flat)
+            if overlap_ok {
+                for sk in cand_skips {
+                    if used_insts.contains(sk) || scan.buf_push_insts.contains(sk) { overlap_ok = false; break }
+                }
+            }
+            if overlap_ok {
+                for dr in cand_dead_regs {
+                    if used_regs.contains(dr) || scan.buf_push_regs.contains(dr) { overlap_ok = false; break }
+                }
+            }
+            // Reject if any non-dead register has DestField pointing into a put-back dead register.
+            if overlap_ok {
+                for ri in 0u64..nr {
+                    if cand_dead_set.contains(ri.to_u32()) { continue }
+                    if homes.regs[ri] is RegHome.DestField { parent, .. } && cand_dead_set.contains(parent) {
+                        overlap_ok = false; break
+                    }
+                }
+            }
+            if !overlap_ok { continue }
+
+            // Check that no elided instruction (nor take_flat / tag_flat) has `dead_uses` or
+            // `unused_def` on an owning non-dead register (since post_kills is skipped for them).
+            let kills_ok = true
+            let check_kill_flats: Vec<u64> = cand_skips.clone()
+            if !cand_skip_set.contains(take_flat) { check_kill_flats.push(take_flat) }
+            if !cand_skip_set.contains(ext.tag_flat) { check_kill_flats.push(ext.tag_flat) }
+            for kflat in check_kill_flats {
+                // Find (b, j) for kflat via binary search on bstart.
+                let lo: u64 = 0u64
+                let hi: u64 = nb
+                while lo + 1u64 < hi {
+                    let mid = lo + (hi - lo) / 2u64
+                    if scan.bstart.get(mid) <= kflat { lo = mid } else { hi = mid }
+                }
+                let kb = lo
+                let kj = kflat - scan.bstart.get(kb)
+                let io = c.ownership.blocks[kb].insts[kj]
+                for du in io.dead_uses {
+                    if !cand_dead_set.contains(du) && owns_buf_or_unknown(m, body_reg_ty(c, du), mut memo.abi) {
+                        kills_ok = false; break
+                    }
+                }
+                if !kills_ok { break }
+                if io.unused_def is Option.Some(ud) && !cand_dead_set.contains(ud) && owns_buf_or_unknown(m, body_reg_ty(c, ud), mut memo.abi) {
+                    kills_ok = false; break
+                }
+            }
+            if !kills_ok { continue }
+
+            // Verify every block inside `R` (up to `pb_j` in put-back blocks):
+            // - no forbidden ops / Interrupt terminators / BeginEdit / CommitEdit
+            // - no non-put-back overlapping touch of `P`
+            // - for dynamic `P`: no redefinition of `idx_regs` or write to `idx_slots`
+            // - for non-put-back Return in `R`: return value does not alias `slot_pay`
+            let body_ok = true
+            for b in 0u64..nb {
+                let bs = scan.bstart.get(b)
+                let insts = f.blocks[b].insts
+                if region_blocks[b] {
+                    let end_j: u64 = if pb_blocks[b] { pb_j_of[b] } else { insts.len() }
+                    let start_j: u64 = if b == ext.bb_extract { ext.sp_j + 1u64 } else { 0u64 }
+                    for j in start_j..end_j {
+                        let flat = bs + j
+                        if cand_skip_set.contains(flat) { continue }
+                        let inst = insts[j]
+                        let op = ops[flat]
+                        if inplace_op_forbidden_in_region(op) { body_ok = false; break }
+                        if inst.ownership is Option.Some(OwnershipOp.BeginEdit { .. } | OwnershipOp.CommitEdit { .. }) {
+                            body_ok = false; break
+                        }
+                        if inplace_inst_overlaps_place(inst, op, take.place, mut loc) {
+                            body_ok = false; break
+                        }
+                        if is_dynamic {
+                            let (d0, d1) = op_defs(op)
+                            if d0 is Option.Some(r) && idx_regs.contains(r) { body_ok = false; break }
+                            if d1 is Option.Some(r) && idx_regs.contains(r) { body_ok = false; break }
+                            loc.writes.clear()
+                            op_push_writes(op, mut loc.writes)
+                            for ws in loc.writes {
+                                if idx_slots.contains(ws) { body_ok = false; break }
+                            }
+                            if !body_ok { break }
+                        }
+                    }
+                    if !body_ok { break }
+                    if !pb_blocks[b] {
+                        match f.blocks[b].term {
+                            BirTerminator.Interrupt { .. } => { body_ok = false; break }
+                            BirTerminator.Return { value, .. } => {
+                                if inplace_ret_reg_aliases_slot(homes, value, ext.slot_pay) {
+                                    body_ok = false; break
+                                }
+                            }
+                            _ => (),
+                        }
+                    } else {
+                        // Post-put-back instructions in `bb_pb`: `slot_pay` must stay unused
+                        // (except no-op cleanup while `Uninit`).
+                        let st = c.ownership.blocks[b].entry[ext.slot_pay.to_u64()]
+                        for j in 0u64..(pb_j_of[b] + 1u64) {
+                            for ch in c.ownership.blocks[b].insts[j].changes {
+                                if ch.slot == ext.slot_pay { st = ch.state }
+                            }
+                        }
+                        for j in (pb_j_of[b] + 1u64)..insts.len() {
+                            let flat = bs + j
+                            let inst = insts[j]
+                            let op = ops[flat]
+                            if !cand_skip_set.contains(flat) && inplace_inst_mentions_slot(inst, op, ext.slot_pay, mut loc) {
+                                if !inplace_is_uninit_slot_cleanup(inst, op, ext.slot_pay, st) {
+                                    body_ok = false; break
+                                }
+                            }
+                            for ch in c.ownership.blocks[b].insts[j].changes {
+                                if ch.slot == ext.slot_pay { st = ch.state }
+                            }
+                        }
+                        if !body_ok { break }
+                    }
+                } else {
+                    // Outside `R`: `slot_pay` must not be touched except no-op `Uninit` cleanup.
+                    let st = c.ownership.blocks[b].entry[ext.slot_pay.to_u64()]
+                    for j in 0u64..insts.len() {
+                        let flat = bs + j
+                        let inst = insts[j]
+                        let op = ops[flat]
+                        if !cand_skip_set.contains(flat) && inplace_inst_mentions_slot(inst, op, ext.slot_pay, mut loc) {
+                            if !inplace_is_uninit_slot_cleanup(inst, op, ext.slot_pay, st) {
+                                body_ok = false; break
+                            }
+                        }
+                        for ch in c.ownership.blocks[b].insts[j].changes {
+                            if ch.slot == ext.slot_pay { st = ch.state }
+                        }
+                    }
+                    if !body_ok { break }
+                    // Also check `bb_take` after `take_j` doesn't overwrite dynamic index slots/regs.
+                    if b == bb_take && is_dynamic {
+                        for j in (take_j + 1u64)..insts.len() {
+                            let op = ops[bs + j]
+                            let (d0, d1) = op_defs(op)
+                            if d0 is Option.Some(r) && idx_regs.contains(r) { body_ok = false; break }
+                            if d1 is Option.Some(r) && idx_regs.contains(r) { body_ok = false; break }
+                            loc.writes.clear()
+                            op_push_writes(op, mut loc.writes)
+                            for ws in loc.writes {
+                                if idx_slots.contains(ws) { body_ok = false; break }
+                            }
+                            if !body_ok { break }
+                        }
+                        if !body_ok { break }
+                    }
+                }
+            }
+            if !body_ok { continue }
+
+            // Commit this plan!
+            let plan_id = out.len()
+            let p_byte_off: u64 = match take.place_kind {
+                InplacePlaceKind.Static { byte_off } => byte_off,
+                InplacePlaceKind.Dynamic => 0u64,
+            }
+            used_slots.insert(ext.slot_pay); ()
+            if ext.slot_old is Option.Some(so) {
+                used_slots.insert(so); ()
+                homes.slots[so.to_u64()] = SlotHome.Dead
+            }
+            homes.slots[ext.slot_pay.to_u64()] = if is_dynamic {
+                SlotHome.InplaceDyn { plan_idx: plan_id }
+            } else {
+                SlotHome.InplacePtr { plan_idx: plan_id }
+            }
+            for dr in cand_dead_regs {
+                used_regs.insert(dr); ()
+                homes.regs[dr.to_u64()] = RegHome.Dead
+            }
+            used_insts.insert(take_flat); ()
+            used_insts.insert(ext.tag_flat); ()
+            for sk in cand_skips { used_insts.insert(sk); () }
+            cand_skips.sort_unstable()
+            out.push(InplaceEnumPlan {
+                plan_id,
+                place: take.place.clone(),
+                is_dynamic,
+                p_byte_off,
+                enum_hash: take.enum_hash,
+                enum_ty: take.enum_ty,
+                pay_ty: info.pay_ty,
+                empty_v: take.callee_empty_v,
+                some_v,
+                pay_off: info.pay_off,
+                kind: info.kind,
+                niche_size: info.niche_size,
+                niche_empty_raw: info.niche_empty_raw,
+                bb_take,
+                bb_extract: ext.bb_extract,
+                take_flat,
+                tag_flat: ext.tag_flat,
+                r_tag: ext.r_tag,
+                slot_old: ext.slot_old,
+                slot_pay: ext.slot_pay,
+                skip_insts: move cand_skips,
+                region_blocks: move region_blocks,
+                pb_blocks: move pb_blocks,
+            })
+        }
+    }
+
+    if out.len() > 0u64 {
+        // Strip lifetime markers targeting any elided slot (`slot_old`, `slot_pay`) or elided reg.
+        let keep_lt: Vec<LifetimeMark> = Vec.with_capacity(homes.lifetimes.len())
+        for lm in homes.lifetimes {
+            let drop_it = match lm.target {
+                LifetimeTarget.Slot { id } => used_slots.contains(id),
+                LifetimeTarget.Reg { id } => used_regs.contains(id),
+            }
+            if !drop_it { keep_lt.push(lm) }
+        }
+        homes.lifetimes = move keep_lt
+        let keep_ble: Vec<BlockLifetimeEnd> = Vec.with_capacity(homes.block_lifetime_ends.len())
+        for ble in homes.block_lifetime_ends {
+            let drop_it = match ble.target {
+                LifetimeTarget.Slot { id } => used_slots.contains(id),
+                LifetimeTarget.Reg { id } => used_regs.contains(id),
+            }
+            if !drop_it { keep_ble.push(ble) }
+        }
+        homes.block_lifetime_ends = move keep_ble
+    }
+    out
+}
+
+/// Bind entry-block pointers for static `InplacePtr` plans and reserve SSA names for dynamic
+/// `InplaceDyn` plans inside `fn_allocas`, before register homes (`static_home_ptr`) resolve.
+pub fn bind_inplace_enum_slots(
+    mut out: str,
+    fe: FnEmitter,
+    mut slots: Vec<SlotStorage>,
+    mut plans: Vec<InplaceEnumPlan>,
+) fails { BodyGap } {
+    for pi in 0u64..plans.len() {
+        let pay_slot = plans[pi].slot_pay.to_u64()
+        if plans[pi].is_dynamic {
+            let opt_name = ir_id("%ip_opt_", pi)
+            let pay_name = ir_id("%ip_pay_", pi)
+            plans[pi].opt_ptr = opt_name
+            plans[pi].pay_ptr = pay_name.clone()
+            slots[pay_slot] = SlotStorage.Ptr { name: pay_name }
+        } else {
+            let root_su = plans[pi].place.root.to_u64()
+            let SlotStorage.Ptr { name: root_ptr } = slots[root_su] else {
+                fail BodyGap { reason: "in-place enum static root slot has no Ptr storage" }
+            }
+            let opt_name: str = if plans[pi].p_byte_off == 0u64 {
+                root_ptr.clone()
+            } else {
+                byte_gep(mut out, fe, ir_id("%ip_opt_", pi), root_ptr, plans[pi].p_byte_off)
+            }
+            let pay_name: str = if plans[pi].pay_off == 0u64 {
+                opt_name.clone()
+            } else {
+                byte_gep(mut out, fe, ir_id("%ip_pay_", pi), opt_name, plans[pi].pay_off)
+            }
+            plans[pi].opt_ptr = opt_name
+            plans[pi].pay_ptr = pay_name.clone()
+            slots[pay_slot] = SlotStorage.Ptr { name: pay_name }
+        }
+    }
+}
+
+/// Binary-search `sorted` for `needle`.
+priv fn inplace_sorted_contains(sorted: Vec<u64>, needle: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = sorted[mid]
+        if v == needle { return true }
+        if v < needle { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+/// Dispatch action for flat instruction `flat` under active `plans`.
+pub fn inplace_inst_action(plans: Vec<InplaceEnumPlan>, flat: u64) -> InplaceInstAction {
+    for pi in 0u64..plans.len() {
+        let p = plans[pi]
+        if p.is_dynamic && flat == p.take_flat {
+            return InplaceInstAction.EmitTakePtr { plan_idx: pi }
+        }
+        if flat == p.tag_flat {
+            return InplaceInstAction.EmitTag { plan_idx: pi }
+        }
+        if inplace_sorted_contains(p.skip_insts, flat) {
+            return InplaceInstAction.Skip
+        }
+    }
+    InplaceInstAction.Normal
+}
+
+/// Emit `%ip_opt_<id>` and `%ip_pay_<id>` at `bb_take` for an indexed (`is_dynamic`) plan.
+pub fn emit_inplace_take_ptr(
+    mut out: str,
+    mut fe: FnEmitter,
+    c: FnCtx,
+    m: BirModule,
+    mut memo: EmitMemo,
+    plan: InplaceEnumPlan,
+) fails { BodyGap } {
+    let (raw_opt, _) = walk_place(mut out, mut fe, c, m, mut memo, plan.place, true)?
+    let ity = ptr_idx_ty(fe.ptr_width)
+    inst_ir3(mut out, fe, "  ~0 = getelementptr i8, ptr ~1, ~2 0", plan.opt_ptr, raw_opt, ity)
+    if plan.pay_off == 0u64 {
+        inst_ir3(mut out, fe, "  ~0 = getelementptr i8, ptr ~1, ~2 0", plan.pay_ptr, plan.opt_ptr, ity)
+    } else {
+        let _ = byte_gep(mut out, fe, plan.pay_ptr, plan.opt_ptr, plan.pay_off)
+    }
+}
+
+/// Emit a direct tag load from `plan.opt_ptr` into `reg_ssa(fe, plan.r_tag)`.
+pub fn emit_inplace_tag_load(
+    mut out: str,
+    mut fe: FnEmitter,
+    m: BirModule,
+    mut memo: EmitMemo,
+    plan: InplaceEnumPlan,
+) fails { BodyGap } {
+    let d = reg_ssa(fe, plan.r_tag)
+    let layout = body_layout(m, mut memo.abi, plan.enum_hash)?
+    let e = m.enums[body_enum_row(memo.abi, plan.enum_hash)?]
+    match plan.kind {
+        InplaceEnumKind.Tagged => {
+            let rng = enum_tag_range_md(e, layout.tag)
+            emit_ir4(mut out, fe, "  ~0 = load ~1, ptr ~2, align ~n~3\n", layout.tag_size, d, llvm_scalar(layout.tag), plan.opt_ptr, rng)
+        }
+        InplaceEnumKind.NicheWords => {
+            push_niche_tag_at_reg(
+                mut out, mut fe, layout, enum_tag_scalar(e), e.variants.len(),
+                plan.opt_ptr, d, plan.r_tag, plan.enum_hash,
+            )?
+        }
+    }
+}
+
+/// Store `plan.empty_v` into `plan.opt_ptr` on a non-put-back exit from `R`.
+pub fn emit_inplace_store_empty(
+    mut out: str,
+    fe: FnEmitter,
+    m: BirModule,
+    mut memo: EmitMemo,
+    plan: InplaceEnumPlan,
+) fails { BodyGap } {
+    let layout = body_layout(m, mut memo.abi, plan.enum_hash)?
+    match plan.kind {
+        InplaceEnumKind.NicheWords => {
+            push_niche_unit(mut out, fe, layout, plan.niche_size, plan.niche_empty_raw, plan.opt_ptr)?
+        }
+        InplaceEnumKind.Tagged => {
+            let kind = body_kind(m, mut memo.abi, plan.enum_hash)?
+            let row = body_enum_row(memo.abi, plan.enum_hash)?
+            if kind is EnumAbiKind.LargeAggregate { size, align }
+                && tagged_word_triple(m, mut memo.abi, plan.enum_hash, size, align)
+            {
+                let voff = require_variant_payload_offset(m, mut memo.abi, plan.enum_hash, plan.empty_v)?
+                match tagged_triple_init(m, mut memo.abi, m.enums[row], plan.empty_v, voff) {
+                    .Word0 | .Word0KeepPayload =>
+                        push_ir_store(mut out, fe, "i64", "0", plan.opt_ptr, 8)
+                    .FullZero =>
+                        push_ir_store(mut out, fe, WORD_TRIPLE_TY, "zeroinitializer", plan.opt_ptr, 8)
+                }
+            } else if kind is EnumAbiKind.WordPair { .. } {
+                push_tagged_reg_zero(mut out, fe, m, mut memo.abi, plan.enum_hash, kind, plan.opt_ptr)
+            }
+            push_ir_store(
+                mut out, fe, llvm_scalar(layout.tag), ir_id("", plan.empty_v.to_u64()),
+                plan.opt_ptr, layout.tag_size,
+            )
+        }
+    }
+}
+
+/// Collect indices of plans whose active region contains `block_idx` (and is not a put-back block)
+/// and does NOT contain `target_bb_id`.
+priv fn inplace_edge_exits(
+    f: BirFunction,
+    plans: Vec<InplaceEnumPlan>,
+    block_idx: u64,
+    target_bb_id: u32,
+) -> Vec<u64> {
+    let exits: Vec<u64> = []
+    let target_idx = find_bir_block(f.blocks, target_bb_id)
+    for pi in 0u64..plans.len() {
+        let p = plans[pi]
+        if block_idx < p.region_blocks.len() && p.region_blocks[block_idx] && !p.pb_blocks[block_idx] {
+            let stays = match target_idx {
+                Option.Some(ti) => ti < p.region_blocks.len() && p.region_blocks[ti],
+                Option.None => false,
+            }
+            if !stays { exits.push(pi) }
+        }
+    }
+    exits
+}
+
+priv fn inplace_u64_vecs_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Emit any non-put-back empty-variant stores needed on block `block_idx`'s terminator.
+/// Returns `true` when it emitted the entire terminator (mixed-edge trampolines), or `false` when
+/// the caller should emit `term` normally (after any uniform pre-terminator empty stores).
+pub fn emit_inplace_term(
+    mut out: str,
+    mut fe: FnEmitter,
+    mut memo: EmitMemo,
+    ctx: TermEmitCtx,
+    term: BirTerminator,
+    plans: Vec<InplaceEnumPlan>,
+    block_idx: u64,
+) -> bool fails { BodyGap } {
+    // Fast check: is `block_idx` inside any non-put-back active region?
+    let any_active = for p in plans {
+        if block_idx < p.region_blocks.len() && p.region_blocks[block_idx] && !p.pb_blocks[block_idx] {
+            break true
+        }
+    } else { false }
+    if !any_active { return false }
+    let f = ctx.c.f
+    let cur_id = f.blocks[block_idx].id
+    match term {
+        BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => false,
+        BirTerminator.Return { .. } => {
+            for pi in 0u64..plans.len() {
+                let p = plans[pi]
+                if block_idx < p.region_blocks.len() && p.region_blocks[block_idx] && !p.pb_blocks[block_idx] {
+                    emit_inplace_store_empty(mut out, fe, ctx.m, mut memo, p)?
+                }
+            }
+            false
+        }
+        BirTerminator.Jump { target } => {
+            let exits = inplace_edge_exits(f, plans, block_idx, target)
+            for pi in exits {
+                emit_inplace_store_empty(mut out, fe, ctx.m, mut memo, plans[pi])?
+            }
+            false
+        }
+        BirTerminator.Branch { cond, then_bb, else_bb, weights: _ } => {
+            let te = inplace_edge_exits(f, plans, block_idx, then_bb)
+            let ee = inplace_edge_exits(f, plans, block_idx, else_bb)
+            if inplace_u64_vecs_eq(te, ee) {
+                for pi in te {
+                    emit_inplace_store_empty(mut out, fe, ctx.m, mut memo, plans[pi])?
+                }
+                return false
+            }
+            if term_branches_back(term, cur_id) { fe.looped = true }
+            let t_tr: u64 = if te.len() > 0u64 { fresh_tmp(mut fe) } else { 0u64 }
+            let e_tr: u64 = if ee.len() > 0u64 { fresh_tmp(mut fe) } else { 0u64 }
+            out.push("  br i1 ")
+            out.push(fe.frame.regs[cond.to_u64()])
+            out.push(", label ")
+            if te.len() > 0u64 { out.push("%ip_ex_"); out.push_u64(t_tr) } else { push_term_target(mut out, ctx.targets, then_bb) }
+            out.push(", label ")
+            if ee.len() > 0u64 { out.push("%ip_ex_"); out.push_u64(e_tr) } else { push_term_target(mut out, ctx.targets, else_bb) }
+            out.push(ctx.prof)
+            push_inst_end(mut out, fe)
+            if te.len() > 0u64 {
+                push_ir_label_id(mut out, "ip_ex_", t_tr)
+                for pi in te { emit_inplace_store_empty(mut out, fe, ctx.m, mut memo, plans[pi])? }
+                out.push("  br label "); push_term_target(mut out, ctx.targets, then_bb); out.push(ctx.latch); push_inst_end(mut out, fe)
+            }
+            if ee.len() > 0u64 {
+                push_ir_label_id(mut out, "ip_ex_", e_tr)
+                for pi in ee { emit_inplace_store_empty(mut out, fe, ctx.m, mut memo, plans[pi])? }
+                out.push("  br label "); push_term_target(mut out, ctx.targets, else_bb); out.push(ctx.latch); push_inst_end(mut out, fe)
+            }
+            true
+        }
+        BirTerminator.Switch { discr, discr_ty, cases, default_bb } => {
+            let def_exits = inplace_edge_exits(f, plans, block_idx, default_bb)
+            let uniform = for arm in cases {
+                let ae = inplace_edge_exits(f, plans, block_idx, arm.block)
+                if !inplace_u64_vecs_eq(def_exits, ae) { break false }
+            } else { true }
+            if uniform {
+                for pi in def_exits {
+                    emit_inplace_store_empty(mut out, fe, ctx.m, mut memo, plans[pi])?
+                }
+                return false
+            }
+            if term_branches_back(term, cur_id) { fe.looped = true }
+            let unreach_default: Option<u64> = if exhaustive_enum_switch_default(ctx, memo.abi, discr, discr_ty, cases, default_bb) {
+                Option<u64>.Some(fresh_tmp(mut fe))
+            } else {
+                Option<u64>.None
+            }
+            let tramp_targets: Vec<u32> = []
+            let tramp_ids: Vec<u64> = []
+            let tramp_exits: Vec<Vec<u64>> = []
+            let ty = llvm_scalar(discr_ty)
+            out.push("  switch "); out.push(ty); out.push(" "); out.push(fe.frame.regs[discr.to_u64()]); out.push(", label ")
+            match unreach_default {
+                Option.Some(n) => { out.push("%sw_unr_"); out.push_u64(n) }
+                Option.None => if def_exits.len() > 0u64 {
+                    let tn = fresh_tmp(mut fe)
+                    tramp_targets.push(default_bb); tramp_ids.push(tn); tramp_exits.push(move def_exits)
+                    out.push("%ip_ex_"); out.push_u64(tn)
+                } else {
+                    push_term_target(mut out, ctx.targets, default_bb)
+                }
+            }
+            out.push(" [\n")
+            for arm in cases {
+                out.push("    "); out.push(ty); out.push(" "); push_int_literal(mut out, discr_ty, arm.case); out.push(", label ")
+                let ae = inplace_edge_exits(f, plans, block_idx, arm.block)
+                if ae.len() > 0u64 {
+                    let found: Option<u64> = Option.None
+                    for ti in 0u64..tramp_targets.len() {
+                        if tramp_targets[ti] == arm.block { found = Option.Some(tramp_ids[ti]); break }
+                    }
+                    let tn = match found {
+                        Option.Some(existing) => existing,
+                        Option.None => {
+                            let fresh = fresh_tmp(mut fe)
+                            tramp_targets.push(arm.block); tramp_ids.push(fresh); tramp_exits.push(move ae)
+                            fresh
+                        }
+                    }
+                    out.push("%ip_ex_"); out.push_u64(tn)
+                } else {
+                    push_term_target(mut out, ctx.targets, arm.block)
+                }
+                out.push("\n")
+            }
+            out.push("  ]"); out.push(ctx.prof); push_inst_end(mut out, fe)
+            if unreach_default is Option.Some(n) {
+                push_ir_label_id(mut out, "sw_unr_", n)
+                out.push("  unreachable")
+                push_inst_end(mut out, fe)
+            }
+            for ti in 0u64..tramp_targets.len() {
+                push_ir_label_id(mut out, "ip_ex_", tramp_ids[ti])
+                for pi in tramp_exits[ti] {
+                    emit_inplace_store_empty(mut out, fe, ctx.m, mut memo, plans[pi])?
+                }
+                out.push("  br label "); push_term_target(mut out, ctx.targets, tramp_targets[ti]); out.push(ctx.latch); push_inst_end(mut out, fe)
+            }
+            true
+        }
+    }
+}

@@ -1,0 +1,814 @@
+/// In-place 2-variant enum mutation (`inplace_enum.blood`) IR, `ir_judge`, and soundness tests.
+namespace compiler;
+
+@derive(Copy)
+priv struct IpBigBox {
+    pub data: [u64; 64],
+    pub ticks: u64,
+}
+
+priv struct IpHolder {
+    pub active: Option<IpBigBox>,
+    pub side: u64,
+}
+
+priv struct IpPair {
+    pub a: Option<IpBigBox>,
+    pub b: Option<IpBigBox>,
+}
+
+priv struct IpBigOwned {
+    pub xs: Vec<u64>,
+    pub pad: [u64; 64],
+    pub tag_id: u64,
+}
+
+priv struct IpOwnedHolder {
+    pub active: Option<IpBigOwned>,
+    pub side: u64,
+}
+
+@derive(Copy)
+priv enum IpState {
+    Idle,
+    Active(IpBigBox),
+}
+
+impl std.Default for IpState {
+    fn default() -> Self {
+        IpState.Idle
+    }
+}
+
+@derive(Copy)
+priv enum IpEvil {
+    Empty,
+    Full(IpBigBox),
+}
+
+priv fn ip_make_box(seed: u64) -> IpBigBox {
+    let data: [u64; 64] = [seed; 64]
+    IpBigBox { data, ticks: seed }
+}
+
+impl std.Default for IpEvil {
+    fn default() -> Self {
+        IpEvil.Full(ip_make_box(777u64))
+    }
+}
+
+priv fn ip_make_owned(seed: u64) -> IpBigOwned {
+    let xs: Vec<u64> = Vec.with_capacity(4u64)
+    xs.push(seed)
+    xs.push(seed + 1u64)
+    let pad: [u64; 64] = [seed; 64]
+    IpBigOwned { xs, pad, tag_id: seed }
+}
+
+priv fn ip_mutate_box(mut b: IpBigBox, idx: u64, delta: u64) {
+    let i = idx & 63u64
+    b.data[i] = b.data[i] + delta
+    b.ticks = b.ticks + 1u64
+}
+
+priv fn ip_run_replace_loop(mut h: IpHolder, n: u64) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0u64..n {
+        let .Some(b) = std.mem.replace(mut h.active, .None) else { break }
+        ip_mutate_box(mut b, i, 3u64)
+        h.side = h.side + 1u64
+        sum = sum + b.data[i & 63u64]
+        h.active = .Some(move b)
+    }
+    sum
+}
+
+priv fn ip_run_option_take_single(mut h: IpHolder, idx: u64) -> u64 {
+    let .Some(b) = h.active.take() else { return 0u64 }
+    let i = idx & 63u64
+    b.data[i] = b.data[i] + 11u64
+    b.ticks = b.ticks + 1u64
+    let res = b.data[i]
+    h.active = .Some(move b)
+    res
+}
+
+priv fn ip_run_mem_take_single(mut h: IpHolder, idx: u64) -> u64 {
+    let .Some(b) = std.mem.take(mut h.active) else { return 0u64 }
+    let i = idx & 63u64
+    b.data[i] = b.data[i] + 7u64
+    b.ticks = b.ticks + 1u64
+    let res = b.data[i]
+    h.active = .Some(move b)
+    res
+}
+
+priv fn ip_run_owned_early_exit(mut h: IpOwnedHolder, drop_it: bool) -> u64 {
+    let .Some(b) = std.mem.replace(mut h.active, .None) else { return 999u64 }
+    b.xs.push(42u64)
+    b.pad[3] = b.pad[3] + 5u64
+    h.side = h.side + 10u64
+    if drop_it {
+        return b.xs.len() + b.pad[3]
+    }
+    let out = b.xs.len() + b.pad[3]
+    h.active = .Some(move b)
+    out
+}
+
+priv fn ip_run_loop_break_exit(mut h: IpOwnedHolder, limit: u64) -> u64 {
+    let iters: u64 = 0u64
+    for i in 0u64..10u64 {
+        let .Some(b) = std.mem.replace(mut h.active, .None) else { break }
+        b.xs.push(i)
+        iters = iters + 1u64
+        if iters == limit { break }
+        h.active = .Some(move b)
+    }
+    iters
+}
+
+priv fn ip_run_nested_pair(mut p: IpPair, abort_second: bool) -> u64 {
+    let .Some(a) = std.mem.replace(mut p.a, .None) else { return 0u64 }
+    let .Some(b) = std.mem.replace(mut p.b, .None) else {
+        p.a = .Some(move a)
+        return 1u64
+    }
+    a.data[0] = a.data[0] + 100u64
+    b.data[0] = b.data[0] + 200u64
+    if abort_second {
+        return a.data[0] + b.data[0]
+    }
+    let res = a.data[0] + b.data[0]
+    p.b = .Some(move b)
+    p.a = .Some(move a)
+    res
+}
+
+priv fn ip_run_indexed_vec(mut slots: Vec<Option<IpBigBox>>, idx: u64, abort_it: bool) -> u64 {
+    let .Some(b) = std.mem.replace(mut slots[idx], .None) else { return 0u64 }
+    b.data[0] = b.data[0] + 50u64
+    b.ticks = b.ticks + 1u64
+    if abort_it { return b.data[0] }
+    let res = b.data[0]
+    slots[idx] = .Some(move b)
+    res
+}
+
+priv fn ip_run_custom_state(mut s: IpState) -> u64 {
+    let .Active(b) = std.mem.take(mut s) else { return 0u64 }
+    b.data[1] = b.data[1] + 9u64
+    let res = b.data[1]
+    s = .Active(move b)
+    res
+}
+
+priv fn ip_run_evil_default(mut e: IpEvil, early: bool) -> u64 {
+    let .Full(b) = std.mem.take(mut e) else { return 0u64 }
+    b.data[0] = b.data[0] + 1u64
+    if early { return b.data[0] }
+    let res = b.data[0]
+    e = .Full(move b)
+    res
+}
+
+priv fn ip_run_observe_none_in_region(mut h: IpHolder) -> bool {
+    let .Some(b) = std.mem.replace(mut h.active, .None) else { return false }
+    let saw_none = h.active is .None
+    b.ticks = b.ticks + 1u64
+    h.active = .Some(move b)
+    saw_none
+}
+
+priv fn ip_run_post_putback_copy_mutate(mut h: IpHolder) -> u64 {
+    let .Some(b) = std.mem.replace(mut h.active, .None) else { return 0u64 }
+    b.data[0] = 55u64
+    h.active = .Some(b)
+    b.data[0] = 999u64
+    b.data[0]
+}
+
+priv fn ip_run_return_payload(mut h: IpHolder) -> IpBigBox {
+    let .Some(b) = std.mem.replace(mut h.active, .None) else { return ip_make_box(0u64) }
+    b.data[0] = b.data[0] + 33u64
+    if b.ticks == 5u64 {
+        return move b
+    }
+    h.active = .Some(move b)
+    ip_make_box(1u64)
+}
+
+test "inplace enum: runtime correctness for replace, Option.take, mem.take, NicheWords, early exits, nested, indexed, and negative controls" {
+    let h = IpHolder { active: .Some(ip_make_box(10u64)), side: 0u64 }
+    let s1 = ip_run_replace_loop(mut h, 4u64)
+    assert s1 == 52u64 && h.side == 4u64
+    if h.active is .Some(b) {
+        assert b.ticks == 14u64 && b.data[0] == 13u64 && b.data[3] == 13u64 && b.data[4] == 10u64
+    } else {
+        assert false
+    }
+    assert ip_run_option_take_single(mut h, 0u64) == 24u64
+    assert ip_run_mem_take_single(mut h, 0u64) == 31u64
+    let h_none = IpHolder { active: .None, side: 0u64 }
+    assert ip_run_replace_loop(mut h_none, 4u64) == 0u64 && h_none.active is .None
+
+    // Owning NicheWords: put-back keeps value, early return drops payload & writes None.
+    let oh = IpOwnedHolder { active: .Some(ip_make_owned(20u64)), side: 0u64 }
+    assert ip_run_owned_early_exit(mut oh, false) == 28u64 && oh.side == 10u64
+    assert oh.active is .Some
+    assert ip_run_owned_early_exit(mut oh, true) == 34u64 && oh.side == 20u64
+    assert oh.active is .None
+
+    // Loop break non-put-back exit on owning NicheWords.
+    let oh2 = IpOwnedHolder { active: .Some(ip_make_owned(1u64)), side: 0u64 }
+    assert ip_run_loop_break_exit(mut oh2, 3u64) == 3u64
+    assert oh2.active is .None
+
+    // Nested disjoint sibling fields + double early exit.
+    let pair = IpPair { a: .Some(ip_make_box(1u64)), b: .Some(ip_make_box(2u64)) }
+    assert ip_run_nested_pair(mut pair, false) == 303u64
+    assert pair.a is .Some && pair.b is .Some
+    assert ip_run_nested_pair(mut pair, true) == 603u64
+    assert pair.a is .None && pair.b is .None
+
+    // Indexed Vec<Option<IpBigBox>>.
+    let slots: Vec<Option<IpBigBox>> = [.Some(ip_make_box(1u64)), .Some(ip_make_box(2u64))]
+    assert ip_run_indexed_vec(mut slots, 1u64, false) == 52u64
+    assert slots[1] is .Some
+    assert ip_run_indexed_vec(mut slots, 1u64, true) == 102u64
+    assert slots[0] is .Some && slots[1] is .None
+
+    // Custom 2-variant enum with unit Default.
+    let st = IpState.Active(ip_make_box(5u64))
+    assert ip_run_custom_state(mut st) == 14u64
+    assert st is .Active
+
+    // Negative control 1: custom enum whose Default returns payload variant MUST leave Full(777)!
+    let ev = IpEvil.Full(ip_make_box(10u64))
+    assert ip_run_evil_default(mut ev, true) == 11u64
+    if ev is .Full(eb) { assert eb.data[0] == 777u64 } else { assert false }
+
+    // Negative control 2: observing `h.active is .None` inside region MUST stay `true`.
+    let h_obs = IpHolder { active: .Some(ip_make_box(3u64)), side: 0u64 }
+    assert ip_run_observe_none_in_region(mut h_obs)
+
+    // Negative control 3: mutating local `Copy` binding after `h.active = .Some(b)` MUST NOT clobber `h.active`.
+    let h_cp = IpHolder { active: .Some(ip_make_box(4u64)), side: 0u64 }
+    assert ip_run_post_putback_copy_mutate(mut h_cp) == 999u64
+    if h_cp.active is .Some(cb) { assert cb.data[0] == 55u64 } else { assert false }
+
+    // Negative control 4: returning payload directly MUST preserve return value and set `h.active = .None`.
+    let h_ret = IpHolder { active: .Some(ip_make_box(5u64)), side: 0u64 }
+    let got = ip_run_return_payload(mut h_ret)
+    assert got.data[0] == 38u64 && h_ret.active is .None
+}
+
+// ---------------------------------------------------------------------------
+// Direct BIR -> LLVM IR + clang `ir_judge` structural verification tests
+// ---------------------------------------------------------------------------
+
+priv fn ip_t_bir_module(
+    fn_seed: u64,
+    f: BirFunction,
+    use_niche: bool,
+    callee_name: str,
+) -> (BirModule, EmitMemo, FnCtx) {
+    let m = empty_module()
+    // Types:
+    // 0: unit, 1: u64, 2: u8, 3: bool, 4: [u64; 64], 5: buf<u64>,
+    // 6: struct Big (either [u64; 64] + u64 = 520B Tagged, or buf<u64> + [u64; 64] = 536B NicheWords),
+    // 7: enum OptBig { None, Some(Big) },
+    // 8: struct Holder { active: OptBig, side: u64 },
+    // 9: buf<OptBig>
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        ty_scalar(BirScalar.U8),
+        BirTypeNode.Bool,
+        BirTypeNode.Array { elem: 1u32, len: 64u32 },
+        ty_buf(1u32),
+        BirTypeNode.Struct { def: 2u32 },
+        BirTypeNode.Enum { def: 3u32 },
+        BirTypeNode.Struct { def: 4u32 },
+        ty_buf(7u32),
+    ]
+    let big_fields: Vec<BirField> = if use_niche {
+        [BirField { name: "xs", ty: 5u32 }]
+    } else {
+        [BirField { name: "pad", ty: 4u32 }, BirField { name: "ticks", ty: 1u32 }]
+    }
+    m.structs = [
+        BirStructDef { def: 2u32, fields: big_fields, field_ranges: if use_niche { [.None] } else { [.None, .None] }, copy: !use_niche },
+        BirStructDef { def: 4u32, fields: [BirField { name: "active", ty: 7u32 }, BirField { name: "side", ty: 1u32 }], field_ranges: [.None, .None], copy: !use_niche },
+    ]
+    m.struct_order = [2u32, 4u32]
+    m.enums = [
+        BirEnumDef {
+            def: 3u32,
+            variants: [
+                BirVariantDef { name: "None", fields: [], field_ranges: [] },
+                BirVariantDef { name: "Some", fields: [BirField { name: "value", ty: 6u32 }], field_ranges: [.None] },
+            ],
+            group: [],
+            copy: !use_niche,
+        },
+    ]
+    m.enum_order = [3u32]
+    // Refs: 0 = self, 1 = callee (replace/take), 2..4 = layouts, 5 = buf_free_sized, 6 = buf_copy_val_aligned
+    m.refs = [
+        tcallee(fn_seed),
+        tcallee(fn_seed + 1u64),
+        tlayout(fn_seed + 2u64),
+        tlayout(fn_seed + 3u64),
+        tlayout(fn_seed + 4u64),
+        tcallee(fn_seed + 5u64),
+        tcallee(fn_seed + 6u64),
+    ]
+    let callee_params: Vec<BirParam> = if callee_name == "@std.mem.replace" {
+        [
+            BirParam { name: "place", slot: 0u32, ty: 7u32, convention: .Inout },
+            BirParam { name: "value", slot: 1u32, ty: 7u32, convention: .Move },
+        ]
+    } else {
+        [BirParam { name: "place", slot: 0u32, ty: 7u32, convention: .Inout }]
+    }
+    let callee_fn = BirFunction {
+        def: 1u32, always_inline: false, budget: .None, overflow: .None,
+        params: callee_params, return_type: 7u32,
+        slots: [], reg_types: [], blocks: [], uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+    }
+    m.functions.push(BirFunctionEntry { def: 0u32, function: f.clone() })
+    m.functions.push(BirFunctionEntry { def: 1u32, function: callee_fn })
+    ir_probe_rt_args(mut m, 5u32, "std.rt.buf_free_sized", 3u64)
+    ir_probe_rt_args(mut m, 6u32, "std.rt.buf_copy_val_aligned", 6u64)
+    let target = target_from_triple(ir_judge_host_target()) ?? LlvmTarget.Aarch64MacOs
+    let memo = emit_memo_for(m, target)
+    memo.syms.fn_syms.insert(0u32, "@ip_test_fn")
+    memo.syms.fn_syms.insert(1u32, callee_name.clone())
+    memo.syms.fn_syms.insert(5u32, "@__blood_buf_free_sized")
+    memo.syms.fn_syms.insert(6u32, "@__blood_buf_copy_val_aligned")
+    let own = f.counted.clone() ?? FnOwnership { slots: [], regs: [], blocks: [] }
+    let c = FnCtx {
+        f: f.clone(), target, abi: for_function(m, mut memo.abi, f), ownership: own, strings: static_strings(),
+    }
+    (m, memo, c)
+}
+
+priv fn ip_t_emit_fn_ir(m: BirModule, move memo: EmitMemo, move c: FnCtx) -> str fails { BodyGap } {
+    let e = Emit { memo: move memo, md: module_metadata(false), traps: trap_table(), glue: [], flags: unit_flags(), bounds: BoundsPolicy.Checked }
+    let ops = body_ops(c.f)
+    let run = FnEmit {
+        ctx: move c,
+        key: tsym(0x9001u64),
+        steps: StepCount.Off,
+        ops,
+        scan: check_scan(),
+    }
+    let row = emit_function(mut e, mut run, m)?
+    row.body
+}
+
+priv fn ip_t_emit_wire_ir(move m: BirModule, rts: Vec<str>) -> str fails { Malformed, BodyGap } {
+    let w = BirWire {
+        target: ir_judge_host_target(),
+        entry_abi: EntryAbi.Program,
+        arena_capacity_bytes: 65536u64,
+        unchecked_bounds: false,
+        module: move m,
+        library: Option.None,
+    }
+    cow_t_emit(w, rts)?
+}
+
+priv fn ip_t_make_replace_fn(use_niche: bool, with_early_exit: bool, read_opt_in_region: bool, dynamic_index: bool) -> BirFunction {
+    // Slots:
+    // 0: param holder (Holder if !dynamic_index else buf<OptBig>)
+    // 1: param cond (bool)
+    // 2: param idx (u64)
+    // 3: local slot_old (OptBig)
+    // 4: local slot_pay (Big)
+    let p_opt = if dynamic_index {
+        BirPlace { root: 0u32, projections: [BirProj.Index { index: 12u32, elem_ty: 7u32, bounds: Bounds.Checked }] }
+    } else {
+        BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 0u64, field_ty: 7u32 }] }
+    }
+    let p_opt_pb = if dynamic_index {
+        BirPlace { root: 0u32, projections: [BirProj.Index { index: 13u32, elem_ty: 7u32, bounds: Bounds.Checked }] }
+    } else {
+        p_opt.clone()
+    }
+    let p_old = BirPlace { root: 3u32, projections: [] }
+    let p_pay = BirPlace { root: 4u32, projections: [] }
+    let p_cond = BirPlace { root: 1u32, projections: [] }
+    let p_idx = BirPlace { root: 2u32, projections: [] }
+    let p_pay_f0 = if use_niche {
+        BirPlace { root: 4u32, projections: [BirProj.Field { field_idx: 1u64, field_ty: 4u32 }, BirProj.Index { index: 10u32, elem_ty: 1u32, bounds: Bounds.Proved }] }
+    } else {
+        BirPlace { root: 4u32, projections: [BirProj.Field { field_idx: 1u64, field_ty: 1u32 }] }
+    }
+
+    // Regs:
+    // 0: OptBig (empty), 1: OptBig (call), 2: OptBig (scrut), 3: u8 (tag),
+    // 4: Big (ext), 5: bool (cond), 6: u64 (val), 7: u64 (one), 8: u64 (val+1),
+    // 9: Big (pay_val), 10: u64 (zero), 11: OptBig (put), 12: u64 (idx_take), 13: u64 (idx_pb),
+    // 14: OptBig (bad_read), 15: u8 (bad_tag)
+    let rts: Vec<u32> = [7u32, 7u32, 7u32, 2u32, 6u32, 3u32, 1u32, 1u32, 1u32, 6u32, 1u32, 7u32, 1u32, 1u32, 7u32, 2u32]
+
+    let b0_insts: Vec<BirInst> = []
+    if dynamic_index {
+        b0_insts.push(ir_probe_inst(.LoadPlace { dst: 12u32, place: p_idx.clone() }))
+    }
+    b0_insts.push(ir_probe_inst(.MakeEnum { dst: 0u32, enum_hash: 3u32, variant_idx: 0u32, fields: [] }))
+    b0_insts.push(ir_probe_inst(.Call {
+        dst: 1u32, callee: 1u32,
+        args: [
+            BirCallArg.ByPlace { place: p_opt.clone(), convention: .Inout },
+            BirCallArg.ByValue { reg: 0u32, convention: .Move },
+        ],
+    }))
+    b0_insts.push(cow_t_own_inst(.StorePlace { place: p_old.clone(), src: 1u32 }, .Fill { access: .Root { at: p_old.clone() }, src: .Consume { reg: 1u32 } }))
+    b0_insts.push(cow_t_own_inst(.LoadPlace { dst: 2u32, place: p_old.clone() }, .Read { dst: 2u32, access: .Root { at: p_old.clone() }, loan: 0u32 }))
+    b0_insts.push(ir_probe_inst(.ExtractEnumTag { dst: 3u32, enum_hash: 3u32, src: 2u32 }))
+
+    let b1_insts: Vec<BirInst> = [
+        cow_t_own_inst(.TakeSlot { dst: 2u32, slot: 3u32 }, .Take { dst: 2u32, access: .Root { at: p_old.clone() } }),
+        ir_probe_inst(.ExtractEnumField { dst: 4u32, enum_hash: 3u32, variant_idx: 1u32, field_idx: 0u64, src: 2u32 }),
+        cow_t_own_inst(.StorePlace { place: p_pay.clone(), src: 4u32 }, .Fill { access: .Root { at: p_pay.clone() }, src: .Consume { reg: 4u32 } }),
+    ]
+
+    let b2_insts: Vec<BirInst> = if use_niche {
+        let p_xs = BirPlace { root: 4u32, projections: [BirProj.Field { field_idx: 0u64, field_ty: 5u32 }] }
+        [
+            ir_probe_inst(.BufLen { dst: 6u32, source: BirBufRead.Place { place: p_xs } }),
+            cow_t_const(7u32, .U64, 1u64),
+            ir_probe_inst(.Binary { dst: 8u32, operand_ty: 1u32, op: .IntAddWrap, lhs: 6u32, rhs: 7u32 }),
+        ]
+    } else {
+        [
+            cow_t_const(10u32, .U64, 0u64),
+            ir_probe_inst(.LoadPlace { dst: 6u32, place: p_pay_f0.clone() }),
+            cow_t_const(7u32, .U64, 1u64),
+            ir_probe_inst(.Binary { dst: 8u32, operand_ty: 1u32, op: .IntAddWrap, lhs: 6u32, rhs: 7u32 }),
+            ir_probe_inst(.StorePlace { place: p_pay_f0, src: 8u32 }),
+        ]
+    }
+    if read_opt_in_region {
+        b2_insts.push(ir_probe_inst(.ReadRecTag { dst: 15u32, enum_hash: 3u32, place: p_opt.clone() }))
+    }
+    if with_early_exit {
+        b2_insts.push(ir_probe_inst(.LoadPlace { dst: 5u32, place: p_cond }))
+    }
+
+    let b3_insts: Vec<BirInst> = []
+    if dynamic_index {
+        b3_insts.push(ir_probe_inst(.LoadPlace { dst: 13u32, place: p_idx }))
+    }
+    b3_insts.push(cow_t_own_inst(.TakeSlot { dst: 9u32, slot: 4u32 }, .Take { dst: 9u32, access: .Root { at: p_pay.clone() } }))
+    b3_insts.push(ir_probe_inst(.MakeEnum { dst: 11u32, enum_hash: 3u32, variant_idx: 1u32, fields: [9u32] }))
+    b3_insts.push(cow_t_own_inst(.StorePlace { place: p_opt_pb, src: 11u32 }, .Replace { access: .Root { at: p_opt.clone() }, src: .Consume { reg: 11u32 } }))
+
+    let b4_insts: Vec<BirInst> = [
+        cow_t_own_inst(.DropSlot { slot: 3u32 }, .Drop { access: .Root { at: p_old }, flag: .None, reuse: .None }),
+        cow_t_const(10u32, .U64, 0u64),
+    ]
+
+    let b5_insts: Vec<BirInst> = [
+        cow_t_own_inst(.DropSlot { slot: 4u32 }, .Drop { access: .Root { at: p_pay }, flag: .None, reuse: .None }),
+        cow_t_const(7u32, .U64, 99u64),
+    ]
+
+    let blocks: Vec<BirBlock> = [
+        BirBlock {
+            id: 0u32, label: "take", insts: b0_insts,
+            term: .Switch { discr: 3u32, discr_ty: .U8, cases: [BirSwitchCase { case: 1u64, block: 1u32 }], default_bb: 4u32 },
+            loop_origin: .None,
+        },
+        BirBlock { id: 1u32, label: "extract", insts: b1_insts, term: .Jump { target: 2u32 }, loop_origin: .None },
+        BirBlock {
+            id: 2u32, label: "body", insts: b2_insts,
+            term: if with_early_exit { .Branch { cond: 5u32, then_bb: 5u32, else_bb: 3u32, weights: .None } } else { .Jump { target: 3u32 } },
+            loop_origin: .None,
+        },
+        BirBlock { id: 3u32, label: "putback", insts: b3_insts, term: .Return { value: 8u32, origin: .None }, loop_origin: .None },
+        BirBlock { id: 4u32, label: "none", insts: b4_insts, term: .Return { value: 10u32, origin: .None }, loop_origin: .None },
+        BirBlock { id: 5u32, label: "early", insts: b5_insts, term: .Return { value: 7u32, origin: .None }, loop_origin: .None },
+    ]
+    let p0_ty: u32 = if dynamic_index { 9u32 } else { 8u32 }
+    let f = BirFunction {
+        def: 0u32, always_inline: false, budget: .None, overflow: .None,
+        params: [
+            BirParam { name: "h", slot: 0u32, ty: p0_ty, convention: .Inout },
+            BirParam { name: "cond", slot: 1u32, ty: 3u32, convention: .Read },
+            BirParam { name: "idx", slot: 2u32, ty: 1u32, convention: .Read },
+        ],
+        return_type: 1u32,
+        slots: [
+            BirSlot { id: 0u32, name: "h", ty: p0_ty, kind: .ParamInout },
+            BirSlot { id: 1u32, name: "cond", ty: 3u32, kind: .ParamValue },
+            BirSlot { id: 2u32, name: "idx", ty: 1u32, kind: .ParamValue },
+            BirSlot { id: 3u32, name: "old", ty: 7u32, kind: .Temp },
+            BirSlot { id: 4u32, name: "pay", ty: 6u32, kind: .Local },
+        ],
+        reg_types: rts,
+        blocks,
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+    }
+    attach_slice_test_ownership(mut f)
+    f
+}
+
+test "inplace enum: IR eliminates memcpy and stack allocas on Tagged, NicheWords, and dynamic indexed places, and fails closed on hazards" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let rts: Vec<str> = ["std.rt.buf_free_sized", "std.rt.buf_copy_val_aligned"]
+
+        // 1. Tagged 524B Option<Big>: 0 memcpy/memmove, 0 std.mem.replace call, 0 slot_3/slot_4 alloca.
+        let f_tag = ip_t_make_replace_fn(false, true, false, false)
+        let (m_tag, memo_tag, c_tag) = ip_t_bir_module(0x8100u64, f_tag, false, "@std.mem.replace")
+        let ir_tag = ip_t_emit_fn_ir(m_tag, move memo_tag, move c_tag)?
+        assert !ir_tag.contains("@std.mem.replace")
+        assert !ir_tag.contains("llvm.memcpy") && !ir_tag.contains("llvm.memmove")
+        assert !ir_tag.contains("%slot_3 = alloca") && !ir_tag.contains("%slot_4 = alloca")
+        let bb5_tag = std.text.split_once(ir_tag, "bb_5:\n")?.after
+        assert bb5_tag.contains("store i8 0, ptr ")
+
+        // Also validate full-module emitted IR with `clang` (`ir_judge`) using a real `mem_replace` body!
+        let f_rep_tag = BirFunction {
+            def: 1u32, always_inline: false, budget: .None, overflow: .None,
+            params: [
+                BirParam { name: "place", slot: 0u32, ty: 7u32, convention: .Inout },
+                BirParam { name: "value", slot: 1u32, ty: 7u32, convention: .Move },
+            ],
+            return_type: 7u32,
+            slots: [
+                BirSlot { id: 0u32, name: "place", ty: 7u32, kind: .ParamInout },
+                BirSlot { id: 1u32, name: "value", ty: 7u32, kind: .ParamValue },
+            ],
+            reg_types: [7u32, 7u32],
+            blocks: [BirBlock {
+                id: 0u32, label: "e",
+                insts: [
+                    ir_probe_inst(.TakeSlot { dst: 0u32, slot: 0u32 }),
+                    ir_probe_inst(.TakeSlot { dst: 1u32, slot: 1u32 }),
+                    ir_probe_inst(.StorePlace { place: BirPlace { root: 0u32, projections: [] }, src: 1u32 }),
+                ],
+                term: .Return { value: 0u32, origin: .None }, loop_origin: .None,
+            }],
+            uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+        }
+        attach_slice_test_ownership(mut f_rep_tag)
+        let m_w_tag = m_tag.clone()
+        m_w_tag.functions[1] = BirFunctionEntry { def: 1u32, function: f_rep_tag.clone() }
+        let full_ir_tag = ip_t_emit_wire_ir(move m_w_tag, rts)?
+        ir_judge(cc, "inplace_enum_tagged", full_ir_tag)?
+
+        // 2. Owning NicheWords 24B Option<WrapBuf>: 0 memcpy/memmove, niche sentinel on early exit.
+        let f_niche = ip_t_make_replace_fn(true, true, false, false)
+        let (m_niche, memo_niche, c_niche) = ip_t_bir_module(0x8200u64, f_niche, true, "@std.mem.replace")
+        assert enum_abi_kind(m_niche, mut memo_niche.abi, 3u32) is Option.Some(EnumAbiKind.NicheWords { .. })
+        let ir_niche = ip_t_emit_fn_ir(m_niche, move memo_niche, move c_niche)?
+        assert !ir_niche.contains("@std.mem.replace")
+        assert !ir_niche.contains("llvm.memcpy") && !ir_niche.contains("llvm.memmove")
+        assert !ir_niche.contains("%slot_3 = alloca") && !ir_niche.contains("%slot_4 = alloca")
+        let bb5_niche = std.text.split_once(ir_niche, "bb_5:\n")?.after
+        assert bb5_niche.contains("store { i64, i64, i64 }")
+        let m_w_niche = m_niche.clone()
+        m_w_niche.functions[1] = BirFunctionEntry { def: 1u32, function: f_rep_tag.clone() }
+        let full_ir_niche = ip_t_emit_wire_ir(move m_w_niche, rts)?
+        ir_judge(cc, "inplace_enum_niche", full_ir_niche)?
+
+        // 3. Dynamic indexed `buf<OptBig>[idx]`: walk_place emitted once at bb_0, 0 memcpy/memmove.
+        let f_dyn = ip_t_make_replace_fn(false, true, false, true)
+        let (m_dyn, memo_dyn, c_dyn) = ip_t_bir_module(0x8300u64, f_dyn, false, "@std.mem.replace")
+        let ir_dyn = ip_t_emit_fn_ir(m_dyn, move memo_dyn, move c_dyn)?
+        assert !ir_dyn.contains("@std.mem.replace")
+        assert !ir_dyn.contains("llvm.memcpy") && !ir_dyn.contains("llvm.memmove")
+        assert ir_dyn.contains("%ip_opt_0 = getelementptr i8") && ir_dyn.contains("%ip_pay_0 = getelementptr inbounds i8")
+        let m_w_dyn = m_dyn.clone()
+        m_w_dyn.functions[1] = BirFunctionEntry { def: 1u32, function: f_rep_tag }
+        let full_ir_dyn = ip_t_emit_wire_ir(move m_w_dyn, rts)?
+        ir_judge(cc, "inplace_enum_dynamic_idx", full_ir_dyn)?
+
+        // 3b. Dynamic indexed `buf<OptBig>[idx]` put back via `BirOp.BufSet` (as Vec<Option<T>> lowers).
+        let f_bufset = ip_t_make_replace_fn(false, true, false, true)
+        let pb_len = f_bufset.blocks[3].insts.len()
+        f_bufset.blocks[3].insts[pb_len - 1u64] = ir_probe_inst(.BufSet {
+            place: BirPlace { root: 0u32, projections: [] },
+            index: 13u32, elem: 11u32, bounds: .Checked, taken: false,
+        })
+        let (m_bs, memo_bs, c_bs) = ip_t_bir_module(0x8350u64, f_bufset, false, "@std.mem.replace")
+        let ir_bs = ip_t_emit_fn_ir(m_bs, move memo_bs, move c_bs)?
+        assert !ir_bs.contains("@std.mem.replace")
+        assert !ir_bs.contains("llvm.memcpy") && !ir_bs.contains("llvm.memmove")
+        assert ir_bs.contains("%ip_opt_0 = getelementptr i8") && ir_bs.contains("%ip_pay_0 = getelementptr inbounds i8")
+
+        // 4. Negative control: reading `P` inside `R` fails closed (keeps `@std.mem.replace`).
+        let f_read = ip_t_make_replace_fn(false, false, true, false)
+        let (m_read, memo_read, c_read) = ip_t_bir_module(0x8400u64, f_read, false, "@std.mem.replace")
+        let ir_read = ip_t_emit_fn_ir(m_read, move memo_read, move c_read)?
+        assert ir_read.contains("@std.mem.replace")
+
+        // 5. Negative control: `recoverable_handles = true` fails closed.
+        let f_rec = ip_t_make_replace_fn(false, false, false, false)
+        let (m_rec, memo_rec, c_rec) = ip_t_bir_module(0x8500u64, f_rec, false, "@std.mem.replace")
+        c_rec.recoverable_handles = true
+        let ir_rec = ip_t_emit_fn_ir(m_rec, move memo_rec, move c_rec)?
+        assert ir_rec.contains("@std.mem.replace")
+
+        // 6. Negative control: `signal_safe = true` fails closed.
+        let f_sig = ip_t_make_replace_fn(false, false, false, false)
+        f_sig.signal_safe = true
+        let (m_sig, memo_sig, c_sig) = ip_t_bir_module(0x8600u64, f_sig, false, "@std.mem.replace")
+        let ir_sig = ip_t_emit_fn_ir(m_sig, move memo_sig, move c_sig)?
+        assert ir_sig.contains("@std.mem.replace")
+    }
+}
+
+test "inplace enum: body_unit_enum_ctor and body_enum_take_empty prove unit takes and reject non-unit defaults" {
+    let tys: Vec<BirTypeNode> = [ty_scalar(BirScalar.U64), BirTypeNode.Enum { def: 3u32 }]
+    // Positive unit ctor: `MakeEnum(3, 0, []) -> Return`
+    let f_ctor_ok = BirFunction {
+        def: 10u32, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 1u32, slots: [], reg_types: [1u32],
+        blocks: [BirBlock {
+            id: 0u32, label: "e",
+            insts: [ir_probe_inst(.MakeEnum { dst: 0u32, enum_hash: 3u32, variant_idx: 0u32, fields: [] })],
+            term: .Return { value: 0u32, origin: .None }, loop_origin: .None,
+        }],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+    }
+    assert body_unit_enum_ctor(f_ctor_ok, tys) == Option.Some(0u32)
+
+    // Negative ctor: non-unit variant (`fields: [1]`)
+    let f_ctor_bad = BirFunction {
+        def: 11u32, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 1u32, slots: [], reg_types: [1u32, 0u32],
+        blocks: [BirBlock {
+            id: 0u32, label: "e",
+            insts: [
+                cow_t_const(1u32, .U64, 777u64),
+                ir_probe_inst(.MakeEnum { dst: 0u32, enum_hash: 3u32, variant_idx: 1u32, fields: [1u32] }),
+            ],
+            term: .Return { value: 0u32, origin: .None }, loop_origin: .None,
+        }],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+    }
+    assert body_unit_enum_ctor(f_ctor_bad, tys) is Option.None
+
+    // Positive direct `mem_replace` + 1-arg `take` calling `ctor_ok` + `mem_replace`.
+    let p0 = BirPlace { root: 0u32, projections: [] }
+    let f_rep = BirFunction {
+        def: 12u32, always_inline: false, budget: .None, overflow: .None,
+        params: [
+            BirParam { name: "p", slot: 0u32, ty: 1u32, convention: .Inout },
+            BirParam { name: "v", slot: 1u32, ty: 1u32, convention: .Move },
+        ],
+        return_type: 1u32,
+        slots: [
+            BirSlot { id: 0u32, name: "p", ty: 1u32, kind: .ParamInout },
+            BirSlot { id: 1u32, name: "v", ty: 1u32, kind: .ParamValue },
+        ],
+        reg_types: [1u32, 1u32],
+        blocks: [BirBlock {
+            id: 0u32, label: "e",
+            insts: [
+                ir_probe_inst(.TakeSlot { dst: 0u32, slot: 0u32 }),
+                ir_probe_inst(.TakeSlot { dst: 1u32, slot: 1u32 }),
+                ir_probe_inst(.StorePlace { place: p0.clone(), src: 1u32 }),
+            ],
+            term: .Return { value: 0u32, origin: .None }, loop_origin: .None,
+        }],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+    }
+    assert body_is_mem_replace_direct(f_rep, tys)
+
+    // Positive wrapper forwarding `args[1]` via `ByPlace` (how Blood lowers `std.mem.replace -> std.rt.mem_replace`).
+    let p1 = BirPlace { root: 1u32, projections: [] }
+    let f_rep_wrap = BirFunction {
+        def: 14u32, always_inline: false, budget: .None, overflow: .None,
+        params: [
+            BirParam { name: "p", slot: 0u32, ty: 1u32, convention: .Inout },
+            BirParam { name: "v", slot: 1u32, ty: 1u32, convention: .Move },
+        ],
+        return_type: 1u32,
+        slots: [
+            BirSlot { id: 0u32, name: "p", ty: 1u32, kind: .ParamInout },
+            BirSlot { id: 1u32, name: "v", ty: 1u32, kind: .ParamValue },
+        ],
+        reg_types: [1u32],
+        blocks: [BirBlock {
+            id: 0u32, label: "e",
+            insts: [ir_probe_inst(.Call {
+                dst: 0u32, callee: 12u32,
+                args: [
+                    BirCallArg.ByPlace { place: p0.clone(), convention: .Inout },
+                    BirCallArg.ByPlace { place: p1.clone(), convention: .Move },
+                ],
+            })],
+            term: .Return { value: 0u32, origin: .None }, loop_origin: .None,
+        }],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+    }
+    let reps_direct = Set.new<u32>()
+    reps_direct.insert(12u32); ()
+    assert body_is_mem_replace_wrapper(f_rep_wrap, tys, reps_direct)
+
+    let ctors = Map.new<u32, u32>()
+    ctors.insert(10u32, 0u32)
+    let reps = Set.new<u32>()
+    reps.insert(12u32); ()
+
+    let f_take_ok = BirFunction {
+        def: 13u32, always_inline: false, budget: .None, overflow: .None,
+        params: [BirParam { name: "p", slot: 0u32, ty: 1u32, convention: .Inout }],
+        return_type: 1u32,
+        slots: [BirSlot { id: 0u32, name: "p", ty: 1u32, kind: .ParamInout }],
+        reg_types: [1u32, 1u32],
+        blocks: [BirBlock {
+            id: 0u32, label: "e",
+            insts: [
+                ir_probe_inst(.Call { dst: 0u32, callee: 10u32, args: [] }),
+                ir_probe_inst(.Call {
+                    dst: 1u32, callee: 12u32,
+                    args: [BirCallArg.ByPlace { place: p0.clone(), convention: .Inout }, BirCallArg.ByValue { reg: 0u32, convention: .Move }],
+                }),
+            ],
+            term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+        }],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+    }
+    assert body_enum_take_empty(f_take_ok, tys, ctors, reps) == Option.Some(0u32)
+
+    // Ownership-annotated direct `mem_replace` (with OwnershipOp.Take/Fill/ScopeEnd) and wrapper
+    // (with OwnershipOp.Lend/End) must also prove structurally, matching real post-`own` BIR.
+    let p2 = BirPlace { root: 2u32, projections: [] }
+    let f_rep_own = BirFunction {
+        def: 14u32, always_inline: false, budget: .None, overflow: .None,
+        params: [
+            BirParam { name: "p", slot: 0u32, ty: 1u32, convention: .Inout },
+            BirParam { name: "v", slot: 1u32, ty: 1u32, convention: .Move },
+        ],
+        return_type: 1u32,
+        slots: [
+            BirSlot { id: 0u32, name: "p", ty: 1u32, kind: .ParamInout },
+            BirSlot { id: 1u32, name: "v", ty: 1u32, kind: .ParamValue },
+            BirSlot { id: 2u32, name: "old", ty: 1u32, kind: .Local },
+        ],
+        reg_types: [1u32, 1u32, 1u32],
+        blocks: [BirBlock {
+            id: 0u32, label: "e",
+            insts: [
+                cow_t_own_inst(.Const { dst: 0u32, value: .Unit }, .Take { dst: 0u32, access: .Root { at: p0.clone() } }),
+                cow_t_own_inst(.Const { dst: 0u32, value: .Unit }, .Fill { access: .Root { at: p2.clone() }, src: .Consume { reg: 0u32 } }),
+                cow_t_own_inst(.Const { dst: 1u32, value: .Unit }, .Take { dst: 1u32, access: .Root { at: p1.clone() } }),
+                cow_t_own_inst(.Const { dst: 0u32, value: .Unit }, .Fill { access: .Root { at: p0.clone() }, src: .Consume { reg: 1u32 } }),
+                cow_t_own_inst(.Const { dst: 2u32, value: .Unit }, .Take { dst: 2u32, access: .Root { at: p2.clone() } }),
+                cow_t_own_inst(.ContractEnd, .ScopeEnd { slots: [2u32, 1u32] }),
+            ],
+            term: .Return { value: 2u32, origin: .None }, loop_origin: .None,
+        }],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], export_name: .None,
+    }
+    assert body_is_mem_replace_direct(f_rep_own, tys)
+
+    let f_rep_wrap_own = BirFunction {
+        blocks: [BirBlock {
+            id: 0u32, label: "e",
+            insts: [
+                cow_t_own_inst(.ContractBegin, .Lend { loan: 0u32, access: .Root { at: p0.clone() }, kind: .Mut, parent: .None }),
+                ir_probe_inst(.Call {
+                    dst: 0u32, callee: 14u32,
+                    args: [
+                        BirCallArg.ByPlace { place: p0.clone(), convention: .Inout },
+                        BirCallArg.ByPlace { place: p1.clone(), convention: .Move },
+                    ],
+                }),
+                cow_t_own_inst(.ContractEnd, .End { loan: 0u32 }),
+                cow_t_own_inst(.ContractEnd, .ScopeEnd { slots: [1u32] }),
+            ],
+            term: .Return { value: 0u32, origin: .None }, loop_origin: .None,
+        }],
+        ..f_rep_wrap
+    }
+    let reps_own = Set.new<u32>()
+    reps_own.insert(14u32); ()
+    assert body_is_mem_replace_wrapper(f_rep_wrap_own, tys, reps_own)
+
+    // Negative: calling unproven default ctor `11u32` (non-unit) returns None.
+    let f_take_bad = BirFunction {
+        blocks: [BirBlock {
+            id: 0u32, label: "e",
+            insts: [
+                ir_probe_inst(.Call { dst: 0u32, callee: 11u32, args: [] }),
+                ir_probe_inst(.Call {
+                    dst: 1u32, callee: 12u32,
+                    args: [BirCallArg.ByPlace { place: p0, convention: .Inout }, BirCallArg.ByValue { reg: 0u32, convention: .Move }],
+                }),
+            ],
+            term: .Return { value: 1u32, origin: .None }, loop_origin: .None,
+        }],
+        ..f_take_ok
+    }
+    assert body_enum_take_empty(f_take_bad, tys, ctors, reps) is Option.None
+}

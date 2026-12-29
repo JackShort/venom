@@ -153,6 +153,12 @@ priv fn unit_input_fill_module(mut m: BirModule, input: UnitInput, f: BirFunctio
 /// `shard_glue`. On `Malformed` or `BodyGap`, `shard_md` rolls back its offset, interned entries
 /// and DWARF-flag state to what they were on entry, matching `shard_glue`.
 pub fn emit_fn_unit_in_shard(move input: UnitInput, mut shard_md: ShardMetadata, mut shard_glue: Set<str>) -> UnitEmission fails { Malformed, BodyGap } {
+    emit_fn_unit_in_shard_with_enum_takes(move input, Map.new(), mut shard_md, mut shard_glue)?
+}
+
+/// Same as [[emit_fn_unit_in_shard]], supplying proven unit-local callee `def -> empty_variant`
+/// facts for in-place 2-variant enum mutation (`plan_inplace_enums`).
+pub fn emit_fn_unit_in_shard_with_enum_takes(move input: UnitInput, move enum_take_empty: Map<u32, u32>, mut shard_md: ShardMetadata, mut shard_glue: Set<str>) -> UnitEmission fails { Malformed, BodyGap } {
     verify_unit_input(input)?
     let target = target_from_triple(input.target) ?? fail BodyGap { reason: "target" }
     // Every scan of a leaf (`self_called`, `heap_clean_bodies`, `fn_may_read_never_static`) and every
@@ -160,7 +166,7 @@ pub fn emit_fn_unit_in_shard(move input: UnitInput, mut shard_md: ShardMetadata,
     for li in 0..input.leaves.len() {
         if needs_target_prune(input.leaves[li].function) { prune_target_blocks(mut input.leaves[li].function, input.types, target, input.target)? }
     }
-    emit_unit_on_target(move input, target, mut shard_md, mut shard_glue)?
+    emit_unit_on_target(move input, target, move enum_take_empty, mut shard_md, mut shard_glue)?
 }
 
 /// What a unit reads of its own function once `emit_unit_on_target` has moved the body out: its
@@ -183,6 +189,7 @@ priv fn unit_fn_head(f: BirFunction) -> BirFunction {
 priv fn emit_unit_on_target(
     move input: UnitInput,
     target: LlvmTarget,
+    move enum_take_empty: Map<u32, u32>,
     mut shard_md: ShardMetadata,
     mut shard_glue: Set<str>,
 ) -> UnitEmission fails { Malformed, BodyGap } {
@@ -225,7 +232,7 @@ priv fn emit_unit_on_target(
     let em = try {
         emit_unit_body_in(
             input, move f, m, mut e, target, callee_clean,
-            move callee_with_cap, move callee_switch_inline, native_checks, mut shard_glue,
+            move callee_with_cap, move callee_switch_inline, move enum_take_empty, native_checks, mut shard_glue,
         )?
     } catch {
         Malformed { at } => { finish_shard_metadata(mut shard_md, mut e.md, .Rollback); fail Malformed { at } }
@@ -251,6 +258,7 @@ priv fn emit_unit_body_in(
     callee_clean: Map<u32, u64>,
     move callee_with_cap: Vec<u32>,
     move callee_switch_inline: Vec<u32>,
+    move enum_take_empty: Map<u32, u32>,
     native_checks: bool,
     mut shard_glue: Set<str>,
 ) -> UnitEmission fails { Malformed, BodyGap } {
@@ -305,6 +313,7 @@ priv fn emit_unit_body_in(
     let with_cap_defs: Vec<u32> = move callee_with_cap
     let switch_inline_defs: Vec<u32> = move callee_switch_inline
     if has_leaves {
+        unit_leaf_enum_take_facts(input.leaves, m.types, mut enum_take_empty)
         for li in 0..n_leaves {
             let lfn = input.leaves[li].function
             if lfn.params.len() == 1u64 && !with_cap_defs.contains(lfn.def) && body_is_with_capacity_empty_in(lfn, m.types, m.structs) { with_cap_defs.push(lfn.def) }
@@ -342,6 +351,7 @@ priv fn emit_unit_body_in(
             spin_loop_hint: unit_name_is_spin_loop_hint(input.self_sym.unit_name),
             frame_addr_def: unit_frame_address_def(input.callees),
             check_mode: if unit_name_is_test_skip(input.self_sym.unit_name) { .Skip } else { .Assert },
+            enum_take_empty: move enum_take_empty,
         },
         key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: eff_steps, ops, scan,
         linkage: if spec { .Internal } else { run_linkage },

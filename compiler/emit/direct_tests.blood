@@ -6068,3 +6068,28 @@ test "emit_fold_shard_sources and locate digest match eager attach across stream
         assert hs_ev is ShardHistorySave.Skip && bd_ev.miss_evicted == 2u64
     }
 }
+
+test "release direct emit optimizes nested-Vec fast-loop, cross-shard enum take, and Vec<Option<T>> BufSet put-back" {
+    provide { std.os.Libc } {
+        let target = blood.drive_core.host_target_triple()
+        let rt_src = "namespace std.rt;\nfn buf_copy_val_aligned(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> (u64, u64, u64) { (a, c, b + d + e + f) }\nfn buf_flush() {}\nfn buf_free_sized(a: u64, b: u64) { let _ = a; let _ = b }\n"
+        let stub = "namespace std;\npub fn std.mk_buf<T>() -> buf<T> = @intrinsic(\"buf_new\");\npub fn std.mem.replace<T>(mut place: T, move value: T) -> T { let old = move place; place = move value; old }\n"
+        let src = "namespace t;\nenum Opt<T> { None, Some(T) }\nstruct MyVec<T> { items: buf<T> }\nstruct BufHolder { bias: f32, v: MyVec<f32> }\nstruct BigBox { buf: [f32; 128], gain: f32, ticks: u32 }\nstruct OptHolder { active: Opt<BigBox>, side: u32 }\nfn default_opt() -> Opt<BigBox> { Opt<BigBox>.None }\nfn rt_mem_replace(mut place: Opt<BigBox>, move value: Opt<BigBox>) -> Opt<BigBox> { let old = move place; place = move value; old }\nfn wrap_replace(mut place: Opt<BigBox>, move value: Opt<BigBox>) -> Opt<BigBox> { rt_mem_replace(mut place, move value) }\nfn my_take(mut place: Opt<BigBox>) -> Opt<BigBox> { wrap_replace(mut place, default_opt()) }\n@inline(never) fn nested_row(mut rows: MyVec<BufHolder>, r: u64, n: u64, s: f32) { let i: u64 = 0u64; while i < n { rows.items[r].v.items[i] = rows.items[r].v.items[i] * s + 0.5f32; i = i + 1u64 } }\n@inline(never) fn mem_take_loop(mut h: OptHolder, iters: u64) -> f32 { let acc = 0.0f32; let i: u64 = 0u64; while i < iters { let .Some(b) = my_take(mut h.active) else { break }; let idx = i & 127u64; b.buf[idx] = b.buf[idx] * 0.5f32 + 0.25f32; acc = acc + b.buf[idx]; h.active = .Some(move b); i = i + 1u64 }; acc }\n@inline(never) fn vec_elem_loop(mut slots: MyVec<Opt<BigBox>>, slot_idx: u64, iters: u64) -> f32 { let acc = 0.0f32; let i: u64 = 0u64; while i < iters { let .Some(b) = std.mem.replace(mut slots.items[slot_idx], .None) else { break }; let idx = i & 127u64; b.buf[idx] = b.buf[idx] * 0.5f32 + 0.25f32; acc = acc + b.buf[idx]; slots.items[slot_idx] = .Some(move b); i = i + 1u64 }; acc }\nfn main() -> u8 { let rows = MyVec<BufHolder> { items: std.mk_buf<BufHolder>() }; nested_row(mut rows, 0u64, 0u64, 0.5f32); let oh = OptHolder { active: .Some(BigBox { buf: [0.0f32; 128], gain: 0.5f32, ticks: 0u32 }), side: 0u32 }; let _ = mem_take_loop(mut oh, 1u64); let sl = MyVec<Opt<BigBox>> { items: std.mk_buf<Opt<BigBox>>() }; let _ = vec_elem_loop(mut sl, 0u64, 0u64); 0u8 }\n"
+        let (closed, _) = ed_k2_close_files([("std/rt.blood", rt_src), ("std/stub.blood", stub), ("src/diag.blood", src)], "t.main", target.clone())?
+        let dir = ed_scratch("v10-opt-e2e")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let cc_path = blood.drive_core.cc_program()
+        let cc = CcIdentity { version: "0", target: target.clone(), flags: [] }
+        let emitter = compiler.unit_emitter_id(compiler.DefHash { a: 781u64, b: 0u64, c: 0u64, d: 0u64 }, "")?
+        let (plan, inp, _, _) = emit_build_direct_input(closed.clone(), blood.drive_core.EmitPurpose.Release, cc_path, cc, "$dir/objs", emitter, 1u64, Option<str>.None)?
+        let rlp = emit_direct_plan_release_leaves(plan.clone(), mut inp)?
+        assert rlp.enum_takes_by_bucket.len() > 0u64
+        inp.leaf_plan = Option.Some(move rlp)
+        let ep = emit_direct_cold_shards(plan, mut inp, false)?
+        let all_ir: str = ""
+        for sh in ep.units { all_ir.push(sh.ir) }
+        assert all_ir.contains("cow_fv_enter_")
+        assert all_ir.contains("%ip_pay_0 = getelementptr inbounds i8, ptr %arg_0, i64 4")
+        assert all_ir.contains("%ip_opt_0 = getelementptr i8")
+    }
+}

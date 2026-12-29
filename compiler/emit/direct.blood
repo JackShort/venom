@@ -603,9 +603,12 @@ priv fn emit_fold_release_leaves_digest(spec_digest: blood.Hash, rlp: ReleaseLea
 priv fn emit_fold_release_fn_digest(spec_digest: blood.Hash, rlp: ReleaseLeafPlan, bucket: ShardBucket) -> blood.Hash {
     let base = emit_fold_release_leaves_digest(spec_digest, rlp, bucket)
     let with_facts = if rlp.buf_facts_global { emit_fold_release_buf_facts(base, rlp, bucket) } else { base }
-    if rlp.const_digests_by_bucket.get_view(bucket) is Option.Some(cs) && cs.len() > 0u64 {
+    let with_consts = if rlp.const_digests_by_bucket.get_view(bucket) is Option.Some(cs) && cs.len() > 0u64 {
         emit_shard_digest_with_consts(with_facts, cs)
     } else { with_facts }
+    if rlp.enum_takes_by_bucket.get_view(bucket) is Option.Some(ets) && ets.len() > 0u64 {
+        emit_shard_digest_with_enum_takes(with_consts, ets)
+    } else { with_consts }
 }
 
 /// `spec` folded with `bucket`'s release leaf digests, private symbols and (under closed-world

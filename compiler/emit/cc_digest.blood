@@ -965,6 +965,21 @@ priv fn emit_shard_digest_with_consts(spec_digest: blood.Hash, consts: Vec<(str,
     blood.digest("b2.shard.consts.v1", buf.view_of())
 }
 
+/// Fold proven cross-shard 1-arg enum-take `(UnitId, empty_variant)` facts referenced by one
+/// `FnShard` into `spec_digest`: editing any such callee's `Default`/`take` body invalidates only
+/// the shards whose callers depend on it.
+priv fn emit_shard_digest_with_enum_takes(spec_digest: blood.Hash, takes: Vec<(blood.link.UnitId, u32)>) -> blood.Hash {
+    let buf: Vec<u8> = Vec.with_capacity(40u64 + takes.len() * 20u64)
+    bind.Pack.pack(spec_digest, mut buf.items)
+    bind.Pack.pack(takes.len(), mut buf.items)
+    for pair in takes {
+        let (uid, ev) = pair
+        bind.Pack.pack(uid, mut buf.items)
+        bind.Pack.pack(ev, mut buf.items)
+    }
+    blood.digest("b2.shard.enum-takes.v1", buf.view_of())
+}
+
 /// Fold the small pure constants mirrored into one `FnShard` (`@qconst_val_*` symbols and their
 /// `const_input_key` digests) into its `spec_digest`.
 priv fn emit_shard_spec_with_consts(spec: ShardSpec, consts: Vec<(str, blood.Hash)>) -> ShardSpec {

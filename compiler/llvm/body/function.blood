@@ -218,7 +218,8 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     }
     run.state = fe
     let homes = home_function(m, mut e.memo, c, ops)
-    let slots = fn_allocas(mut e.out, run.state, m, mut e.memo, f, c.abi, ops, homes)?
+    let inplace_enums = plan_inplace_enums(c, m, mut e.memo, ops, mut homes, steps, fuel_on)
+    let slots = fn_allocas_with_inplace(mut e.out, run.state, m, mut e.memo, f, c.abi, ops, homes, mut inplace_enums)?
     run.state.frame = value_frame(f, slots, ops, c.strings)
     bind_static_scalars(mut run.state, c, m, e.memo, ops)
     let pre_cycles = std.mem.replace<Option<BlockCycles>>(mut run.precomputed_cycles, .None)
@@ -235,7 +236,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
             run.state.switch_inline_callees = move sw_callees
         }
     }
-    call_allocas(mut e, mut run, m)?
+    call_allocas_with_inplace(mut e, mut run, m, inplace_enums)?
     run.state.frame.homes = homes.regs
     run.state.cell_roots = homes.cell_roots
     step_entry(mut e.out, mut run.state, steps, ops)
@@ -279,7 +280,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         saves_heap: run.state.saves_heap,
         saves_copies: run.state.saves_copies,
         has_lifetimes: homes.lifetimes.len() != 0u64,
-        has_buf_pushes: homes.buf_pushes.len() != 0u64 || vec_lits.len() != 0u64,
+        has_buf_pushes: homes.buf_pushes.len() != 0u64 || vec_lits.len() != 0u64 || inplace_enums.len() != 0u64,
         has_divisions: !run.state.divisions.is_empty(),
     }
     let tre = plan_checked_add_tre(m, mut e.memo.abi, c, ops, run.state.frame, tre_gates)
@@ -347,6 +348,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         vec_lits,
         tri_preheaders: tri.preheaders,
         tri_insts: tri.insts,
+        inplace_enums,
     }
     head
 }
@@ -489,12 +491,13 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     let has_loop_pre = !loop_pre.idioms.is_empty() || !loop_pre.cow_hoists.is_empty()
     let has_tri = !run.flow.tri_preheaders.is_empty() || cow_hoists_has_fast_loop(run.flow.cow_hoists)
     let fuel_on = run.state.fuel.instruments_self() && !run.ctx.f.signal_safe
+    let has_inplace = !run.flow.inplace_enums.is_empty()
     let tre_gates = TreGates {
         steps: if fuel_on { StepCount.Shared } else { run.state.steps },
         saves_heap: run.state.saves_heap,
         saves_copies: run.state.saves_copies,
         has_lifetimes: run.flow.lifetimes.len() != 0u64,
-        has_buf_pushes: run.flow.buf_pushes.len() != 0u64 || run.flow.vec_lits.len() != 0u64,
+        has_buf_pushes: run.flow.buf_pushes.len() != 0u64 || run.flow.vec_lits.len() != 0u64 || has_inplace,
         has_divisions: run.state.divisions.len() != 0u64 || has_tri,
     }
     let tre = plan_checked_add_tre(m, mut e.memo.abi, run.ctx, run.ops, run.state.frame, tre_gates)
@@ -505,9 +508,9 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     let batch_steps = steps_on && run.state.monotonic_contracts
     let tail_fail = plan_tail_fail_calls(
         m, mut e.memo.abi, run.ctx, run.ops, ret, run.flow.buf_pushes, run.flow.vec_lits,
-        loop_pre, if tre.active || steps_on || has_tri || fuel_on { .Off } else { .Enabled },
+        loop_pre, if tre.active || steps_on || has_tri || fuel_on || has_inplace { .Off } else { .Enabled },
     )
-    let jt_gate = if tre.active || steps_on || batch_steps || tail_fail.active || has_tri || fuel_on {
+    let jt_gate = if tre.active || steps_on || batch_steps || tail_fail.active || has_tri || fuel_on || has_inplace {
         JtGate.Off
     } else {
         JtGate.Enabled
@@ -700,7 +703,15 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                     elem_owns: v_owns,
                 })
             }
-            if active_veclit is Option.Some(vl_now) {
+            let ip_act = if has_inplace { inplace_inst_action(run.flow.inplace_enums, next) } else { InplaceInstAction.Normal }
+            if !(ip_act is InplaceInstAction.Normal) {
+                match ip_act {
+                    InplaceInstAction.Skip => ()
+                    InplaceInstAction.EmitTakePtr { plan_idx } => emit_inplace_take_ptr(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.flow.inplace_enums[plan_idx])?
+                    InplaceInstAction.EmitTag { plan_idx } => emit_inplace_tag_load(mut e.out, mut run.state, m, mut e.memo, run.flow.inplace_enums[plan_idx])?
+                    InplaceInstAction.Normal => ()
+                }
+            } else if active_veclit is Option.Some(vl_now) {
                 let finished = emit_vec_lit_step(mut e, mut run, m, vl_now, next)?
                 if finished { active_veclit = Option.None }
             } else if active_push_inst == next {
@@ -732,7 +743,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                 if had_alias { run.state.active_alias_md = "" }
             }
             if run.ctx.ownership.blocks[b].insts[j].changes.len() > 0 { step_ownership(mut run.state.states, run.ctx.ownership.blocks[b].insts[j]) }
-            if run.ctx.ownership.blocks[b].insts[j].dead_uses.len() > 0 || run.state.moved.len() > 0 || run.ctx.ownership.blocks[b].insts[j].unused_def is Option.Some { post_kills(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.ownership.blocks[b].insts[j], run.ops[next])? }
+            if (ip_act is InplaceInstAction.Normal) && (run.ctx.ownership.blocks[b].insts[j].dead_uses.len() > 0 || run.state.moved.len() > 0 || run.ctx.ownership.blocks[b].insts[j].unused_def is Option.Some) { post_kills(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.ownership.blocks[b].insts[j], run.ops[next])? }
             if marker < run.flow.lifetimes.len() { push_lifetimes(mut e.out, run.state, run.flow.lifetimes, mut marker, next, .End)? }
             if run.state.cow_active.len() > 0u64 || cow_local_ok {
                 let step_local_ok = cow_local_ok && (active_veclit is Option.None)
@@ -766,7 +777,18 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         } else {
             TermTarget.Plain
         }
-        if jt.active && jt.edge_start[b] < jt.edge_end[b] {
+        let ip_emitted_term = if has_inplace {
+            let ip_tctx = TermEmitCtx {
+                c: run.ctx, m, prof: run.flow.prof.get(b), latch: run.flow.latch.get(b),
+                pred: "", targets, block: .Some(b),
+            }
+            emit_inplace_term(mut e.out, mut run.state, mut e.memo, ip_tctx, run.ctx.f.blocks[b].term, run.flow.inplace_enums, b)?
+        } else {
+            false
+        }
+        if ip_emitted_term {
+            ()
+        } else if jt.active && jt.edge_start[b] < jt.edge_end[b] {
             let term = jt_rewrite_term(jt, b, run.ctx.f.blocks[b].term)
             if term_branches_back(term, id) { run.state.looped = true }
             let tctx = TermEmitCtx {

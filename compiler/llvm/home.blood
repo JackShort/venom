@@ -63,6 +63,10 @@ pub enum SlotHome {
     BorrowPtr
     /// Backed directly by an immutable baked constant global (`plan_staged_consts`): no entry `alloca`.
     Staged
+    /// In-place 2-variant enum payload bound directly to an entry-block GEP inside the target place (`plan_inplace_enums`).
+    InplacePtr { plan_idx: u64 }
+    /// In-place 2-variant enum payload bound dynamically at `bb_take` (`plan_inplace_enums`).
+    InplaceDyn { plan_idx: u64 }
     /// Never referenced by any op, ownership op, entry state, ownership change, parameter, or home: no entry `alloca`.
     Dead
 }

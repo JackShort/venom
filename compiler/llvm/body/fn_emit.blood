@@ -587,6 +587,11 @@ priv fn fn_check_type_layout(m: BirModule, mut memo: AbiMemo, mut seen: Set<u32>
 }
 
 pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ops: Vec<BirOp>, homes: FrameHomes) -> Vec<SlotStorage> fails { BodyGap } {
+    let empty_inplace: Vec<InplaceEnumPlan> = []
+    fn_allocas_with_inplace(mut out, fe, m, mut memo, f, abi, ops, homes, mut empty_inplace)?
+}
+
+pub fn fn_allocas_with_inplace(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ops: Vec<BirOp>, homes: FrameHomes, mut inplace_enums: Vec<InplaceEnumPlan>) -> Vec<SlotStorage> fails { BodyGap } {
     if !params_in_slot_order(f) { fail BodyGap { reason: "parameter slots are not in parameter order" } }
     let checked_tys: Set<u32> = Set.new()
     fn_check_type_layout(m, mut memo.abi, mut checked_tys, f.return_type, "return type")?
@@ -647,7 +652,7 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
                 fn_frame_charge(mut frame_bytes, mut frame_align, pal, pal, "slot $id")?
                 out.push("  "); out.push(cell); out.push(" = alloca ptr, align "); out.push_u64(pal); push_inst_end(mut out, fe)
                 slots[idu] = SlotStorage.IndirectPtr { cell }
-            } else if homes.slots[idu] is SlotHome.Staged {
+            } else if homes.slots[idu] is SlotHome.Staged || homes.slots[idu] is SlotHome.InplacePtr || homes.slots[idu] is SlotHome.InplaceDyn {
                 slots[idu] = SlotStorage.Ptr { name: "" }
             } else if homes.slots[idu] is .Dead {
                 if own { fail BodyGap { reason: "parameter slot $id cannot be dead" } }
@@ -666,6 +671,9 @@ pub fn fn_allocas(mut out: str, fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
             }
         }
         if own || by_ref { p = p + 1 }
+    }
+    if inplace_enums.len() > 0u64 {
+        bind_inplace_enum_slots(mut out, fe, mut slots, mut inplace_enums)?
     }
     if abi.ret is RetAbi.Coerced {
         let rsa: TypeLayout = type_size_align(m, mut memo.abi, f.return_type)

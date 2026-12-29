@@ -868,9 +868,137 @@ priv fn emit_direct_plan_release_consts_w(
     (pool, idxs_by_bucket, digests_by_bucket)
 }
 
+priv const ENUM_TAKE_SCAN_MAX_BODY: u64 = 4096u64
+priv const ENUM_TAKE_SCAN_MAX_REFS: u64 = 32u64
+
+/// Proven closed-program 1-arg enum-take `(UnitId -> empty_variant)` summary built from tiny
+/// 1-block BIR bodies (`mem_replace`, `Default.default`, `std.mem.take`, `std.Option.take`, and
+/// user helpers). Zero name matching; every fact is structurally proved from BIR.
+priv fn emit_direct_prove_enum_takes(
+    ids: [blood.link.UnitId],
+    decs: [blood.link.DecodedClosed],
+) -> Map<blood.link.UnitId, u32> {
+    let replace_ids = Set.new<blood.link.UnitId>()
+    let unit_ctor_ids = Map.new<blood.link.UnitId, u32>()
+    let out = Map.new<blood.link.UnitId, u32>()
+    let n = ids.len()
+    if n == 0u64 { return out }
+    // Pass 1: direct `mem_replace` bodies and 0-arg unit-variant enum constructors.
+    for i in 0u64..n {
+        let dec = decs[i]
+        if dec.function.blocks.len() != 1u64 { continue }
+        if compiler.body_is_mem_replace_direct(dec.function, dec.types) {
+            replace_ids.insert(ids[i]); ()
+        }
+        if compiler.body_unit_enum_ctor(dec.function, dec.types) is Option.Some(ev) {
+            unit_ctor_ids.insert(ids[i], ev)
+        }
+    }
+    // Pass 2: 1-hop `mem_replace` wrappers (e.g. `std.mem.replace -> std.rt.mem_replace`).
+    if replace_ids.len() > 0u64 {
+        for i in 0u64..n {
+            if replace_ids.contains(ids[i]) { continue }
+            let dec = decs[i]
+            if dec.function.blocks.len() != 1u64 || dec.function.params.len() != 2u64 { continue }
+            let local_rep = Set.new<u32>()
+            for ri in 0u64..dec.refs.len() {
+                if dec.refs[ri] is Option.Some(blood.link.DefRef.Unit { id: cid }) && replace_ids.contains(cid) {
+                    local_rep.insert(ri.to_u32()); ()
+                }
+            }
+            if local_rep.len() > 0u64 && compiler.body_is_mem_replace_wrapper(dec.function, dec.types, local_rep) {
+                replace_ids.insert(ids[i]); ()
+            }
+        }
+    }
+    // Pass 3: 1-arg `enum_take(mut place: E) -> E` bodies replacing `place` with unit variant `ev`.
+    for i in 0u64..n {
+        let dec = decs[i]
+        if dec.function.blocks.len() != 1u64 || dec.function.params.len() != 1u64 { continue }
+        let local_ctors = Map.new<u32, u32>()
+        let local_rep = Set.new<u32>()
+        for ri in 0u64..dec.refs.len() {
+            if dec.refs[ri] is Option.Some(blood.link.DefRef.Unit { id: cid }) {
+                if unit_ctor_ids.get_cloned(cid) is Option.Some(ev) { local_ctors.insert(ri.to_u32(), ev) }
+                if replace_ids.contains(cid) { local_rep.insert(ri.to_u32()); () }
+            }
+        }
+        if compiler.body_enum_take_empty(dec.function, dec.types, local_ctors, local_rep) is Option.Some(ev) {
+            out.insert(ids[i], ev)
+        }
+    }
+    out
+}
+
+priv fn emit_direct_plan_enum_takes(
+    fn_buckets: Vec<ShardBucket>,
+    bucket_units: Map<ShardBucket, Vec<u64>>,
+    all: [DirectFnUnit],
+    foreign: [DirectFnUnit],
+    leaf_idxs_by_bucket: Map<ShardBucket, Vec<u32>>,
+    leaf_pool: Vec<DirectFnUnit>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+) -> Map<ShardBucket, Vec<(blood.link.UnitId, u32)>> {
+    let by_bucket = Map.new<ShardBucket, Vec<(blood.link.UnitId, u32)>>()
+    let cand_ids: Vec<blood.link.UnitId> = []
+    let cand_decs: Vec<blood.link.DecodedClosed> = []
+    let seen = Set.new<blood.link.UnitId>()
+    for u in all {
+        if u.unit.body.len() == 0u64 || u.unit.body.len() > ENUM_TAKE_SCAN_MAX_BODY || u.refs.len() > ENUM_TAKE_SCAN_MAX_REFS {
+            continue
+        }
+        if !seen.insert(u.id) { continue }
+        if (try emit_decode_fn_unit(u.content, u.unit, u.unit_refs, u.refs.clone(), rt_by_name)).ok() is Option.Some(dec) {
+            cand_ids.push(u.id)
+            cand_decs.push(move dec)
+        }
+    }
+    for u in foreign {
+        if u.unit.body.len() == 0u64 || u.unit.body.len() > ENUM_TAKE_SCAN_MAX_BODY || u.refs.len() > ENUM_TAKE_SCAN_MAX_REFS {
+            continue
+        }
+        if !seen.insert(u.id) { continue }
+        if (try emit_decode_fn_unit(u.content, u.unit, u.unit_refs, u.refs.clone(), rt_by_name)).ok() is Option.Some(dec) {
+            cand_ids.push(u.id)
+            cand_decs.push(move dec)
+        }
+    }
+    let proved = emit_direct_prove_enum_takes(cand_ids.view_of(), cand_decs.view_of())
+    if proved.len() == 0u64 { return by_bucket }
+    for b in fn_buckets {
+        let rows: Vec<(blood.link.UnitId, u32)> = []
+        let bseen = Set.new<blood.link.UnitId>()
+        if bucket_units.get_view(b) is Option.Some(list) {
+            for idx in list {
+                for r in all[idx].refs {
+                    if r is Option.Some(blood.link.DefRef.Unit { id: cid }) && proved.get_cloned(cid) is Option.Some(ev) && bseen.insert(cid) {
+                        rows.push((cid, ev))
+                    }
+                }
+            }
+        }
+        if leaf_idxs_by_bucket.get_view(b) is Option.Some(lidxs) {
+            for li in lidxs {
+                for r in leaf_pool[li.to_u64()].refs {
+                    if r is Option.Some(blood.link.DefRef.Unit { id: cid }) && proved.get_cloned(cid) is Option.Some(ev) && bseen.insert(cid) {
+                        rows.push((cid, ev))
+                    }
+                }
+            }
+        }
+        if rows.len() > 0u64 {
+            if rows.len() > 1u64 {
+                rows.sort_unstable_by(|x: (blood.link.UnitId, u32), y: (blood.link.UnitId, u32)| -> std.Ordering { emit_unit_id_cmp(x.0, y.0) })
+            }
+            by_bucket.insert(b, rows)
+        }
+    }
+    by_bucket
+}
+
 priv fn emit_direct_plan_release_leaves_finish(inp: DirectEmitInput, all: [DirectFnUnit], move prep: ReleaseLeafPrep, move gbf_opt: Option<GlobalBufFacts>) -> ReleaseLeafPlan {
     let ReleaseLeafPrep {
-        bucket_units, fn_buckets, leaf_pool, leaf_idxs_by_bucket, digests_by_bucket, private_by_bucket, ..
+        bucket_units, fn_buckets, leaf_pool, leaf_idxs_by_bucket, digests_by_bucket, private_by_bucket, rt_by_name, ..
     } = move prep
     let buf_facts_global = false
     let buf_clean_by_bucket = Map.new<ShardBucket, Vec<(blood.link.UnitId, u64)>>()
@@ -910,10 +1038,14 @@ priv fn emit_direct_plan_release_leaves_finish(inp: DirectEmitInput, all: [Direc
     let (const_pool, const_idxs_by_bucket, const_digests_by_bucket) = emit_direct_plan_release_consts_w(
         fn_buckets, bucket_units, all, leaf_idxs_by_bucket, leaf_pool, inp.pending, inp.workers,
     )
+    let enum_takes_by_bucket = emit_direct_plan_enum_takes(
+        fn_buckets, bucket_units, all, inp.foreign_leaf_units.view_of(), leaf_idxs_by_bucket, leaf_pool, rt_by_name,
+    )
     ReleaseLeafPlan {
         leaf_pool, leaf_idxs_by_bucket, digests_by_bucket, private_by_bucket,
         buf_facts_global, buf_clean_by_bucket, buf_ns_by_bucket,
         const_pool, const_idxs_by_bucket, const_digests_by_bucket,
+        enum_takes_by_bucket,
         recipe: LeafRecipe { shards },
     }
 }

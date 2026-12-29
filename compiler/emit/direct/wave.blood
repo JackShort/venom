@@ -447,6 +447,7 @@ priv fn emit_direct_wave_spec_bucket(
     let raw_idxs: Vec<u64> = Vec.with_capacity(n_leaves)
     let private_units: Vec<blood.link.UnitId> = []
     let const_mirrors: Vec<MirroredConst> = []
+    let ext_enum_takes: Vec<(blood.link.UnitId, u32)> = []
     let buf_facts_global = false
     if release_leaves is Option.Some(rlp) {
         if rlp.leaf_idxs_by_bucket.get_view(bucket) is Option.Some(idxs) {
@@ -463,6 +464,7 @@ priv fn emit_direct_wave_spec_bucket(
             if rlp.buf_clean_by_bucket.lookup(bucket) is Option.Some(rows) { ext_clean = rows }
             if rlp.buf_ns_by_bucket.lookup(bucket) is Option.Some(rows) { ext_never_static = rows }
         }
+        if rlp.enum_takes_by_bucket.lookup(bucket) is Option.Some(rows) { ext_enum_takes = rows }
         let c_folded: u64 = if rlp.const_digests_by_bucket.get_view(bucket) is .Some(value) { value.len() } else { 0u64 }
         match rlp.const_idxs_by_bucket.get_view(bucket) {
             .Some(cidxs) => {
@@ -490,7 +492,7 @@ priv fn emit_direct_wave_spec_bucket(
         bucket, spec_digest: spec.spec_digest, units, leaf_units: [], leaf_idxs: [], private_units,
         locate, sanitizer, fp_strict, fuel, hot_swap, optimized: !(eff_opt_mode is .Unoptimized),
         clmul_mode: if eff_opt_mode is .Speed { .Enabled } else { .Disabled },
-        buf_facts_global, ext_clean, ext_never_static, const_mirrors,
+        buf_facts_global, ext_clean, ext_never_static, const_mirrors, ext_enum_takes,
     }
     emit_direct_run_bucket_core(ctx, move job, mut skip_leaf_ids, leaves.pool, raw_idxs, move decs)?
 }

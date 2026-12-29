@@ -258,6 +258,11 @@ priv fn alloc_call_arg_stage(mut e: Emit, run: FnEmit, c: FnCtx, m: BirModule, m
 }
 
 pub fn call_allocas(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap } {
+    let empty_inplace: Vec<InplaceEnumPlan> = []
+    call_allocas_with_inplace(mut e, mut run, m, empty_inplace)?
+}
+
+pub fn call_allocas_with_inplace(mut e: Emit, mut run: FnEmit, m: BirModule, inplace_enums: Vec<InplaceEnumPlan>) fails { BodyGap } {
     let c = run.ctx
     let ops = run.ops
     let next: u64 = 0
@@ -267,6 +272,9 @@ pub fn call_allocas(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap 
         for j in 0..ni {
             let at = next
             next = next + 1
+            if inplace_enums.len() > 0u64 {
+                if !(inplace_inst_action(inplace_enums, at) is InplaceInstAction.Normal) { continue }
+            }
             match ops[at] {
                 BirOp.Call { callee, args, .. } => {
                     let slots = CallSlots { block: bid, inst: j, next: 0 }

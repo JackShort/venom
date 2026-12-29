@@ -270,6 +270,7 @@ priv fn dwarf_variables(mut e: Emit, m: BirModule, c: FnCtx, slots: Vec<SlotStor
     let shared = Vec.filled(f.slots.len(), false)
     for i in 0..homes.len() {
         if homes[i] is .Join { root } { shared[i] = true; shared[root.to_u64()] = true }
+        else if homes[i] is .InplaceDyn { .. } { shared[i] = true }
     }
     for i in 0..f.params.len() { args[f.params[i].slot.to_u64()] = i + 1 }
     for b in 0..f.blocks.len() {
