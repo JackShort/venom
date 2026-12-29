@@ -731,7 +731,7 @@ fn bad(s: S) { (s.b)() }
     }
     assert named_ok
 
-    // Non-parameter TyNode.Closure stays Unsupported(Feature.Closure).
+    // A local of a closure type is the `let` of a closure literal: it is called by its name.
     let env = fx_env([.CallClosure { closure: "v0", args: [] }], fx_sig([], .Test { params: [] }))
     let st = fx_state(env)
     let unit = ty(mut st, .Unit, .Whole)?
@@ -742,11 +742,8 @@ fn bad(s: S) { (s.b)() }
         scope: [Binding { name: "v0", local: loc }],
         ctx: ordinary(.None, .Whole),
     }
-    let closure_unsup = try { let _ = expr(env, mut st, req)?; false } catch {
-        blood.Unsupported { feature, .. } => feature is .Closure
-        blood.Rejected => false
-    }
-    assert closure_unsup
+    let _ = expr(env, mut st, req)?
+    assert st.b.g.ops.rows.any(|op| op is .Call { callee: .Local { local }, .. } && local == loc)
 }
 
 test "stored fn: field calls preserve failure handling through sealing" {
@@ -853,7 +850,10 @@ test "stored fn: rejects captures, unannotated bindings, restricted items, and c
     assert ve_status("namespace sf; fn entry(n: u64) -> u64 { let f: fn(u64) -> u64 = |x| x + n; f(2u64) }").starts_with("unsup:closure")
     assert ve_status("namespace sf; fn add1(x: u64) -> u64 { x + 1u64 } fn entry() -> u64 { let f: fn(u64) -> u64 = add1; let g: fn(u64) -> u64 = |x| f(x); g(2u64) }").starts_with("unsup:closure")
     assert ve_status("namespace sf; fn add1(x: u64) -> u64 { x + 1u64 } fn entry() -> u64 { let f = add1; f(2u64) }").starts_with("unsup:closure")
-    assert ve_status("namespace sf; fn entry() -> u64 { let f = |x: u64| -> u64 { x }; f(2u64) }").starts_with("unsup:closure")
+    // A closure literal needs no annotation where it is only called; it is no `fn` value for that.
+    assert ve_k2_status("namespace sf; fn entry() -> u64 { let f = |x: u64| -> u64 { x }; f(2u64) }", "sf.entry") == "ok:2"
+    assert ve_status("namespace sf; fn entry() -> u64 { let f = |x: u64| -> u64 { x }; let g: fn(u64) -> u64 = f; g(2u64) }").starts_with("rej:second_class_closure")
+    assert ve_status("namespace sf; struct Hold { f: fn(u64) -> u64 } fn entry() -> Hold { let f = |x: u64| -> u64 { x }; Hold { f } }").starts_with("rej:second_class_closure")
     assert sf_k2_code(std_extra, "namespace sf; fn entry() -> u64 { let f: fn(fn() -> ()) -> u64 = std.tasks.fiber_spawn; f(|| ()) }", "sf.entry") == "rej:second_class_closure"
     assert sf_k2_code(std_extra, "namespace sf; fn entry() -> u64 { let f: fn(str) -> u64 = std.ffi.cstr_static; f(\"hi\") }", "sf.entry") == "rej:second_class_closure"
     assert ve_status("namespace sf; fn id<T>(x: T) -> T { x } fn entry() -> u64 { let f: fn(u64) -> u64 = id; f(2u64) }").starts_with("unsup:closure")

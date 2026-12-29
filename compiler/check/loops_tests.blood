@@ -413,12 +413,12 @@ pub fn run_inline(f: () -> u64) -> u64 { f() }
         let _ = seal_check_last("${prelude}${body}\n")?
     }
     // `check_scoped_expr` also restores `s.returns` on both `Rejected` and `Unsupported` exits.
-    let fail_cases: Vec<(str, str)> = [
-        ("namespace w;\nfn f() -> u64 { if true { return 1u64 }; 1u64 + \"x\" }", "rejected"),
-        ("namespace w;\nfn f() -> u64 { if true { return 1u64 }; let g = || 1u64; 0u64 }", "unsupported"),
+    let fail_cases: Vec<(str, Vec<u32>, str)> = [
+        ("namespace w;\nfn f() -> u64 { if true { return 1u64 }; 1u64 + \"x\" }", [0u32], "rejected"),
+        ("namespace w;\nfn one() -> u64 { 1u64 }\nfn f() -> u64 { if true { return 1u64 }; let g = one; 0u64 }", [0u32, 1u32], "unsupported"),
     ]
-    for (src, want_kind) in fail_cases {
-        let (d, sigs) = wf_source(src, [0u32])?
+    for (src, order, want_kind) in fail_cases {
+        let (d, sigs) = wf_source(src, order)?
         let (env, s, r) = defer_flow_state(d, sigs)?
         s.returns = 3
         let outer = dot_flow(s)
