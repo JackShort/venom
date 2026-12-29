@@ -798,15 +798,20 @@ priv fn vb_join_preds(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
     let nw = pool.sc.join_wslots.len()
     if nw == 0 {
         let has_sc = true
+        let has_all_dm = true
         for k: u64 in 0..n {
             let pk = preds[k]
-            if pk >= pred_envs.len() { has_sc = false; break }
+            if pk >= pred_envs.len() { has_sc = false; has_all_dm = false; break }
             match pred_envs[pk] {
-                .Some(pe) => if pe.scaled_edges.len() == 0 { has_sc = false; break }
-                .None => { has_sc = false; break }
+                .Some(pe) => {
+                    if pe.scaled_edges.len() == 0 { has_sc = false }
+                    if pe.div_mul_ub.len() == 0 { has_all_dm = false }
+                    if !has_sc && !has_all_dm { break }
+                }
+                .None => { has_sc = false; has_all_dm = false; break }
             }
         }
-        if !has_sc { return () }
+        if !has_sc && !has_all_dm { return () }
     }
     vb_sync_ranges(pool, mut j_env)
     let all_v = std.mem.replace<buf<bool>>(mut pool.join_all_v, std.buf.new<bool>())
@@ -817,9 +822,11 @@ priv fn vb_join_preds(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
     let has_any_sr = false
     let has_any_arm_edge = false
     let has_any_scaled = true
+    let has_any_dm = false
     for k: u64 in 0..n {
         let .Some(pe) = pred_envs[preds[k]] else { pool.join_all_v = move all_v; return () }
         let layout_opt = pred_snap_slot_layout(pe, join_bb, wl_len)
+        if pe.div_mul_ub.len() > 0 { has_any_dm = true }
         if nw > 0 {
             if pe.slot_bool.len() > 0 && layout_opt is .Some(_) { any_bool = true }
             if !has_any_sr && base_sr_len < MAX_SUBREL_SCAN
@@ -862,7 +869,7 @@ priv fn vb_join_preds(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
     if !any_v && has_any_scaled && !vb_scaled_has_cand(n, preds, pred_envs, max_val, j_env.facts.spans.len(), j_env.facts.scaled_edges, false, 0u32, 0u32, pool.sc.join_anc_stamp) {
         has_any_scaled = false
     }
-    if !any_v && !any_bool && !has_any_sr && !has_any_scaled { pool.join_all_v = move all_v; return () }
+    if !any_v && !any_bool && !has_any_sr && !has_any_scaled && !has_any_dm { pool.join_all_v = move all_v; return () }
     let anc_mark = if any_v || has_any_scaled {
         let am = pool.sc.join_anc_stamp.alloc(max_val, 2, DENSE_DIFF_LIMIT)
         let field_work: Vec<u32> = []
@@ -1138,9 +1145,26 @@ priv fn vb_join_preds(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
             }
         }
     }
+    if has_any_dm && pred_envs[preds[0]] is .Some(p0) && p0.div_mul_ub.len() > 0 {
+        let span_len = j_env.facts.spans.len()
+        let p0_end = if p0.div_mul_ub.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { p0.div_mul_ub.len() }
+        for di: u64 in 0..p0_end {
+            if j_env.div_mul_ub.len() >= MAX_MUL_RELS { break }
+            let dm = p0.div_mul_ub[di]
+            let (ub, _, a, b) = dm
+            if ub.root.to_u64() >= span_len || a.root.to_u64() >= span_len || b.root.to_u64() >= span_len { continue }
+            if vb_div_mul_ub_contains(j_env.div_mul_ub, dm) { continue }
+            let shared = for k: u64 in 1..n {
+                let .Some(pk) = pred_envs[preds[k]] else { break false }
+                if !vb_div_mul_ub_contains(pk.div_mul_ub, dm) { break false }
+            } else { true }
+            if shared { j_env.div_mul_ub.push(dm) }
+        }
+    }
     let arm_sr: Vec<Option<u32>> = []
     let want_sr = has_any_sr && j_env.facts.sub_rels.len() < MAX_SUBREL_SCAN
-    if any_bool && (want_sr || has_any_arm_edge) {
+    let want_dm = has_any_dm && j_env.div_mul_ub.len() < MAX_MUL_RELS
+    if any_bool && (want_sr || has_any_arm_edge || want_dm) {
         let span_len = j_env.facts.spans.len()
         let need: Vec<bool> = []
         for wi: u64 in 0..nw {
@@ -1180,7 +1204,16 @@ priv fn vb_join_preds(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
                 let gk = if k < eguards.len() { eguards[k] } else { Option<u32>.None }
                 vb_arm_edges_bool(mut pool.bools, gk, j_env.facts.edges, j_env.facts.scaled_edges, base_ne, join_bb, span_len, pk)
             } else { Option.None }
-            let st: Option<u32> = match (st_sr, st_ed) {
+            let st_dm: Option<u32> = if want_dm && pk.div_mul_ub.len() > 0 {
+                vb_div_mul_ub_bool(mut pool.bools, j_env.div_mul_ub, span_len, pk.div_mul_ub)
+            } else { Option.None }
+            let st0: Option<u32> = match (st_sr, st_ed) {
+                (.Some(a), .Some(b)) => Option.Some { value: BoolArena.push(mut pool.bools, BoolNode.WithSub { inner: a, rels: b, on_sense: true }) }
+                (.Some(a), .None) => Option.Some { value: a }
+                (.None, .Some(b)) => Option.Some { value: b }
+                (.None, .None) => Option.None
+            }
+            let st: Option<u32> = match (st0, st_dm) {
                 (.Some(a), .Some(b)) => Option.Some { value: BoolArena.push(mut pool.bools, BoolNode.WithSub { inner: a, rels: b, on_sense: true }) }
                 (.Some(a), .None) => Option.Some { value: a }
                 (.None, .Some(b)) => Option.Some { value: b }

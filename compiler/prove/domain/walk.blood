@@ -551,10 +551,121 @@ priv fn vb_commit(mut env: BirEnv, m: BirMark) {
     }
 }
 
+priv fn vb_snap_div_mul_ub(env: BirEnv) -> Vec<(Aff, u8, Aff, Aff)> {
+    let nd = env.div_mul_ub.len()
+    let nm = env.mul_of.len()
+    if nd == 0 && nm == 0 { return [] }
+    let cap = if nd + nm > MAX_MUL_RELS { MAX_MUL_RELS } else { nd + nm }
+    let out: Vec<(Aff, u8, Aff, Aff)> = Vec.with_capacity(cap)
+    for i: u64 in 0..nd {
+        if out.len() >= MAX_MUL_RELS { break }
+        out.push(env.div_mul_ub[i])
+    }
+    for i: u64 in 0..nm {
+        if out.len() >= MAX_MUL_RELS { break }
+        let (p, bits, f0, f1) = env.mul_of[i]
+        let item = (Aff { root: p, offset: 0, scale: 1 }, bits, f0, f1)
+        if !vb_div_mul_ub_contains(out, item) { out.push(item) }
+    }
+    move out
+}
+
+priv fn vb_push_div_mul_ub(mut env: BirEnv, ub: Aff, bits: u8, a: Aff, b: Aff) {
+    if env.div_mul_ub.len() >= MAX_MUL_RELS || a.scale < 1 || b.scale < 1 { return }
+    let item = (ub, bits, a, b)
+    if !vb_div_mul_ub_contains(env.div_mul_ub, item) {
+        env.div_mul_ub.push(item)
+    }
+}
+
+priv fn vb_derive_div_mul_from_le(mut env: BirEnv, lo_a: Aff, hi_a: Aff) {
+    let nd0 = if env.div_mul_ub.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { env.div_mul_ub.len() }
+    if nd0 > 0 && lo_a.scale >= 1 {
+        for i: u64 in 0..nd0 {
+            if env.div_mul_ub.len() >= MAX_MUL_RELS { break }
+            let (ub, bits, f0, f1) = env.div_mul_ub[i]
+            if vb_u_span_bits(env.facts, lo_a, bits) is Option.None { continue }
+            if vb_aff_eq(hi_a, f0) && vb_u_span_bits(env.facts, f1, bits) is Option.Some {
+                vb_push_div_mul_ub(mut env, ub, bits, lo_a, f1)
+            } else if vb_aff_eq(hi_a, f1) && vb_u_span_bits(env.facts, f0, bits) is Option.Some {
+                vb_push_div_mul_ub(mut env, ub, bits, f0, lo_a)
+            } else if vb_aff_eq(lo_a, ub) && hi_a.scale == 1 && hi_a.offset == 0 && vb_u_span_bits(env.facts, hi_a, bits) is Option.Some {
+                vb_push_div_mul_ub(mut env, hi_a, bits, f0, f1)
+            }
+        }
+    }
+    let nm0 = if env.mul_of.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { env.mul_of.len() }
+    if nm0 > 0 && lo_a.scale == 1 && lo_a.offset == 0 && hi_a.scale == 1 && hi_a.offset == 0 {
+        for i: u64 in 0..nm0 {
+            if env.div_mul_ub.len() >= MAX_MUL_RELS { break }
+            let (p, bits, f0, f1) = env.mul_of[i]
+            if lo_a.root == p && vb_u_span_bits(env.facts, hi_a, bits) is Option.Some {
+                vb_push_div_mul_ub(mut env, hi_a, bits, f0, f1)
+            }
+        }
+    }
+}
+
+priv fn vb_edge_guard_div_mul(mut env: BirEnv, arena: BoolArena, gid: u32) {
+    let nn = arena.nodes.len()
+    if gid.to_u64() >= nn { return }
+    let has_mul = env.div_mul_ub.len() > 0 || env.mul_of.len() > 0
+    if !has_mul {
+        match arena.nodes.items.get(gid.to_u64()) {
+            BoolNode.Unknown | BoolNode.Const { .. } | BoolNode.Cmp { .. } | BoolNode.SubRel { .. } => return
+            _ => ()
+        }
+    }
+    let slen = env.facts.spans.len()
+    let stk: Vec<(u32, bool, u32)> = [(gid, true, 0u32)]
+    let steps: u64 = 0u64
+    while stk.len() > 0 && steps < MAX_BOOL_STEPS {
+        let top = stk.len() - 1
+        let (cur, s, d) = stk[top]; stk.truncate(top)
+        steps += 1
+        if d > MAX_BOOL_DEPTH || cur.to_u64() >= nn { continue }
+        match arena.nodes.items.get(cur.to_u64()) {
+            BoolNode.DivMulUb { ub_root, bits, a, b } => {
+                if s && ub_root.to_u64() < slen && a.root.to_u64() < slen && b.root.to_u64() < slen && a.scale >= 1 && b.scale >= 1 {
+                    let ub = Aff { root: ub_root, offset: 0, scale: 1 }
+                    if vb_u_span_bits(env.facts, ub, bits) is Option.Some
+                        && vb_u_span_bits(env.facts, a, bits) is Option.Some
+                        && vb_u_span_bits(env.facts, b, bits) is Option.Some {
+                        vb_push_div_mul_ub(mut env, ub, bits, a, b)
+                    }
+                }
+            }
+            BoolNode.Cmp { cmp } => {
+                if env.div_mul_ub.len() > 0 || env.mul_of.len() > 0 {
+                    let eff = if s { cmp.op } else { cmp_flip(cmp.op) }
+                    match eff {
+                        CmpOp.Lt | CmpOp.Le => vb_derive_div_mul_from_le(mut env, cmp.lhs, cmp.rhs)
+                        CmpOp.Gt | CmpOp.Ge => vb_derive_div_mul_from_le(mut env, cmp.rhs, cmp.lhs)
+                        CmpOp.Eq => {
+                            vb_derive_div_mul_from_le(mut env, cmp.lhs, cmp.rhs)
+                            vb_derive_div_mul_from_le(mut env, cmp.rhs, cmp.lhs)
+                        }
+                        CmpOp.Ne => ()
+                    }
+                }
+            }
+            BoolNode.WithSub { inner, rels, on_sense } => {
+                stk.push((inner, s, d))
+                if s == on_sense { stk.push((rels, true, d)) }
+            }
+            BoolNode.Not { inner } => stk.push((inner, !s, d + 1))
+            BoolNode.And { a, b } => if s { stk.push((b, true, d + 1)); stk.push((a, true, d + 1)) }
+            BoolNode.Or { a, b } => if !s { stk.push((b, false, d + 1)); stk.push((a, false, d + 1)) }
+            BoolNode.Both { on_true, on_false } => stk.push((if s { on_true } else { on_false }, s, d + 1))
+            BoolNode.Unknown | BoolNode.Const { .. } | BoolNode.SubRel { .. } => ()
+        }
+    }
+}
+
 priv fn vb_edge_guard(mut env: BirEnv, mut pool: BirPool, gid: u32) -> bool {
     let mark = vb_mark(mut env)
     if facts_apply_bool_with(mut env.facts, pool.bools, gid, true, 0, mut pool.sc) || (env.nz_bounds.len() > 0 && vb_discharge_nz(mut env.facts, env.nz_bounds, mut pool.sc)) { vb_rewind(mut env, mark); true }
-    else { vb_commit(mut env, mark); false }
+    else { vb_edge_guard_div_mul(mut env, pool.bools, gid); vb_commit(mut env, mark); false }
 }
 
 priv fn vb_clone_sub_rels(rels: Vec<SubRel>, from: u64) -> Vec<SubRel> {
@@ -841,9 +952,11 @@ priv fn vb_walk_block_body(
                 } else {
                     []
                 }
+                let dm_ub = vb_snap_div_mul_ub(env)
                 PredSnap {
                     span_len: env.facts.spans.len(),
                     scaled_edges: scaled,
+                    div_mul_ub: dm_ub,
                     slot_val: sv,
                     slot_bool: sb,
                     field_epoch: env.field_epoch,
@@ -854,6 +967,7 @@ priv fn vb_walk_block_body(
             _ => PredSnap {
                 span_len: env.facts.spans.len(),
                 scaled_edges: env.facts.scaled_edges.clone(),
+                div_mul_ub: vb_snap_div_mul_ub(env),
                 slot_val: env.slot_val.clone(),
                 slot_bool: env.slot_bool.clone(),
                 field_epoch: env.field_epoch,

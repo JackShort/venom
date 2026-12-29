@@ -189,6 +189,7 @@ pub fn facts_apply_bool_with(mut f: FlowFacts, arena: BoolArena, bid: u32, sense
             BoolNode.Const { value } => return value != f_s
             BoolNode.Cmp { cmp } => return FlowFacts.apply_guard_with(mut f, cmp, f_s, mut sc)
             BoolNode.SubRel { sr } => return f_s && facts_try_add_sub_rel(mut f, sr) && FlowFacts.propagate_edges_with(mut f, mut sc)
+            BoolNode.DivMulUb { .. } => return false
             BoolNode.WithSub { .. } => break ()
             BoolNode.Not { inner } => { f_cur = inner; f_s = !f_s; f_d = f_d + 1; continue }
             BoolNode.Both { on_true, on_false } => { f_cur = if f_s { on_true } else { on_false }; f_d = f_d + 1; continue }
@@ -222,6 +223,7 @@ pub fn facts_apply_bool_with(mut f: FlowFacts, arena: BoolArena, bid: u32, sense
                 pending_prop = true
             }
             BoolNode.SubRel { sr } => if s && facts_try_add_sub_rel(mut f, sr) { pending_prop = true }
+            BoolNode.DivMulUb { .. } => ()
             BoolNode.WithSub { inner, rels, on_sense } => {
                 if s == on_sense { sc.bool_stack.push((rels, true, d)) }
                 sc.bool_stack.push((inner, s, d))

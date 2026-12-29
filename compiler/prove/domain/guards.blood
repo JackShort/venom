@@ -100,6 +100,39 @@ priv fn vb_sub_rels_bool(mut arena: BoolArena, existing: Vec<SubRel>, span_len: 
     vb_and_tree(mut arena, mut ids)
 }
 
+priv fn vb_div_mul_ub_eq(x: (Aff, u8, Aff, Aff), y: (Aff, u8, Aff, Aff)) -> bool {
+    x.1 == y.1 && vb_aff_eq(x.0, y.0)
+        && ((vb_aff_eq(x.2, y.2) && vb_aff_eq(x.3, y.3))
+            || (vb_aff_eq(x.2, y.3) && vb_aff_eq(x.3, y.2)))
+}
+
+priv fn vb_div_mul_ub_contains(list: Vec<(Aff, u8, Aff, Aff)>, item: (Aff, u8, Aff, Aff)) -> bool {
+    let end = if list.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { list.len() }
+    for i: u64 in 0..end {
+        if vb_div_mul_ub_eq(list[i], item) { return true }
+    }
+    false
+}
+
+/// Encode distinct valid `div_mul_ub` entries (`a * b <= ub_root`) not already in `existing`
+/// as a balanced `BoolNode.And` tree so short-circuit `||`/`&&` joins preserve nonlinear product
+/// upper bounds (`h <= img.len() / w` or `h * w <= img.len()`).
+priv fn vb_div_mul_ub_bool(mut arena: BoolArena, existing: Vec<(Aff, u8, Aff, Aff)>, span_len: u64, rels: Vec<(Aff, u8, Aff, Aff)>) -> Option<u32> {
+    let ids: Vec<u32> = []
+    let seen: Vec<(Aff, u8, Aff, Aff)> = []
+    let end = if rels.len() > MAX_MUL_RELS { MAX_MUL_RELS } else { rels.len() }
+    for i: u64 in 0..end {
+        let dm = rels[i]
+        let (ub, bits, a, b) = dm
+        if ub.scale != 1 || ub.offset != 0 || a.scale < 1 || b.scale < 1 { continue }
+        if ub.root.to_u64() >= span_len || a.root.to_u64() >= span_len || b.root.to_u64() >= span_len { continue }
+        if vb_div_mul_ub_contains(existing, dm) || vb_div_mul_ub_contains(seen, dm) { continue }
+        seen.push(dm)
+        ids.push(BoolArena.push(mut arena, BoolNode.DivMulUb { ub_root: ub.root, bits, a, b }))
+    }
+    vb_and_tree(mut arena, mut ids)
+}
+
 priv fn vb_and_tree(mut arena: BoolArena, mut ids: Vec<u32>) -> Option<u32> {
     let len = ids.len()
     if len == 0 { return Option.None }
@@ -158,7 +191,7 @@ priv fn vb_guard_has_rel(arena: BoolArena, gid: u32, a: u32, sa: i64, b: u32, sb
             BoolNode.And { a: xa, b: xb } => if s { stk.push((xb, true, d + 1)); stk.push((xa, true, d + 1)) }
             BoolNode.Or { a: xa, b: xb } => if !s { stk.push((xb, false, d + 1)); stk.push((xa, false, d + 1)) }
             BoolNode.Both { on_true, on_false } => stk.push((if s { on_true } else { on_false }, s, d + 1))
-            BoolNode.Unknown | BoolNode.Const { .. } | BoolNode.SubRel { .. } => ()
+            BoolNode.Unknown | BoolNode.Const { .. } | BoolNode.SubRel { .. } | BoolNode.DivMulUb { .. } => ()
         }
     }
     false

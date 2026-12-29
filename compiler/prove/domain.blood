@@ -223,6 +223,7 @@ priv enum SnapKind {
 priv struct PredSnap {
     priv span_len: u64,
     priv scaled_edges: Vec<ScaledEdge> = [],
+    priv div_mul_ub: Vec<(Aff, u8, Aff, Aff)> = [],
     priv slot_val: Vec<Option<Aff>> = [],
     priv slot_bool: Vec<Option<u32>> = [],
     priv field_epoch: u32 = 0,

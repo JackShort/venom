@@ -14,6 +14,7 @@ pub enum BoolNode {
     Const { value: bool }
     Cmp { cmp: CmpGuard }
     SubRel { sr: SubRel }
+    DivMulUb { ub_root: u32, bits: u8, a: Aff, b: Aff }
     WithSub { inner: u32, rels: u32, on_sense: bool }
     Not { inner: u32 }
     And { a: u32, b: u32 }

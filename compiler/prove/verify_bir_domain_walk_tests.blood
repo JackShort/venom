@@ -4993,3 +4993,269 @@ test "trip-bounded accumulator uses pool.slot_elem_span for bounded Vec and sign
     )
     vdw_assert_elem_accum(m, f_slice, 3, .IntAddChecked)?
 }
+
+/// 2D grid guard + nested loops over `[u8]` slice (`type 6`):
+/// - `mode == 0`: `if w == 0 || h == 0 || h > img.len() / w { return }`
+/// - `mode == 1`: `if w == 0 || h == 0 || h > (img.len() / w) + 1 { return }` (off-by-one: `y <= q` so `y*w <= len`, but `row+x` can exceed `len`)
+/// - `mode == 2`: `if w == 0 || h * w > img.len() { return }`
+/// - `mode == 3`: `if w == 0 || h == 0 || h > (img.len() / w) + 3 { return }` (`y = q + 2` can overflow `y * w` for huge `w`)
+/// Body blocks: `b_y_body` computes `row = y * w` (inst 2), `b_x_body` computes `idx = row + x` (inst 2)
+/// and loads `img[idx]` (inst 3).
+priv fn vdw_grid_short_circuit_fn(mode: u8) -> compiler.BirFunction {
+    // slots: 0=img([u8]), 1=w(u64), 2=h(u64), 3=tmp1(bool), 4=tmp2(bool), 5=y(u64), 6=row(u64), 7=x(u64)
+    let slots: Vec<compiler.BirSlot> = [
+        vdw_slot(0, 6), vdw_slot(1, 3), vdw_slot(2, 3),
+        vdw_slot(3, 1), vdw_slot(4, 1), vdw_slot(5, 3), vdw_slot(6, 3), vdw_slot(7, 3),
+    ]
+    let regs: Vec<u32> = [
+        3, 3, 1, 1, 3, 3, 1, 1, 1, 3, 3, 3, 3, 3, 3, 1,
+        1, 3, 3, 3, 1, 3, 3, 3, 3, 3, 3, 1, 3, 3, 3, 2,
+        3, 3, 3, 3, 3, 3, 0,
+    ]
+    if mode == 2u8 {
+        // b0: w == 0 ? b1 : b2
+        // b1: tmp2 = true -> b3
+        // b2: p = h * w; tmp2 = p > img.len() -> b3
+        // b3: if tmp2 -> b9 (return) else b4 (loops)
+        // b4: y = 0 -> b5; b5: y < h ? b6 : b9; b6: row = y * w; x = 0 -> b7
+        // b7: x < w ? b8 : b10; b8: idx = row + x; img[idx]; x += 1 -> b7; b10: y += 1 -> b5; b9: return
+        return vdw_fn(slots, regs, [
+            vdw_blk(0, [
+                vdw_inst(.LoadPlace { dst: 0, place: vdw_place(1) }),
+                vdw_u64(1, 0),
+                vdw_inst(.Binary { operand_ty: 3, dst: 2, op: .Eq, lhs: 0, rhs: 1 }),
+            ], .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None }),
+            vdw_blk(1, [
+                vdw_inst(.Const { dst: 3, value: .Bool { value: true } }),
+                vdw_inst(.StorePlace { place: vdw_place(4), src: 3 }),
+            ], .Jump { target: 3 }),
+            vdw_blk(2, [
+                vdw_inst(.SliceLen { dst: 9, place: vdw_place(0) }),
+                vdw_inst(.LoadPlace { dst: 10, place: vdw_place(2) }),
+                vdw_inst(.LoadPlace { dst: 11, place: vdw_place(1) }),
+                vdw_inst(.Binary { operand_ty: 3, dst: 12, op: .IntMulChecked, lhs: 10, rhs: 11 }),
+                vdw_inst(.Binary { operand_ty: 3, dst: 15, op: .Gt, lhs: 12, rhs: 9 }),
+                vdw_inst(.StorePlace { place: vdw_place(4), src: 15 }),
+            ], .Jump { target: 3 }),
+            vdw_blk(3, [
+                vdw_inst(.LoadPlace { dst: 16, place: vdw_place(4) }),
+            ], .Branch { cond: 16, then_bb: 9, else_bb: 4, weights: .None }),
+            vdw_blk(4, [
+                vdw_u64(17, 0),
+                vdw_inst(.StorePlace { place: vdw_place(5), src: 17 }),
+            ], .Jump { target: 5 }),
+            vdw_blk(5, [
+                vdw_inst(.LoadPlace { dst: 18, place: vdw_place(5) }),
+                vdw_inst(.LoadPlace { dst: 19, place: vdw_place(2) }),
+                vdw_inst(.Binary { operand_ty: 3, dst: 20, op: .Lt, lhs: 18, rhs: 19 }),
+            ], .Branch { cond: 20, then_bb: 6, else_bb: 9, weights: .None }),
+            vdw_blk(6, [
+                vdw_inst(.LoadPlace { dst: 21, place: vdw_place(5) }),
+                vdw_inst(.LoadPlace { dst: 22, place: vdw_place(1) }),
+                vdw_inst(.Binary { operand_ty: 3, dst: 23, op: .IntMulChecked, lhs: 21, rhs: 22 }),
+                vdw_inst(.StorePlace { place: vdw_place(6), src: 23 }),
+                vdw_u64(24, 0),
+                vdw_inst(.StorePlace { place: vdw_place(7), src: 24 }),
+            ], .Jump { target: 7 }),
+            vdw_blk(7, [
+                vdw_inst(.LoadPlace { dst: 25, place: vdw_place(7) }),
+                vdw_inst(.LoadPlace { dst: 26, place: vdw_place(1) }),
+                vdw_inst(.Binary { operand_ty: 3, dst: 27, op: .Lt, lhs: 25, rhs: 26 }),
+            ], .Branch { cond: 27, then_bb: 8, else_bb: 10, weights: .None }),
+            vdw_blk(8, [
+                vdw_inst(.LoadPlace { dst: 28, place: vdw_place(6) }),
+                vdw_inst(.LoadPlace { dst: 29, place: vdw_place(7) }),
+                vdw_inst(.Binary { operand_ty: 3, dst: 30, op: .IntAddChecked, lhs: 28, rhs: 29 }),
+                vdw_arr_load(31, 0, 30, .Checked),
+                vdw_inst(.LoadPlace { dst: 32, place: vdw_place(7) }),
+                vdw_u64(33, 1),
+                vdw_inst(.Binary { operand_ty: 3, dst: 34, op: .IntAddChecked, lhs: 32, rhs: 33 }),
+                vdw_inst(.StorePlace { place: vdw_place(7), src: 34 }),
+            ], .Jump { target: 7 }),
+            vdw_blk(9, [vdw_unit(38)], .Return { value: 38, origin: .None }),
+            vdw_blk(10, [
+                vdw_inst(.LoadPlace { dst: 35, place: vdw_place(5) }),
+                vdw_u64(36, 1),
+                vdw_inst(.Binary { operand_ty: 3, dst: 37, op: .IntAddChecked, lhs: 35, rhs: 36 }),
+                vdw_inst(.StorePlace { place: vdw_place(5), src: 37 }),
+            ], .Jump { target: 5 }),
+        ])
+    }
+    // mode 0 / 1:
+    // b0: w == 0 ? b1 : b2; b1: tmp1 = true -> b3; b2: tmp1 = (h == 0) -> b3
+    // b3: tmp1 ? b4 : b5; b4: tmp2 = true -> b6
+    // b5: q = img.len() / w; [mode 1: q = q + 1]; tmp2 = (h > q) -> b6
+    // b6: tmp2 ? b12 : b7; b7: y = 0 -> b8; b8: y < h ? b9 : b12
+    // b9: row = y * w; x = 0 -> b10; b10: x < w ? b11 : b13
+    // b11: idx = row + x; img[idx]; x += 1 -> b10; b12: return; b13: y += 1 -> b8
+    let b5_insts: Vec<compiler.BirInst> = [
+        vdw_inst(.SliceLen { dst: 9, place: vdw_place(0) }),
+        vdw_inst(.LoadPlace { dst: 10, place: vdw_place(1) }),
+        vdw_inst(.Binary { operand_ty: 3, dst: 11, op: .IntDivChecked, lhs: 9, rhs: 10 }),
+    ]
+    let cmp_rhs = if mode == 1u8 || mode == 3u8 {
+        b5_insts.push(vdw_u64(12, if mode == 1u8 { 1 } else { 3 }))
+        b5_insts.push(vdw_inst(.Binary { operand_ty: 3, dst: 13, op: .IntAddChecked, lhs: 11, rhs: 12 }))
+        13u32
+    } else {
+        11u32
+    }
+    b5_insts.push(vdw_inst(.LoadPlace { dst: 14, place: vdw_place(2) }))
+    b5_insts.push(vdw_inst(.Binary { operand_ty: 3, dst: 15, op: .Gt, lhs: 14, rhs: cmp_rhs }))
+    b5_insts.push(vdw_inst(.StorePlace { place: vdw_place(4), src: 15 }))
+    vdw_fn(slots, regs, [
+        vdw_blk(0, [
+            vdw_inst(.LoadPlace { dst: 0, place: vdw_place(1) }),
+            vdw_u64(1, 0),
+            vdw_inst(.Binary { operand_ty: 3, dst: 2, op: .Eq, lhs: 0, rhs: 1 }),
+        ], .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None }),
+        vdw_blk(1, [
+            vdw_inst(.Const { dst: 3, value: .Bool { value: true } }),
+            vdw_inst(.StorePlace { place: vdw_place(3), src: 3 }),
+        ], .Jump { target: 3 }),
+        vdw_blk(2, [
+            vdw_inst(.LoadPlace { dst: 4, place: vdw_place(2) }),
+            vdw_u64(5, 0),
+            vdw_inst(.Binary { operand_ty: 3, dst: 6, op: .Eq, lhs: 4, rhs: 5 }),
+            vdw_inst(.StorePlace { place: vdw_place(3), src: 6 }),
+        ], .Jump { target: 3 }),
+        vdw_blk(3, [
+            vdw_inst(.LoadPlace { dst: 7, place: vdw_place(3) }),
+        ], .Branch { cond: 7, then_bb: 4, else_bb: 5, weights: .None }),
+        vdw_blk(4, [
+            vdw_inst(.Const { dst: 8, value: .Bool { value: true } }),
+            vdw_inst(.StorePlace { place: vdw_place(4), src: 8 }),
+        ], .Jump { target: 6 }),
+        vdw_blk(5, b5_insts, .Jump { target: 6 }),
+        vdw_blk(6, [
+            vdw_inst(.LoadPlace { dst: 16, place: vdw_place(4) }),
+        ], .Branch { cond: 16, then_bb: 12, else_bb: 7, weights: .None }),
+        vdw_blk(7, [
+            vdw_u64(17, 0),
+            vdw_inst(.StorePlace { place: vdw_place(5), src: 17 }),
+        ], .Jump { target: 8 }),
+        vdw_blk(8, [
+            vdw_inst(.LoadPlace { dst: 18, place: vdw_place(5) }),
+            vdw_inst(.LoadPlace { dst: 19, place: vdw_place(2) }),
+            vdw_inst(.Binary { operand_ty: 3, dst: 20, op: .Lt, lhs: 18, rhs: 19 }),
+        ], .Branch { cond: 20, then_bb: 9, else_bb: 12, weights: .None }),
+        vdw_blk(9, [
+            vdw_inst(.LoadPlace { dst: 21, place: vdw_place(5) }),
+            vdw_inst(.LoadPlace { dst: 22, place: vdw_place(1) }),
+            vdw_inst(.Binary { operand_ty: 3, dst: 23, op: .IntMulChecked, lhs: 21, rhs: 22 }),
+            vdw_inst(.StorePlace { place: vdw_place(6), src: 23 }),
+            vdw_u64(24, 0),
+            vdw_inst(.StorePlace { place: vdw_place(7), src: 24 }),
+        ], .Jump { target: 10 }),
+        vdw_blk(10, [
+            vdw_inst(.LoadPlace { dst: 25, place: vdw_place(7) }),
+            vdw_inst(.LoadPlace { dst: 26, place: vdw_place(1) }),
+            vdw_inst(.Binary { operand_ty: 3, dst: 27, op: .Lt, lhs: 25, rhs: 26 }),
+        ], .Branch { cond: 27, then_bb: 11, else_bb: 13, weights: .None }),
+        vdw_blk(11, [
+            vdw_inst(.LoadPlace { dst: 28, place: vdw_place(6) }),
+            vdw_inst(.LoadPlace { dst: 29, place: vdw_place(7) }),
+            vdw_inst(.Binary { operand_ty: 3, dst: 30, op: .IntAddChecked, lhs: 28, rhs: 29 }),
+            vdw_arr_load(31, 0, 30, .Checked),
+            vdw_inst(.LoadPlace { dst: 32, place: vdw_place(7) }),
+            vdw_u64(33, 1),
+            vdw_inst(.Binary { operand_ty: 3, dst: 34, op: .IntAddChecked, lhs: 32, rhs: 33 }),
+            vdw_inst(.StorePlace { place: vdw_place(7), src: 34 }),
+        ], .Jump { target: 10 }),
+        vdw_blk(12, [vdw_unit(38)], .Return { value: 38, origin: .None }),
+        vdw_blk(13, [
+            vdw_inst(.LoadPlace { dst: 35, place: vdw_place(5) }),
+            vdw_u64(36, 1),
+            vdw_inst(.Binary { operand_ty: 3, dst: 37, op: .IntAddChecked, lhs: 35, rhs: 36 }),
+            vdw_inst(.StorePlace { place: vdw_place(5), src: 37 }),
+        ], .Jump { target: 8 }),
+    ])
+}
+
+test "short-circuit || div_mul_ub guards prove 2D grid y*w, row+x, and img[row+x] across Infer/Check" {
+    let types = vdw_types()
+    types.push(compiler.BirTypeNode.Slice { elem: 2 }) // type 6: [u8]
+
+    // 1. `if w == 0 || h == 0 || h > img.len() / w { return }` proves mul, add, and index bounds.
+    let f_div = vdw_grid_short_circuit_fn(0u8)
+    let inf_div = infer_bir(types, f_div)
+    assert inf_div.blocks[9].insts[2].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntMulNoWrap, .. }
+    assert inf_div.blocks[11].insts[2].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddNoWrap, .. }
+    assert vdw_load_idx_is(inf_div.blocks[11].insts[3].op, true)
+    assert vdw_err(types, inf_div) is Option.None
+
+    // 2. Off-by-one control: `h > (img.len() / w) + 1` implies `y <= q` (so `y * w <= len`),
+    //    but `row + x` can exceed `len` -> index bounds must stay Checked & reject forged Proved.
+    let f_oob = vdw_grid_short_circuit_fn(1u8)
+    let inf_oob = infer_bir(types, f_oob)
+    assert inf_oob.blocks[9].insts[2].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntMulNoWrap, .. }
+    assert inf_oob.blocks[11].insts[2].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddChecked, .. }
+    assert vdw_load_idx_is(inf_oob.blocks[11].insts[3].op, false)
+    assert vdw_err(types, inf_oob) is Option.None
+    let f_oob_forged = f_oob.clone()
+    f_oob_forged.blocks[11].insts[3] = vdw_arr_load(31, 0, 30, .Proved)
+    assert vdw_site(vdw_err(types, f_oob_forged)) is Option.Some(ProofSite.IndexBounds)
+
+    // 2b. Loose control: `h > (img.len() / w) + 3` allows `y = q + 2` -> `y * w` must stay Checked.
+    let f_oob3 = vdw_grid_short_circuit_fn(3u8)
+    let inf_oob3 = infer_bir(types, f_oob3)
+    assert inf_oob3.blocks[9].insts[2].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntMulChecked, .. }
+    assert inf_oob3.blocks[11].insts[2].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddChecked, .. }
+    assert vdw_load_idx_is(inf_oob3.blocks[11].insts[3].op, false)
+    assert vdw_err(types, inf_oob3) is Option.None
+
+    // 3. `if w == 0 || h * w > img.len() { return }` proves mul, add, and index bounds via mul_of -> DivMulUb.
+    let f_mul = vdw_grid_short_circuit_fn(2u8)
+    let inf_mul = infer_bir(types, f_mul)
+    assert inf_mul.blocks[6].insts[2].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntMulNoWrap, .. }
+    assert inf_mul.blocks[8].insts[2].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddNoWrap, .. }
+    assert vdw_load_idx_is(inf_mul.blocks[8].insts[3].op, true)
+    assert vdw_err(types, inf_mul) is Option.None
+}
+
+test "trip-bounded accumulator proves IntExtendSigned widening sum from i16 slice with strict boundaries" {
+    // types: 0 Unit, 1 Bool, 2 u8, 3 u64, 4 [u8; 4], 5 i64, 6 i16, 7 [i16]
+    let types = vdw_types()
+    types.push(compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.I16 })
+    types.push(compiler.BirTypeNode.Slice { elem: 6 })
+    let mk_sext_sum: fn(i64) -> compiler.BirFunction = { init_sum =>
+        // slots: 0=arr([i16]), 1=i(u64), 2=sum(i64)
+        vdw_fn(
+            [vdw_slot(0, 7), vdw_slot(1, 3), vdw_slot(2, 5)],
+            [3, 5, 3, 3, 1, 3, 6, 5, 5, 5, 3, 3, 0],
+            [
+                vdw_blk(0, [
+                    vdw_u64(0, 0), vdw_i64(1, init_sum.to_u64()),
+                    vdw_inst(.StorePlace { place: vdw_place(1), src: 0 }),
+                    vdw_inst(.StorePlace { place: vdw_place(2), src: 1 }),
+                ], .Jump { target: 1 }),
+                vdw_blk(1, [
+                    vdw_inst(.LoadPlace { dst: 2, place: vdw_place(1) }),
+                    vdw_u64(3, 1000),
+                    vdw_inst(.Binary { operand_ty: 3, dst: 4, op: .Lt, lhs: 2, rhs: 3 }),
+                ], .Branch { cond: 4, then_bb: 2, else_bb: 3, weights: .None }),
+                vdw_blk(2, [
+                    vdw_inst(.LoadPlace { dst: 5, place: vdw_place(1) }),
+                    vdw_inst(.LoadPlace {
+                        dst: 6,
+                        place: compiler.BirPlace { root: 0, projections: [.Index { index: 5, elem_ty: 6, bounds: .Checked }] },
+                    }),
+                    vdw_inst(.Cast { dst: 7, kind: .IntExtendSigned, src: 6, src_ty: 6, dst_ty: 5 }),
+                    vdw_inst(.LoadPlace { dst: 8, place: vdw_place(2) }),
+                    vdw_inst(.Binary { operand_ty: 5, dst: 9, op: .IntAddChecked, lhs: 8, rhs: 7 }),
+                    vdw_inst(.StorePlace { place: vdw_place(2), src: 9 }),
+                    vdw_u64(10, 1),
+                    vdw_inst(.Binary { operand_ty: 3, dst: 11, op: .IntAddChecked, lhs: 5, rhs: 10 }),
+                    vdw_inst(.StorePlace { place: vdw_place(1), src: 11 }),
+                ], .Jump { target: 1 }),
+                vdw_blk(3, [vdw_unit(12)], .Return { value: 12, origin: .None }),
+            ],
+        )
+    }
+    let hi_lim = std.i64.MAX - 1001 * 32767
+    let lo_lim = std.i64.MIN + 1001 * 32768
+    vdw_assert_accum_verdict(types, mk_sext_sum(hi_lim), 2, 4, .IntAddNoWrap)
+    vdw_assert_accum_verdict(types, mk_sext_sum(hi_lim + 1), 2, 4, .IntAddChecked)
+    vdw_assert_accum_verdict(types, mk_sext_sum(lo_lim), 2, 4, .IntAddNoWrap)
+    vdw_assert_accum_verdict(types, mk_sext_sum(lo_lim - 1), 2, 4, .IntAddChecked)
+}

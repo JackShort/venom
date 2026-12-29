@@ -443,6 +443,22 @@ priv fn vb_accum_rhs_span(
                 _ => .None
             }
         }
+        compiler.BirOp.Cast { src_ty, dst_ty, kind: compiler.BirCastKind.IntExtendSigned, src, .. } => {
+            if dst_ty != d_ty { return .None }
+            let src_sp: Option<Span> = if src.to_u64() < f.reg_types.len() && f.reg_types[src.to_u64()] == src_ty {
+                match vb_accum_rhs_span(types, f, cfg, pool, between, head, lw, counter_bound, src, depth + 1) {
+                    .Some(sp) => .Some(sp)
+                    .None => vb_ty_span(types, src_ty)
+                }
+            } else {
+                vb_ty_span(types, src_ty)
+            }
+            match (want, src_sp) {
+                (.Signed { bits: db, .. }, .Some(.Signed { bits: sb, lo, hi })) if db >= sb && lo >= signed_min(db) && hi <= signed_max(db) =>
+                    .Some(.Signed { bits: db, lo, hi })
+                _ => .None
+            }
+        }
         compiler.BirOp.Unary { ty, op: uo, src, .. } if uo is compiler.BirUnaryOp.PopCount | compiler.BirUnaryOp.TrailingZeros | compiler.BirUnaryOp.LeadingZeros => {
             if src.to_u64() >= f.reg_types.len() || d_ty != ty || f.reg_types[src.to_u64()] != ty { return .None }
             match want {
