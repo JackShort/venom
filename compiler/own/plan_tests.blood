@@ -1161,6 +1161,84 @@ test "own plan gate: non-standing slice elements stay copied across loan-propaga
     assert db == "ok" && cb == 1 && rb == 1 && clb
 }
 
+test "own plan gate: non-standing thin shared views borrow clean locals and mut params and stay sound on taint and escape" {
+    let view_defs = """
+struct VwHeavy { bytes: str, tag: u64 }
+struct VwItem { info: VwHeavy, count: u64 }
+struct VwItems { items: buf<VwItem> }
+struct VwItemsCow { slot: buf<VwItems>, rev: u64 }
+enum VwShape { Box { r: u64 }, Mesh { verts: str } }
+struct VwBody { shape: VwShape, key: str, layer: u64 }
+struct VwBodyCow { slot: buf<VwBody>, rev: u64 }
+struct VwOuter { inner: VwBodyCow }
+struct VwOuterCow { slot: buf<VwOuter>, rev: u64 }
+struct VwRuns { items: buf<VwBody> }
+struct VwHost { runs: VwRuns, tick: u64 }
+struct VwFlagBody { flag: bool, key: str }
+struct VwFlagCow { slot: buf<VwFlagBody>, rev: u64 }
+enum VwOptCow { None, Some { value: VwBodyCow } }
+struct VwBodyHolder { v: view VwBody, n: u64 }
+fn vw_body(c: VwBodyCow) -> view VwBody from { c } { c.slot[0u64] }
+fn vw_items(c: VwItemsCow) -> view VwItems from { c } { c.slot[0u64] }
+fn vw_outer(c: VwOuterCow) -> view VwOuter from { c } { c.slot[0u64] }
+fn vw_run_val(r: VwRuns, i: u64) -> view VwBody from { r } { r.items[i] }
+fn vw_flag(c: VwFlagCow) -> view VwFlagBody from { c } { c.slot[0u64] }
+fn vw_first(x: VwBodyCow, y: VwBodyCow) -> view VwBody from { x } { x.slot[0u64] }
+fn vw_mk_cow() -> VwBodyCow { VwBodyCow { slot: std.buf_new<VwBody>(), rev: 0u64 } }
+fn vw_mk_items() -> VwItemsCow { VwItemsCow { slot: std.buf_new<VwItems>(), rev: 0u64 } }
+fn vw_mk_host() -> VwHost { VwHost { runs: VwRuns { items: std.buf_new<VwBody>() }, tick: 0u64 } }
+fn vw_use_shape(s: VwShape) -> u64 { match s { VwShape.Box { r } => r, VwShape.Mesh { verts } => verts.len } }
+fn vw_use_heavy(h: VwHeavy) -> u64 { h.tag + h.bytes.len }
+fn vw_use_str(s: str) -> u64 { s.len }
+fn vw_touch_cow(mut c: VwBodyCow) { c.rev = c.rev + 1u64 }
+fn vw_touch_host(mut h: VwHost) { h.tick = h.tick + 1u64 }
+fn vw_touch_bh(mut h: VwBodyHolder, s: str) { h.n = s.len }
+fn vw_hof_s(s: VwShape, f: |VwShape| -> u64) -> u64 { f(s) }
+"""
+    // Clean locals, `mut` params, nested fields (`vw_run_val(host.runs, i)`), indexing through
+    // a thin view (`vw_items(lc).items[i].info`), and pattern destructuring (`match vw_body(lc).shape`)
+    // all borrow in place with zero counted copies and verify cleanly under `verify_bir_own`.
+    let borrowed = [
+        ("fn lv() -> u64 { let lc = vw_mk_cow(); let s = vw_body(lc).shape; vw_use_shape(s) }", ".lv"),
+        ("fn mv(mut c: VwBodyCow) -> u64 { let s = vw_body(c).shape; let n = vw_use_shape(s); vw_touch_cow(mut c); n }", ".mv"),
+        ("fn li(i: u64) -> u64 { let lc = vw_mk_items(); let h = vw_items(lc).items[i].info; vw_use_heavy(h) }", ".li"),
+        ("fn lp() -> u64 { let lc = vw_mk_cow(); match vw_body(lc).shape { VwShape.Mesh { verts } => vw_use_str(verts), VwShape.Box { r } => r } }", ".lp"),
+        ("fn lh(mut host: VwHost, i: u64) -> u64 { let s = vw_run_val(host.runs, i).shape; let n = vw_use_shape(s); vw_touch_host(mut host); n }", ".lh"),
+        ("fn lhl(i: u64) -> u64 { let h = vw_mk_host(); let s = vw_run_val(h.runs, i).shape; vw_use_shape(s) }", ".lhl"),
+    ]
+    for (src, want) in borrowed {
+        let (diag, copies, _, closed) = pt_slice_gate("${view_defs}${src}", want)?
+        assert diag == "ok" && copies == 0 && closed
+    }
+
+    // Soundness refusals: omitted `from` arg written while borrow lives, `bool`-tainted local,
+    // `Op.Bind` local (`match o { .Some(b) => vw_body(b) }`), chained temp receiver, and escaping
+    // into borrow-bearing `Inout` / `mut`-capturing closure all stay copied and pass `verify_bir_own`.
+    let copied = [
+        ("fn vnf(x: VwBodyCow, mut y: VwBodyCow) -> u64 { let kept = vw_first(x, y).key; vw_touch_cow(mut y); kept.len }", ".vnf", 1u64),
+        ("fn vnb(mut o: SlFlag, mut c: VwFlagCow) -> u64 { let v: view SlFlag = o; let f: bool = v.flag; c.slot[0u64].flag = f; let kept = vw_flag(c).key; o.flag = true; kept.len }", ".vnb", 1u64),
+        ("fn vbind(o: VwOptCow) -> u64 { match o { VwOptCow.Some { value } => { let s = vw_body(value).shape; vw_use_shape(s) }, VwOptCow.None => 0u64 } }", ".vbind", 1u64),
+        ("fn vchain(o: VwOuterCow) -> u64 { let s = vw_body(vw_outer(o).inner).shape; vw_use_shape(s) }", ".vchain", 1u64),
+        ("fn vesc(mut c: VwBodyCow, mut h: VwBodyHolder) -> u64 { let k = vw_body(c).key; vw_touch_bh(mut h, k); vw_touch_cow(mut c); h.v.key.len }", ".vesc", 1u64),
+        ("fn vhof(mut c: VwBodyCow, mut h: VwBodyHolder) -> u64 { let sh = vw_body(c).shape; let _ = vw_hof_s(sh, |it: VwShape| -> u64 { h.n = vw_use_shape(it); 0u64 }); vw_touch_cow(mut c); h.v.key.len }", ".vhof", 1u64),
+        ("fn vret_owned(mut c: VwBodyCow) -> str { vw_body(c).key }", ".vret_owned", 1u64),
+    ]
+    for (src, want, min_copies) in copied {
+        let (diag, copies, _, closed) = pt_slice_gate("${view_defs}${src}", want)?
+        assert "${want}:${diag}" == "${want}:ok" && copies >= min_copies && closed
+    }
+
+    // Live-borrow mutation and escaping local view return stay rejected by ownership checking.
+    let rejected = [
+        ("fn vmut(mut c: VwBodyCow) -> u64 { let kept = vw_body(c).key; vw_touch_cow(mut c); kept.len }", ".vmut", "own:live_view"),
+        ("fn vret_local() -> view VwBody { let lc = vw_mk_cow(); vw_body(lc) }", ".vret_local", "own:view_escapes"),
+    ]
+    for (src, want, want_diag) in rejected {
+        let (diag, _, _, _) = pt_slice_gate("${view_defs}${src}", want)?
+        assert diag == want_diag
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn pt_only_viewed_no_alloc(g: blood.cfg.Cfg, p: blood.cfg.Plan, local_loans: Vec<u32>, sv: PlanStrViewIndex, use_consumer: Vec<blood.cfg.OpId>, temp: blood.cfg.TempId, view_return: bool, depth: u64) -> bool {
     plan_temp_only_viewed(g, p, local_loans, sv, use_consumer, temp, view_return, .Static, depth)

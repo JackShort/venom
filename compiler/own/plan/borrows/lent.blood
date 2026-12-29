@@ -1,5 +1,5 @@
 /// Lent-view, read-only slice-loan, and call-escape analysis (`plan_lent_views`,
-/// `plan_mark_lent_slices`) for `plan/borrows.blood`.
+/// `plan_mark_lent_views_and_slices`) for `plan/borrows.blood`.
 namespace blood.own;
 
 /// Whether a value of `ty` crosses a call as bare bits with no loan: a BIR `Scalar` or `Unit`,
@@ -32,8 +32,8 @@ priv fn plan_site_lends_seen(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, drops: V
 priv enum CallArgLoan {
     /// Loan-free bits passed non-`mut`, or a standing `view` site admitted by `plan_site_lends_seen`.
     Seen
-    /// Non-loan-free `Arg.Site` rejected by `plan_site_lends_seen`; only `plan_mark_lent_slices`
-    /// may still admit it via `plan_slice_site_fallback`.
+    /// Non-loan-free `Arg.Site` rejected by `plan_site_lends_seen`; only
+    /// `plan_mark_lent_views_and_slices` may still admit it via `plan_slice_site_fallback`.
     NonStandingSite { u: blood.cfg.UseSite }
     /// Refused unconditionally (non-loan-free temp or `mut` convention on loan-free bits).
     Refused
@@ -229,9 +229,9 @@ priv fn plan_slot_loan_clean(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, p: blood
     true
 }
 
-/// Whether a non-standing `view` argument `u` to a slice-returning call `def_oi` (such as a `mut`
-/// parameter `mut s` / `mut memo` or a `let m` local passed to `Map.values_view`) contributes only
-/// the direct loan on `u.place` that `check` already enforces, with no hidden `sloans` entries.
+/// Whether a non-standing `view` argument `u` to a thin-view or slice-returning call `def_oi`
+/// (such as a `mut` parameter `mut s` / `mut c` or a clean local `let lc`) contributes only the
+/// direct loan on `u.place` that `check` already enforces, with no hidden `sloans` entries.
 priv fn plan_slice_site_seen(ctx: SliceLendCtx, def_oi: blood.cfg.OpId, binder: blood.Binder, u: blood.cfg.UseSite, bt: Vec<bool>, mut memo: compiler.AbiMemo) -> bool {
     if !(binder is blood.Binder.View) || u.how is blood.cfg.Use.Mut || u.how is blood.cfg.Use.Move { return false }
     let blood.cfg.Root.Local { local } = ctx.g.place_view(u.place).root else { return false }
@@ -394,6 +394,31 @@ priv fn plan_call_escape_temps(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, bt: Ve
             _ => ()
         }
     }
+    for blk in g.blocks.rows {
+        for ea in blk.edge_args {
+            let ti_blk: Option<blood.cfg.BlockId> = match blk.term {
+                blood.cfg.Term.Goto { to } => Option.Some(to)
+                blood.cfg.Term.Branch { yes, no, .. } => if ea.edge == 0u32 { Option.Some(yes) } else { Option.Some(no) }
+                blood.cfg.Term.Switch { arms, default, .. } => {
+                    let eu = ea.edge.to_u64()
+                    if eu < arms.len() { Option.Some(arms[eu].to) } else { default }
+                }
+                _ => Option.None
+            }
+            let Option.Some(tb) = ti_blk else { continue }
+            let tbi = blood.Ordinal.index(tb)
+            if tbi >= g.blocks.rows.len() { continue }
+            let params = g.blocks.rows[tbi].params
+            let n = if ea.args.len() < params.len() { ea.args.len() } else { params.len() }
+            for k in 0..n {
+                let di = blood.Ordinal.index(params[k].temp)
+                let si = blood.Ordinal.index(ea.args[k])
+                if di < nt && si < nt && !plan_loan_free_bits(env, g.temps.rows[di]) && !plan_loan_free_bits(env, g.temps.rows[si]) {
+                    plan_add_rev_edge(di.to_u32(), si.to_u32(), mut head, mut edge_to, mut edge_next)
+                }
+            }
+        }
+    }
     while work.pop() is Option.Some(cur) {
         let ei = head[cur]
         while ei != std.u32.MAX {
@@ -447,17 +472,21 @@ priv fn plan_slice_site_lends(ctx: SliceLendCtx, def_oi: blood.cfg.OpId, conv: b
     plan_slice_site_fallback(ctx, def_oi, conv, u, mut memo, mut cache)
 }
 
-/// Marks computed read-only slice temps (`[T]`, e.g. `m.values_view()`, `v.slice(lo, hi)`) in
-/// `lent` whose defining call or `BufSlice` contributes only loans the source checker sees.
-/// `bt`, `has_rt_bind`, and `esc_t` are computed lazily so functions with no non-standing slice
-/// call do no extra work.
-priv fn plan_mark_lent_slices(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, domains: BodyDomains, flow: FlowResult, p: blood.cfg.Plan, drops: Vec<blood.cfg.Drop>, defs: Vec<Option<blood.cfg.OpId>>, mut memo: compiler.AbiMemo, mut lent: Vec<bool>) {
+/// Marks computed read-only slice temps (`[T]`, e.g. `m.values_view()`, `v.slice(lo, hi)`) and
+/// non-standing computed thin shared views (`view T`, e.g. `lc.view()`, `host.runs.val(idx)` on a
+/// clean local or `mut` parameter) in `lent` whose defining call or `BufSlice` contributes only
+/// loans the source checker sees. `bt`, `has_rt_bind`, and `esc_t` are computed lazily so
+/// functions with no non-standing view or slice call do no extra work.
+priv fn plan_mark_lent_views_and_slices(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, domains: BodyDomains, flow: FlowResult, p: blood.cfg.Plan, drops: Vec<blood.cfg.Drop>, defs: Vec<Option<blood.cfg.OpId>>, mut memo: compiler.AbiMemo, mut lent: Vec<bool>) {
     let ctx = SliceLendCtx { env, g, domains, flow, p, drops, defs }
     let cache = SliceLendCache {}
     let esc_ready = false
     let esc_t = std.Worklist.new()
     for ti in 0..lent.len() {
-        if lent[ti] || ti >= defs.len() || !plan_is_slice(env, g.temps.rows[ti]) { continue }
+        if lent[ti] || ti >= defs.len() { continue }
+        let is_slice = plan_is_slice(env, g.temps.rows[ti])
+        let is_view = !is_slice && plan_is_thin_shared_view(env, g.temps.rows[ti])
+        if !is_slice && !is_view { continue }
         let def_oi = defs[ti] ?? continue
         cache.non_standing = false
         let ok = match g.op_view(def_oi) {
@@ -475,7 +504,7 @@ priv fn plan_mark_lent_slices(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, domains
                     } else { true }
                 }
             }
-            blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufSlice, args } => {
+            blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufSlice, args } if is_slice => {
                 if args.len() == 3 && args[0] is blood.cfg.Arg.Site { site }
                     && args[1] is blood.cfg.Arg.Temp { temp: lo } && plan_loan_free_bits(env, g.temp_ty(lo))
                     && args[2] is blood.cfg.Arg.Temp { temp: hi } && plan_loan_free_bits(env, g.temp_ty(hi)) {

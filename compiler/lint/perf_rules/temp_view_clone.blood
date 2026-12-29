@@ -254,8 +254,8 @@ priv fn tv_local_flags(g: blood.cfg.Cfg) -> TvLocalFlags {
 }
 
 /// Whether `def_oi`'s call result is admitted as an in-place lent view/slice by `plan_lent_views`
-/// (`TV_THIN_VIEW`) or `plan_mark_lent_slices` (`TV_SLICE`). Pair views (`TV_PAIR_VIEW`) are
-/// never admitted by `plan_staged_shared_view_deref`.
+/// and `plan_mark_lent_views_and_slices` (`TV_THIN_VIEW` and `TV_SLICE`). Pair views
+/// (`TV_PAIR_VIEW`) are never admitted by `plan_staged_shared_view_deref`.
 priv fn tv_call_lent_safe(
     g: blood.cfg.Cfg,
     scope: CopyBodyScope,
@@ -297,9 +297,10 @@ priv fn tv_call_lent_safe(
                     && g.locals.rows[li].binder is blood.Binder.View
                     && !lflags.written[li]
                 if is_standing_view_param { continue }
-                if kind == TV_SLICE {
-                    // Mirror `plan_slice_site_seen`: non-standing slice site is admitted only for
-                    // non-view-param, non-`Op.Bind`, closure-clean, borrow-free locals.
+                if kind == TV_SLICE || kind == TV_THIN_VIEW {
+                    // Mirror `plan_slice_site_seen` in `plan_mark_lent_views_and_slices`:
+                    // non-standing thin-view and slice sites are admitted only for non-view-param,
+                    // non-`Op.Bind`, closure-clean, borrow-free locals.
                     let is_view_param = copy_scope_is_param(g, scope, li) && g.locals.rows[li].binder is blood.Binder.View
                     if is_view_param || lflags.bound[li] || lflags.closure_mut[li]
                         || tv_ty_has_borrow(g.types, g.locals.rows[li].ty, 8u64) { return false }
