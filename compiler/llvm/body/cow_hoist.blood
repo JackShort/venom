@@ -361,6 +361,7 @@ priv struct CowFastAccess {
 priv struct CowFastLoop {
     iv_slot: u32,
     lim: CowFastLoopLim,
+    checked_leads: Vec<CowBufKey> = [],
     checked_bufs: Vec<CowHoistBuf>,
     written_bufs: Vec<CowHoistBuf>,
     all_keys: Vec<CowBufKey>,
@@ -401,6 +402,7 @@ priv fn cow_hoists_need_lead_table(hoists: Vec<CowHoist>) -> bool {
                     if !(lk.lead_idx is CowLeadIdx.None) { return true },
                 _ => (),
             }
+            for cl in fl.checked_leads { if !(cl.lead_idx is CowLeadIdx.None) { return true } }
             for cb in fl.checked_bufs { if !(cb.key.lead_idx is CowLeadIdx.None) { return true } }
             for wb in fl.written_bufs { if !(wb.key.lead_idx is CowLeadIdx.None) { return true } }
         }
@@ -2452,6 +2454,7 @@ priv enum CowFastPlaceRes {
 }
 
 priv struct CowFastCollect {
+    checked_leads: Vec<CowBufKey> = [],
     checked_bufs: Vec<CowHoistBuf> = [],
     written_bufs: Vec<CowHoistBuf> = [],
     written_keys: Vec<CowBufKey> = [],
@@ -2460,6 +2463,57 @@ priv struct CowFastCollect {
     raw_keys: Vec<CowBufKey> = [],
     raw_writes: Vec<bool> = [],
     any_non_buf_key: bool = false,
+}
+
+priv fn cow_fast_push_lead(mut dst: Vec<CowBufKey>, key: CowBufKey) {
+    for k in dst {
+        if cow_key_same_lead(k, key) { return }
+    }
+    dst.push(key)
+}
+
+/// Validates a non-IV place whose sole index is a loop-invariant leading index (such as an
+/// `InlinePlace` borrow of `rows[r]` ahead of `rows[r].buf[i]`), recording the outer container
+/// bounds check for preheader hoisting.
+priv fn cow_fast_try_checked_lead(
+    c: FnCtx,
+    m: BirModule,
+    abi: AbiMemo,
+    frame: ValueFrame,
+    f: BirFunction,
+    ops: Vec<BirOp>,
+    start: buf<u64>,
+    body_list: Vec<u64>,
+    at: BirPlace,
+    exposed: buf<bool>,
+    lead_table: view Vec<CowLeadIdx>,
+    write_cnt: buf<u32>,
+    mut col: CowFastCollect,
+) -> bool {
+    let Option.Some(lk) = cow_key_from_place(at, at.projections.len(), lead_table) else { return false }
+    if lk.lead_idx is CowLeadIdx.None || !cow_read_slot_eligible(f, lk.root) { return false }
+    if lk.lead_idx is CowLeadIdx.Slot { slot: ks } {
+        let ksu = ks.to_u64()
+        if ksu >= write_cnt.len() || write_cnt.get(ksu) != 0u32
+            || ksu >= exposed.len() || exposed.get(ksu)
+            || !cow_slot_eligible(f, ks)
+            || ksu >= frame.slots.len() || !(frame.slots[ksu] is SlotStorage.Ptr { .. })
+        {
+            return false
+        }
+    }
+    let Option.Some(oty) = cow_key_outer_ty(f, m, abi, lk) else { return false }
+    if oty.to_u64() >= m.types.len() { return false }
+    match m.types[oty.to_u64()] {
+        BirTypeNode.Buf { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Array { .. } => (),
+        _ => return false,
+    }
+    let outer_k = CowBufKey { root: lk.root, depth: lk.pre_depth, f0: lk.pf0.to_u32(), f1: lk.pf1.to_u32(), f2: 0u32, f3: 0u32 }
+    if !cow_buf_invariant_in_loop(c, m, abi, frame, f, ops, start, body_list, outer_k, exposed, lead_table) {
+        return false
+    }
+    cow_fast_push_lead(mut col.checked_leads, lk)
+    true
 }
 
 priv fn cow_fast_check_indexed_place(
@@ -2878,7 +2932,11 @@ priv fn cow_try_plan_fast_loop(
                             ) {
                                 CowFastPlaceRes.Handled => handled = true,
                                 CowFastPlaceRes.Rejected => return .None,
-                                CowFastPlaceRes.NotIndexed => (),
+                                CowFastPlaceRes.NotIndexed => if cow_ty_non_owning(m, mut abi, f, dst)
+                                    && cow_fast_try_checked_lead(c, m, abi, frame, f, ops, start, body_list, place, exposed, lead_table, write_cnt, mut col)
+                                {
+                                    handled = true
+                                },
                             }
                         }
                     }
@@ -2911,8 +2969,15 @@ priv fn cow_try_plan_fast_loop(
                             ) {
                                 CowFastPlaceRes.Handled => handled = true,
                                 CowFastPlaceRes.Rejected => return .None,
-                                CowFastPlaceRes.NotIndexed => if cow_reg_is_borrow_home(frame.homes, dst) && cow_place_bounds_proved(at) {
-                                    handled = true
+                                CowFastPlaceRes.NotIndexed => if cow_reg_is_borrow_home(frame.homes, dst)
+                                    || (dst.to_u64() < frame.homes.len() && frame.homes[dst.to_u64()] is RegHome.Dead)
+                                    || cow_ty_non_owning(m, mut abi, f, dst)
+                                {
+                                    if cow_place_bounds_proved(at)
+                                        || cow_fast_try_checked_lead(c, m, abi, frame, f, ops, start, body_list, at, exposed, lead_table, write_cnt, mut col)
+                                    {
+                                        handled = true
+                                    }
                                 },
                             }
                         }
@@ -3000,6 +3065,7 @@ priv fn cow_try_plan_fast_loop(
         fast_loop: Option.Some(CowFastLoop {
             iv_slot,
             lim,
+            checked_leads: col.checked_leads,
             checked_bufs: col.checked_bufs,
             written_bufs: col.written_bufs,
             all_keys,
@@ -3483,6 +3549,11 @@ priv fn push_cow_fast_loop(mut e: Emit, mut run: FnEmit, m: BirModule, ci: u64) 
             }
         }
         _ => (),
+    }
+    for cl in fl.checked_leads {
+        if !(cl.lead_idx is CowLeadIdx.None) {
+            let _ = cow_emit_lead_check_and_base(mut e.out, mut run.state, run.ctx, m, mut e.memo, cl, slow_lbl, mut lead_bases)?
+        }
     }
     for cb in fl.checked_bufs {
         if !(cb.key.lead_idx is CowLeadIdx.None) {
