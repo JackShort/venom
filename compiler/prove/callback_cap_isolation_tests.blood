@@ -411,26 +411,30 @@ test "a callback after a branch ignores a capture whose owner is Maybe at the jo
     IsolationFixture.verify_own(fx.module, func)?
 }
 
-test "only mutable captures that can hold a callable feed unknowns back into the capture" {
-    let fx = IsolationFixture.new()
-    for ty in [2u32, 3] {
-        let slots: Vec<compiler.BirSlot> = [
-            IsolationFixture.slot(0, ty, .Local),
-            IsolationFixture.slot(1, 3, .ParamBorrow),
-        ]
-        let call = if ty == 2 {
-            IsolationFixture.call_helper([IsolationFixture.value_arg(0)])
-        } else {
-            IsolationFixture.call_fn(2, 0, [])
+test "only mutable captures that can hold a closure feed unknowns back into the capture" {
+    // `vb_can_hold_closure` takes every struct of `module.types` for a holder.
+    let fx = IsolationFixture.with_hooks()
+    for ty in [2u32, 13] {
+        for via_helper in [false, true] {
+            let slots: Vec<compiler.BirSlot> = [
+                IsolationFixture.slot(0, ty, .Local),
+                IsolationFixture.slot(1, 3, .ParamBorrow),
+            ]
+            let call = if via_helper {
+                IsolationFixture.call_helper([IsolationFixture.value_arg(0)])
+            } else {
+                IsolationFixture.call_fn(2, 0, [])
+            }
+            let make = IsolationFixture.make_stack([IsolationFixture.place_arg(0, .Inout)])
+            let func = IsolationFixture.build_fn(move slots, [3, 0, 0], [make, call], 2)
+            let caps = IsolationFixture.caps(fx.module, func)?
+            assert (caps.slots[0] & CAP_UNK) == (if ty == 2 { 0u64 } else { CAP_UNK })
+            assert caps.slots[1] == 0
         }
-        let make = IsolationFixture.make_stack([IsolationFixture.place_arg(0, .Inout)])
-        let func = IsolationFixture.build_fn(move slots, [3, 0, 0], [make, call], 2)
-        let want = if ty == 2 { 0u64 } else { CAP_UNK }
-        assert IsolationFixture.caps(fx.module, func)?.slots[1] == want
     }
 }
 
-test "passing c to p permits a relay through p or a second incoming callback" {
+test "p does not keep the c it was called with or passed beside" {
     let fx = IsolationFixture.new()
     let cb_param = compiler.BirFnParam { ty: 3, convention: .Read }
     fx.module.types.push(.Closure { params: [cb_param], ret: 0 })
@@ -447,13 +451,13 @@ test "passing c to p permits a relay through p or a second incoming callback" {
         let func = IsolationFixture.build_fn(
             IsolationFixture.default_slots(ty), [3, ty, 0, 3, 0], move insts, 4,
         )
-        IsolationFixture.assert_fault(fx.module, func, .UseUninit, 5)?
+        IsolationFixture.verify_own(fx.module, func)?
     }
     for via_helper in [false, true] {
         let p_ty: u32 = if via_helper { 3 } else { 13 }
         let slots = IsolationFixture.default_slots(p_ty)
         slots.push(IsolationFixture.slot(2, 3, .ParamBorrow))
-        let relay = if via_helper {
+        let pass = if via_helper {
             IsolationFixture.call_helper([
                 IsolationFixture.value_arg(0), IsolationFixture.value_arg(1),
             ])
@@ -463,15 +467,36 @@ test "passing c to p permits a relay through p or a second incoming callback" {
         let insts: Vec<compiler.BirInst> = [
             IsolationFixture.capture_root(),
             vo_load(1, vo_root(1)),
-            relay,
+            pass,
             vo_load(3, vo_root(2)),
         ]
         let func = IsolationFixture.after_drop(move slots, [3, p_ty, 0, 3], move insts, 3)
-        IsolationFixture.assert_fault(fx.module, func, .UseUninit, 5)?
+        IsolationFixture.verify_own(fx.module, func)?
     }
+
+    let locals = IsolationFixture.default_slots(3)
+    locals.push(IsolationFixture.slot(2, 3, .Local))
+    let local = IsolationFixture.after_drop(move locals, [3, 3, 0], [
+        IsolationFixture.capture_root(),
+        vo_load(1, vo_root(1)),
+        IsolationFixture.store(vo_root(2), 1),
+        IsolationFixture.call_helper([
+            IsolationFixture.place_arg(2, .Read), IsolationFixture.value_arg(0),
+        ]),
+    ], 1)
+    IsolationFixture.verify_own(fx.module, local)?
+
+    let nested = IsolationFixture.after_drop(IsolationFixture.default_slots(3), [3, 3, 0], [
+        IsolationFixture.make_stack([
+            IsolationFixture.place_arg(0, .Read), IsolationFixture.place_arg(1, .Read),
+        ]),
+        IsolationFixture.call_helper([IsolationFixture.value_arg(0)]),
+        vo_load(1, vo_root(1)),
+    ], 1)
+    IsolationFixture.verify_own(fx.module, nested)?
 }
 
-test "a helper can relay through a carrier, a local copy, a tuple or a nested capture" {
+test "a helper can relay through a carrier, a tuple or a place it writes" {
     let fx = IsolationFixture.new()
     let slots = IsolationFixture.default_slots(3)
     slots.push(IsolationFixture.slot(2, 7, .ParamBorrow))
@@ -486,15 +511,16 @@ test "a helper can relay through a carrier, a local copy, a tuple or a nested ca
 
     let locals = IsolationFixture.default_slots(3)
     locals.push(IsolationFixture.slot(2, 3, .Local))
-    let local = IsolationFixture.after_drop(move locals, [3, 3, 0], [
+    let written = IsolationFixture.after_drop(move locals, [3, 3, 0, 3], [
         IsolationFixture.capture_root(),
         vo_load(1, vo_root(1)),
         IsolationFixture.store(vo_root(2), 1),
         IsolationFixture.call_helper([
-            IsolationFixture.place_arg(2, .Read), IsolationFixture.value_arg(0),
+            IsolationFixture.place_arg(2, .Inout), IsolationFixture.value_arg(0),
         ]),
-    ], 1)
-    IsolationFixture.assert_fault(fx.module, local, .UseUninit, 5)?
+        vo_load(3, vo_root(2)),
+    ], 3)
+    IsolationFixture.assert_fault(fx.module, written, .UseUninit, 6)?
 
     let tuple = IsolationFixture.after_drop(IsolationFixture.default_slots(3), [3, 3, 0, 8], [
         IsolationFixture.capture_root(),
@@ -503,15 +529,6 @@ test "a helper can relay through a carrier, a local copy, a tuple or a nested ca
         IsolationFixture.call_helper([IsolationFixture.value_arg(3)]),
     ], 1)
     IsolationFixture.assert_fault(fx.module, tuple, .UseUninit, 5)?
-
-    let nested = IsolationFixture.after_drop(IsolationFixture.default_slots(3), [3, 3, 0], [
-        IsolationFixture.make_stack([
-            IsolationFixture.place_arg(0, .Read), IsolationFixture.place_arg(1, .Read),
-        ]),
-        IsolationFixture.call_helper([IsolationFixture.value_arg(0)]),
-        vo_load(1, vo_root(1)),
-    ], 1)
-    IsolationFixture.assert_fault(fx.module, nested, .UseUninit, 4)?
 }
 
 test "plain CCall bails while RuntimeArg CCall matches rewritten Call" {
@@ -615,31 +632,31 @@ test "the original closure, an unknown result and an overwritten inout still req
     IsolationFixture.assert_fault(fx.module, overwritten, .UseUninit, 4)?
 }
 
-test "a relayed mutable capture still kills a live str loan when p runs" {
+test "a relayed mutable capture kills a live str loan when p runs, and one passed beside p does not" {
     let fx = IsolationFixture.new()
-    let cb_param = compiler.BirFnParam { ty: 3, convention: .Read }
-    fx.module.types.push(.Closure { params: [cb_param], ret: 0 })
     let plain = compiler.RcFlags { borrowed: false, needs_zero: false }
     let borrowed = compiler.RcFlags { borrowed: true, needs_zero: false }
-    let insts: Vec<compiler.BirInst> = [
-        IsolationFixture.make_stack([IsolationFixture.place_arg(0, .Inout)]),
-        vo_load(1, vo_root(1)),
-        IsolationFixture.call_fn(2, 1, [IsolationFixture.value_arg(0)]),
-        vo_inst(.MakeFn { dst: 6, code: 0, captures: [] }, .None),
-        vo_read(3, vo_root(0)),
-        IsolationFixture.call_fn(4, 1, [IsolationFixture.value_arg(6)]),
-        vo_inst(.StrLen { dst: 5, src: 3 }, .None),
-    ]
-    let reg_flags: Vec<compiler.RcFlags> = [plain, plain, plain, borrowed, plain, plain, plain]
-    let entry: Vec<compiler.SlotState> = [.Init, .Init]
-    let rows: Vec<compiler.InstOwnership> = [
-        vo_io(), vo_io(), vo_io(), vo_io(), vo_io(), vo_io(), vo_dead(3),
-    ]
-    let func = vo_fn(
-        IsolationFixture.default_slots(13), [3, 13, 0, 1, 0, 2, 3], move insts, 5,
-        reg_flags, [plain, plain], entry, rows,
-    )
-    IsolationFixture.assert_fault(fx.module, func, .LenderKilled, 5)?
+    for relayed in [true, false] {
+        let slots = IsolationFixture.default_slots(3)
+        slots.push(IsolationFixture.slot(2, 7, .ParamBorrow))
+        let beside = if relayed { IsolationFixture.place_arg(2, .Read) } else { IsolationFixture.value_arg(1) }
+        let insts: Vec<compiler.BirInst> = [
+            IsolationFixture.make_stack([IsolationFixture.place_arg(0, .Inout)]),
+            vo_load(1, vo_root(1)),
+            IsolationFixture.call_helper([IsolationFixture.value_arg(0), beside]),
+            vo_read(3, vo_root(0)),
+            IsolationFixture.call_fn(4, 1, []),
+            vo_inst(.StrLen { dst: 5, src: 3 }, .None),
+        ]
+        let func = vo_fn(
+            move slots, [3, 3, 0, 1, 0, 2], move insts, 5,
+            [plain, plain, plain, borrowed, plain, plain], [plain, plain, plain],
+            [.Init, .Init, .Init],
+            [vo_io(), vo_io(), vo_io(), vo_io(), vo_io(), vo_dead(3)],
+        )
+        if relayed { IsolationFixture.assert_fault(fx.module, func, .LenderKilled, 4)? }
+        else { IsolationFixture.verify_own(fx.module, func)? }
+    }
 }
 
 test "raw alias hazards and atomic stores bail out of incoming callback isolation" {
@@ -900,11 +917,12 @@ test "BufPushWithinCap propagates local captures to both the buffer and returned
             IsolationFixture.value_arg(1),
         ]),
     ], 1)
-    assert IsolationFixture.caps(fx.module, ok_func)?.slots[1] == 0
+    let ok_caps = IsolationFixture.caps(fx.module, ok_func)?
+    assert ok_caps.slots[1] == 0 && ok_caps.slots[2] == 0 && ok_caps.regs[6] == 0
 
-    let dst_slots = IsolationFixture.default_slots(3)
-    dst_slots.push(IsolationFixture.slot(2, 9, .Local))
-    let via_dst = IsolationFixture.after_drop(move dst_slots, [3, 3, 0, 3, 2, 9, 13], [
+    let push_slots = IsolationFixture.default_slots(3)
+    push_slots.push(IsolationFixture.slot(2, 9, .Local))
+    let pushed = IsolationFixture.after_drop(move push_slots, [3, 3, 0, 3, 2, 9, 13], [
         IsolationFixture.capture_root(),
         vo_inst(.MakeFn { dst: 3, code: 0, captures: [] }, .None),
         IsolationFixture.u64_const(4, 1),
@@ -913,28 +931,13 @@ test "BufPushWithinCap propagates local captures to both the buffer and returned
         vo_inst(.BufPushWithinCap { dst: 6, enum_hash: 3, place: vo_root(2), elem: 0 }, .None),
         vo_load(1, vo_root(1)),
         IsolationFixture.call_helper([
-            IsolationFixture.value_arg(6), IsolationFixture.value_arg(1),
+            IsolationFixture.place_arg(2, .Read),
+            IsolationFixture.value_arg(6),
+            IsolationFixture.value_arg(1),
         ]),
     ], 1)
-    assert (IsolationFixture.caps(fx.module, via_dst)?.slots[1] & CAP_UNK) != 0
-    IsolationFixture.assert_fault(fx.module, via_dst, .UseUninit, 9)?
-
-    let buf_slots = IsolationFixture.default_slots(3)
-    buf_slots.push(IsolationFixture.slot(2, 9, .Local))
-    let via_buf = IsolationFixture.after_drop(move buf_slots, [3, 3, 0, 3, 2, 9, 13], [
-        IsolationFixture.capture_root(),
-        vo_inst(.MakeFn { dst: 3, code: 0, captures: [] }, .None),
-        IsolationFixture.u64_const(4, 1),
-        vo_inst(.BufFilled { dst: 5, count: 4, elem_ty: 3, elem: 3 }, .None),
-        IsolationFixture.store(vo_root(2), 5),
-        vo_inst(.BufPushWithinCap { dst: 6, enum_hash: 3, place: vo_root(2), elem: 0 }, .None),
-        vo_load(1, vo_root(1)),
-        IsolationFixture.call_helper([
-            IsolationFixture.place_arg(2, .Read), IsolationFixture.value_arg(1),
-        ]),
-    ], 1)
-    assert (IsolationFixture.caps(fx.module, via_buf)?.slots[1] & CAP_UNK) != 0
-    IsolationFixture.assert_fault(fx.module, via_buf, .UseUninit, 9)?
+    let push_caps = IsolationFixture.caps(fx.module, pushed)?
+    assert push_caps.slots[1] == 0 && push_caps.slots[2] == 1 && push_caps.regs[6] == 1
 }
 
 test "indirect slice store, indirect mutable capture, and RtBindBorrow bail out" {
@@ -955,7 +958,7 @@ test "indirect slice store, indirect mutable capture, and RtBindBorrow bail out"
         dst: 3, elem_ty: 3, place: vo_root(2), start: 4, end: 6,
         writable: true, bounds: .Checked,
     }
-    let store_func = IsolationFixture.after_drop(slots.clone(), [3, 3, 9, 11, 2, 3, 2], [
+    let store_func = IsolationFixture.after_drop(move slots, [3, 3, 9, 11, 2, 3, 2], [
         IsolationFixture.capture_root(),
         zero.clone(),
         vo_inst(.MakeFn { dst: 5, code: 0, captures: [] }, .None),
@@ -969,9 +972,27 @@ test "indirect slice store, indirect mutable capture, and RtBindBorrow bail out"
     ], 1)
     assert (IsolationFixture.caps(fx.module, store_func)?.slots[1] & CAP_UNK) != 0
 
+    // `bir_rt_bind_value_ok` rejects `View<Closure>`, so borrow an empty copy struct:
+    // `vb_can_hold_closure` still treats `.Struct` as callable-holding on `module.types`,
+    // and initializing it with `MakeStruct` leaves only `RtBindBorrow` to set `ISOLATION_BOTH`.
+    // Its slice serves the mutable capture: no closure may be captured that way.
+    let plain_id = compiler.layout_hash_str("fixture.Plain")
+    fx.module.refs.push(.Layout(plain_id))
+    fx.module.types.push(.Struct(3))
+    fx.module.types.push(.View(14))
+    fx.module.structs.push(compiler.BirStructDef {
+        def: 3, fields: [], field_ranges: [], copy: true,
+    })
+    fx.module.types.push(.Slice(14))
+
     // Call sibling c0 (not indirect mut capture c2) so only the indirect-capture check bails.
-    let cap_in = compiler.BirCallArg.ByPlace { place: idx0, convention: .Inout }
-    let mut_cap = IsolationFixture.after_drop(move slots, [3, 3, 3, 11, 2, 0], [
+    let cap_slots = IsolationFixture.default_slots(3)
+    cap_slots.push(IsolationFixture.slot(2, 16, .Local))
+    let cap_idx = compiler.BirPlace {
+        root: 2, projections: [.Index { index: 4, elem_ty: 14, bounds: .Checked }],
+    }
+    let cap_in = compiler.BirCallArg.ByPlace { place: cap_idx, convention: .Inout }
+    let mut_cap = IsolationFixture.after_drop(move cap_slots, [3, 3, 3, 0, 2, 0], [
         zero,
         IsolationFixture.capture_root(),
         vo_inst(.MakeStackFn { dst: 2, code: 0, captures: [cap_in] }, .None),
@@ -980,16 +1001,6 @@ test "indirect slice store, indirect mutable capture, and RtBindBorrow bail out"
     ], 1)
     assert (IsolationFixture.caps(fx.module, mut_cap)?.slots[1] & CAP_UNK) != 0
 
-    // `bir_rt_bind_value_ok` rejects `View<Closure>`, so borrow an empty copy struct:
-    // `vb_can_hold_closure` still treats `.Struct` as callable-holding on `module.types`,
-    // and initializing it with `MakeStruct` leaves only `RtBindBorrow` to set `ISOLATION_BOTH`.
-    let plain_id = compiler.layout_hash_str("fixture.Plain")
-    fx.module.refs.push(.Layout(plain_id))
-    fx.module.types.push(.Struct(3))
-    fx.module.types.push(.View(14))
-    fx.module.structs.push(compiler.BirStructDef {
-        def: 3, fields: [], field_ranges: [], copy: true,
-    })
     let bind_slots = IsolationFixture.default_slots(3)
     bind_slots.push(IsolationFixture.slot(2, 14, .Local))
     let bind = IsolationFixture.after_drop(move bind_slots, [3, 3, 0, 14, 15, 15], [
@@ -1002,4 +1013,117 @@ test "indirect slice store, indirect mutable capture, and RtBindBorrow bail out"
         vo_load(1, vo_root(1)),
     ], 1)
     assert (IsolationFixture.caps(fx.module, bind)?.slots[1] & CAP_UNK) != 0
+}
+
+/// A struct with an `fn` field (`Hooks { run: fn(), kept: str }`, type 13) beside `x`.
+priv fn IsolationFixture.with_hooks() -> IsolationFixture {
+    let fx = IsolationFixture.new()
+    fx.module.refs.push(.Layout { id: compiler.layout_hash_str("fixture.Hooks") })
+    fx.module.types.push(.Struct { def: 3 })
+    fx.module.structs.push(compiler.BirStructDef {
+        def: 3,
+        fields: [compiler.BirField { name: "run", ty: 4 }, compiler.BirField { name: "kept", ty: 1 }],
+        field_ranges: [.None, .None],
+    })
+    fx
+}
+
+test "a holder of a plain function never runs the closures of the frame it is lent to" {
+    let fx = IsolationFixture.with_hooks()
+    for kind in [compiler.BirSlotKind.ParamInout, compiler.BirSlotKind.ParamBorrow] {
+        let slots = IsolationFixture.default_slots(3)
+        slots.push(IsolationFixture.slot(2, 13, kind))
+        let conv: compiler.ParamConvention = if kind is .ParamInout { .Inout } else { .Read }
+        let func = IsolationFixture.build_fn(move slots, [3, 0, 0], [
+            IsolationFixture.capture_root(),
+            vo_inst(.Call { dst: 1, callee: 0, args: [IsolationFixture.value_arg(0)] }, .None),
+            vo_drop(vo_root(0)),
+            IsolationFixture.call_helper([IsolationFixture.place_arg(2, conv)]),
+        ], 2)
+        IsolationFixture.verify_own(fx.module, func)?
+    }
+}
+
+/// Whether the structural pass refuses `func` with `ParamType` at instruction `at`.
+priv fn IsolationFixture.refuses(
+    module: compiler.BirModule, func: compiler.BirFunction, at: u32,
+) -> bool {
+    let memo = own_memo(module)
+    try {
+        let _ = build_bir_cfg_structural(module, func, mut memo, false, false)?
+        false
+    } catch {
+        fault => fault.inst == at && fault.kind is .Structural { rule: .ParamType }
+    }
+}
+
+test "no closure with an environment enters an fn value" {
+    let fx = IsolationFixture.new()
+    fx.module.types.push(.Closure { params: [compiler.BirFnParam { ty: 4, convention: .Read }], ret: 0 })
+    let plain = IsolationFixture.make_stack([])
+    let with_env = IsolationFixture.capture_root()
+
+    // A call through `p: (fn()) -> ()`, from a register and from a local slot.
+    for (make, refused) in [(plain, false), (with_env, true)] {
+        let direct = IsolationFixture.build_fn(IsolationFixture.default_slots(13), [3, 13, 0], [
+            make.clone(),
+            vo_load(1, vo_root(1)),
+            IsolationFixture.call_fn(2, 1, [IsolationFixture.value_arg(0)]),
+        ], 2)
+        assert IsolationFixture.refuses(fx.module, direct, 2) == refused
+        if !refused { IsolationFixture.verify_own(fx.module, direct)? }
+
+        let slots = IsolationFixture.default_slots(13)
+        slots.push(IsolationFixture.slot(2, 3, .Local))
+        let stored = IsolationFixture.build_fn(move slots, [3, 13, 0], [
+            make.clone(),
+            IsolationFixture.store(vo_root(2), 0),
+            vo_load(1, vo_root(1)),
+            IsolationFixture.call_fn(2, 1, [IsolationFixture.place_arg(2, .Read)]),
+        ], 2)
+        assert IsolationFixture.refuses(fx.module, stored, 3) == refused
+    }
+
+    // A closure handed in from outside has an environment this frame knows nothing about.
+    let slots = IsolationFixture.default_slots(13)
+    slots.push(IsolationFixture.slot(2, 3, .ParamBorrow))
+    let passed_on = IsolationFixture.build_fn(move slots, [3, 13, 0], [
+        vo_load(0, vo_root(2)),
+        vo_load(1, vo_root(1)),
+        IsolationFixture.call_fn(2, 1, [IsolationFixture.value_arg(0)]),
+    ], 2)
+    assert IsolationFixture.refuses(fx.module, passed_on, 2)
+
+    // Neither does one enter through the heap environment of a made function.
+    let kept = IsolationFixture.build_fn(IsolationFixture.default_slots(3), [3, 4], [
+        IsolationFixture.capture_root(),
+        vo_inst(.MakeFn { dst: 1, code: 0, captures: [0] }, .None),
+    ], 1)
+    assert IsolationFixture.refuses(fx.module, kept, 1)
+}
+
+test "no closure gets an environment that another one can be written into" {
+    let fx = IsolationFixture.new()
+    fx.module.types.push(.View { elem: 5 })
+    fx.module.types.push(.View { elem: 3 })
+    // A closure, a struct with one and a list of them, read and changed.
+    for ty in [3u32, 7, 9] {
+        for (convention, refused) in [(compiler.ParamConvention.Read, false), (compiler.ParamConvention.Inout, true)] {
+            let slots = IsolationFixture.default_slots(3)
+            slots.push(IsolationFixture.slot(2, ty, .Local))
+            let func = IsolationFixture.build_fn(move slots, [3, 0], [
+                IsolationFixture.make_stack([IsolationFixture.place_arg(2, convention)]), vo_unit(1),
+            ], 1)
+            assert IsolationFixture.refuses(fx.module, func, 0) == refused
+        }
+    }
+    // What is read can still lead to a place to write: `mut`, a view of one, a slice.
+    for (ty, refused) in [(5u32, true), (13u32, true), (11u32, true), (14u32, false)] {
+        let slots = IsolationFixture.default_slots(3)
+        slots.push(IsolationFixture.slot(2, ty, .Local))
+        let func = IsolationFixture.build_fn(move slots, [3, 0], [
+            IsolationFixture.make_stack([IsolationFixture.place_arg(2, .Read)]), vo_unit(1),
+        ], 1)
+        assert IsolationFixture.refuses(fx.module, func, 0) == refused
+    }
 }

@@ -64,6 +64,7 @@ pub struct OwnMemo {
     abi: compiler.AbiMemo
     borrow_types: Vec<bool>
     cap_types: Option<Vec<compiler.BirTypeNode>>
+    priv closure_types: Option<OwnClosureTypes> = .None
     linear_types: Vec<u8> = []
     view_only: buf<u8> = std.buf.new<u8>()
     view_seen: Vec<u64> = []
@@ -771,15 +772,46 @@ priv fn own_linear_shell(m: compiler.BirModule, mut memo: compiler.AbiMemo, lin:
     }
 }
 
+/// Which types can reach a stack closure, and through it the places that closure captured: a
+/// `Closure`, a nominal this module cannot resolve, and everything that holds one of the two by
+/// value or by reference. An `Fn` is not one of them. It outlives the frame that made it, so
+/// [[vb_req_fn_values_plain]] keeps every capture out of it, and a struct with an `fn` field stays
+/// as harmless to this frame's captures as one without.
 pub fn own_callable_carrier_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<bool> {
     let nt = m.types.len()
     let hold = Vec.filled(nt, false)
     let any = false
     for i in 0..nt {
+        if m.types[i] is .Fn { continue }
         if own_type_shape(m, memo, .FollowRef, i) is .Opaque { hold[i] = true; any = true }
     }
     if any { own_type_close(m, memo, .FollowRef, true, mut hold) }
     hold
+}
+
+/// The types with a `Closure` for certain in them, by value or by reference: every one (`hold`),
+/// and those where a write through a shared or copied value reaches it (`cells`).
+priv struct OwnClosureTypes { priv hold: Vec<bool>, priv cells: Vec<bool> }
+
+priv fn own_closure_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> OwnClosureTypes {
+    let nt = m.types.len()
+    let hold = [node is .Closure for node in m.types]
+    if !hold.contains(true) { return OwnClosureTypes { hold, cells: Vec.filled(nt, false) } }
+    own_type_close(m, memo, .FollowRef, true, mut hold)
+    let cells = [
+        hold[i] && match m.types[i] {
+            // A `Slice` does not say whether it is `[T]` or `mut [T]`.
+            .Mut(_) | .Slice(_) | .RuntimeCell { .. } => true
+            .Struct(def) => match compiler.memo_struct_row(memo, def) {
+                .Some(si) => m.structs[si.to_u64()].interior_mut
+                .None => false
+            }
+            _ => false
+        }
+        for i in 0..nt
+    ]
+    if cells.contains(true) { own_type_close(m, memo, .FollowRef, true, mut cells) }
+    OwnClosureTypes { hold, cells }
 }
 
 priv fn own_cap_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<compiler.BirTypeNode> {

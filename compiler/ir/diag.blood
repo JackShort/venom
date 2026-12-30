@@ -808,7 +808,7 @@ priv const BIR_OWN_RULES: [str; 14] = [
     "BIR ownership rule FillOccupied: storing into an already-initialized owning slot",
     "BIR ownership rule LivenessMismatch: register liveness disagrees with ownership plan",
     "BIR ownership rule SlotMismatch: slot state disagrees across control-flow merge",
-    "BIR ownership rule UseUninit: reading from an uninitialized or already-moved slot",
+    "BIR ownership rule UseUninit: the lowered code may read a value that was already moved or has ended. The ownership check accepted this body, so the fault is the compiler's: report it. Until it is fixed, keep a `.clone()` for the use after the move",
     "BIR ownership rule BorrowedWrite: this needs to change a value that can only be read here (such as a `for` element), or to move something out of it: `.clone()` the part you need, or own the value first (`for x in move xs`, a `move` parameter, or both)",
     "BIR ownership rule LenderKilled: the compiler can't rule out that a view is still used after the value it points into is changed, moved or freed: keep a copy instead (`.clone()`, `.to_owned()` on a `view`, `.to_vec()` on a `[T]` slice), give a temporary value its own `let`, or finish with the view first",
     "BIR ownership rule BorrowWithoutLoan: borrowed value used without an active loan",

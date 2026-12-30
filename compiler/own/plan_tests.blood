@@ -1110,8 +1110,8 @@ test "own plan gate: non-standing slice elements stay copied across loan-propaga
         ("fn adrop(mut h: SlHolder, idx: u64) -> u64 { let m = SlMap { keys: std.buf_new<str>(), vals: std.buf_new<SlEntry>(), growth: 0u64 }; let x = sl_vals(m)[idx]; sl_touch_h(mut h, x); sl_drop_m(move m); h.v.key.len }", ".adrop", 1u64),
         ("fn ahof(mut m: SlMap, mut h: SlHolder, idx: u64) -> u64 { let x = sl_vals(m)[idx]; let _ = sl_hof_e(x, |it: SlEntry| -> u64 { h.n = it.key.len; 0u64 }); m.growth = 1u64; h.v.key.len }", ".ahof", 2u64),
         // Once a `mut`-capturing borrow-bearing closure exists in the body, `verify_bir` seeds
-        // `CAP_UNK` on `fn(..)` and struct/enum parameters, so later calls like `sl_fn_e` and
-        // `sl_consume` must also keep the staged slice read copied.
+        // `CAP_UNK` on struct/enum parameters and the plan treats every call alike, so later calls
+        // like `sl_fn_e` and `sl_consume` also keep the staged slice read copied.
         ("fn afn(mut m: SlMap, mut h: SlHolder, old: SlEntry, cb: fn(SlEntry) -> u64, idx: u64) -> u64 { let _ = sl_hof_e(old, |it: SlEntry| -> u64 { h.n = it.key.len; 0u64 }); let x = sl_vals(m)[idx]; let _ = sl_fn_e(x, cb); m.growth = 1u64; h.v.key.len }", ".afn", 2u64),
         ("fn acons(mut m: SlMap, mut h: SlHolder, other: SlEntry, idx: u64) -> u64 { let _ = sl_hof_e(other, |it: SlEntry| -> u64 { h.n = it.key.len; 0u64 }); let e = sl_vals(m)[idx]; let _ = sl_consume(other, e); m.growth = 1u64; h.v.key.len }", ".acons", 2u64),
         ("fn abuf(mut b: buf<SlEntry>, mut h: SlHolder, idx: u64) -> u64 { let e = std.buf_slice<SlEntry>(b, 0u64, 1u64)[idx]; sl_touch_h(mut h, e); std.buf_truncate<SlEntry>(mut b, 0u64); h.v.key.len }", ".abuf", 1u64),

@@ -404,11 +404,13 @@ pub const CAP_UNK: u64 = 1u64 << 63
 pub struct VbCapPlace { place: compiler.BirPlace, mutates: bool }
 pub struct VbCapMap { all: Vec<VbCapPlace>, has_mut: bool, regs: Vec<u64>, slots: Vec<u64> }
 
+/// Whether a value of `ty` can reach a stack closure. An `Fn` cannot: [[vb_req_fn_values_plain]]
+/// keeps every closure with an environment out of one.
 priv fn vb_can_hold_closure(types: Vec<compiler.BirTypeNode>, ty: u32, depth: u32) -> bool {
     if depth > 8 || ty.to_u64() >= types.len() { return true }
     match types[ty.to_u64()] {
         compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
-        | compiler.BirTypeNode.Str | compiler.BirTypeNode.Simd => false
+        | compiler.BirTypeNode.Str | compiler.BirTypeNode.Simd | compiler.BirTypeNode.Fn => false
         compiler.BirTypeNode.Array { elem, .. } | compiler.BirTypeNode.Slice { elem }
         | compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.View { elem }
         | compiler.BirTypeNode.Mut { elem } => vb_can_hold_closure(types, elem, depth + 1)
@@ -435,15 +437,15 @@ priv fn is_frame_slot(kind: compiler.BirSlotKind) -> bool {
     kind is .Local | .Temp
 }
 
-/// Whether `slot` is a bare incoming `Closure` or `Fn` parameter (`ParamBorrow`, `ParamValue`,
-/// or `ParamSink`).
-pub fn is_bare_callable_param(
+/// Whether `slot` is a bare incoming `Closure` parameter (`ParamBorrow`, `ParamValue`, or
+/// `ParamSink`).
+pub fn is_bare_closure_param(
     types: Vec<compiler.BirTypeNode>,
     slot: compiler.BirSlot,
 ) -> bool {
     let type_index = slot.ty.to_u64()
     let is_param = slot.kind is .ParamBorrow | .ParamValue | .ParamSink
-    is_param && type_index < types.len() && types[type_index] is .Closure | .Fn
+    is_param && type_index < types.len() && types[type_index] is .Closure
 }
 
 /// Merge `bits` into `table[index]`, returning `true` when at least one new bit is set.
@@ -499,7 +501,10 @@ priv fn call_op_mask(
     }
 }
 
-priv fn cap_args_deref_mut(op: compiler.BirOp) -> bool {
+/// Whether a call may write a closure through a mutable reference it is handed.
+priv fn cap_args_deref_mut(
+    types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, op: compiler.BirOp,
+) -> bool {
     let args = match op {
         .Call { args, .. } | .CCall { args, .. } | .CallFn { args, .. } => args
         _ => return false
@@ -507,9 +512,36 @@ priv fn cap_args_deref_mut(op: compiler.BirOp) -> bool {
     for arg in args {
         if arg is .ByPlace { place, convention }
             && !(convention is .Read)
-            && vb_place_deref_mut(place) {
+            && vb_place_deref_mut(place)
+            && vb_can_hold_closure(types, compiler.place_ty(f, place), 0) {
             break true
         }
+    } else { false }
+}
+
+/// Whether a call that gets both an incoming closure and one of this frame could leave the second
+/// where the first finds it again. A bare `Closure` offers no such place ([[vb_req_sealed_env]]);
+/// anything else that carries the incoming one might.
+priv fn call_may_relay(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    regs: Vec<u64>,
+    slots: Vec<u64>,
+    op: compiler.BirOp,
+) -> bool {
+    let args = match op {
+        .Call { args, .. } | .CCall { args, .. } | .CallFn { args, .. } => args
+        _ => return true
+    }
+    for arg in args {
+        let (ty, bits, writes) = match arg {
+            .ByValue { reg, .. } => (f.reg_types[reg.to_u64()], regs[reg.to_u64()], false)
+            .ByPlace { place, convention } => {
+                (compiler.place_ty(f, place), slots[place.root.to_u64()], convention is .Inout)
+            }
+        }
+        if (bits & ISOLATION_INCOMING) == 0 { continue }
+        if writes || ty.to_u64() >= types.len() || !(types[ty.to_u64()] is .Closure) { break true }
     } else { false }
 }
 
@@ -608,7 +640,7 @@ priv fn CaptureFlow.new(
     let slots = [
         if !slot_hold[i] || is_frame_slot(f.slots[i].kind) {
             0u64
-        } else if is_bare_callable_param(types, f.slots[i]) {
+        } else if is_bare_closure_param(types, f.slots[i]) {
             match mode {
                 .Isolation => ISOLATION_INCOMING
                 .Captures => match param_seed {
@@ -716,6 +748,8 @@ priv fn CaptureFlow.store_place(
 
 priv fn CaptureFlow.step_call(
     mut flow: CaptureFlow,
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
     all: Vec<VbCapPlace>,
     slot_hold: Vec<bool>,
     op: compiler.BirOp,
@@ -727,7 +761,11 @@ priv fn CaptureFlow.step_call(
         flow.changed = true
     }
     let call_mask = call_op_mask(flow.regs, flow.slots, op, flow.unknown)
-    if flow.mode is .Isolation && call_mask == ISOLATION_BOTH { return .Bail }
+    if flow.mode is .Isolation
+        && call_mask == ISOLATION_BOTH
+        && call_may_relay(types, f, flow.regs, flow.slots, op) {
+        return .Bail
+    }
     if call_mask == 0 { return .Continue }
     if flow.has_mut {
         match flow.mode {
@@ -770,7 +808,7 @@ priv fn CaptureFlow.step_call(
             .Isolation => ()
         }
     }
-    if cap_args_deref_mut(op) {
+    if cap_args_deref_mut(types, f, op) {
         return CaptureFlow.broadcast_slots(mut flow, slot_hold, call_mask)
     }
     .Continue
@@ -778,6 +816,7 @@ priv fn CaptureFlow.step_call(
 
 priv fn CaptureFlow.step(
     mut flow: CaptureFlow,
+    types: Vec<compiler.BirTypeNode>,
     f: compiler.BirFunction,
     cfg: BirCfg,
     all: Vec<VbCapPlace>,
@@ -877,7 +916,7 @@ priv fn CaptureFlow.step(
         .Call | .CallFn | .CCall => {
             // Non-`RuntimeArg` `CCall` already bailed in isolation via `has_field_alias_hazard`;
             // `RuntimeArg` (`blood_arg`) rewrites to `BirOp.Call` in `compiler/link/decoded.blood`.
-            if CaptureFlow.step_call(mut flow, all, slot_hold, op) is .Bail { return .Bail }
+            if CaptureFlow.step_call(mut flow, types, f, all, slot_hold, op) is .Bail { return .Bail }
             CaptureFlow.mark_unknown_defs(mut flow, cfg, reg_hold, inst_index, op)
         }
         .DropSlot | .BufTruncate | .BufDropFrom | .BufGrowU8
@@ -906,6 +945,7 @@ priv fn CaptureFlow.step(
 
 priv fn CaptureFlow.run(
     mut flow: CaptureFlow,
+    types: Vec<compiler.BirTypeNode>,
     f: compiler.BirFunction,
     cfg: BirCfg,
     all: Vec<VbCapPlace>,
@@ -919,7 +959,7 @@ priv fn CaptureFlow.run(
         for block in f.blocks {
             for inst in block.insts {
                 let outcome = CaptureFlow.step(
-                    mut flow, f, cfg, all, reg_hold, slot_hold, inst_index, inst.op,
+                    mut flow, types, f, cfg, all, reg_hold, slot_hold, inst_index, inst.op,
                 )
                 if outcome is .Bail { return .Bail }
                 inst_index += 1
@@ -929,10 +969,11 @@ priv fn CaptureFlow.run(
     }
 }
 
-/// Decide whether bare incoming callable parameters can skip the initial `CAP_UNK` seed.
-/// At entry they cannot hold a `MakeStackFn` of this activation, so keeping them clear is sound
-/// while incoming and local callables stay disjoint (no relay through a call, non-local store,
-/// indirect write, `@interior_mut` slot or register, raw-alias hazard, or callable slice alias).
+/// Decide whether bare incoming closure parameters can skip the initial `CAP_UNK` seed.
+/// At entry they cannot hold a `MakeStackFn` of this activation, and their environments never take
+/// one up later ([[vb_req_sealed_env]]), so keeping them clear is sound while no other place
+/// brings the two together (no relay through a carrier, non-local store, indirect write,
+/// `@interior_mut` slot or register, raw-alias hazard, or closure slice alias).
 /// Requires a structural CFG with CSR tables: only `build_bir_cfg_structural_cbs` seeds
 /// `@interior_mut` slot and register flags and validates operand bounds up front.
 priv fn CaptureFlow.solve_param_seed(
@@ -949,23 +990,21 @@ priv fn CaptureFlow.solve_param_seed(
     }
     let slot_count = f.slots.len()
     let has_candidate = for i in 0..slot_count {
-        if slot_hold[i] && is_bare_callable_param(types, f.slots[i]) { break true }
+        if slot_hold[i] && is_bare_closure_param(types, f.slots[i]) { break true }
     } else { false }
     if !has_candidate { return .Unknown }
     let probe = CaptureFlow.new(
         types, f, cfg, .Isolation, .Unknown, has_mut, reg_hold, slot_hold,
     )
-    match CaptureFlow.run(mut probe, f, cfg, all, reg_hold, slot_hold) {
+    match CaptureFlow.run(mut probe, types, f, cfg, all, reg_hold, slot_hold) {
         .Continue => .Isolated
         .Bail => .Unknown
     }
 }
 
-priv fn vb_cap_map_with_defs(
-    types: Vec<compiler.BirTypeNode>,
-    f: compiler.BirFunction,
-    cfg: BirCfg,
-) -> VbCapMap {
+/// Every place a stack closure of `f` captures, in instruction order: the capture ids of
+/// [[VbCapMap]].
+priv fn vb_stack_captures(f: compiler.BirFunction) -> Vec<VbCapPlace> {
     let all: Vec<VbCapPlace> = []
     for block in f.blocks {
         for inst in block.insts {
@@ -981,6 +1020,15 @@ priv fn vb_cap_map_with_defs(
             }
         }
     }
+    all
+}
+
+priv fn vb_cap_map_with_defs(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+) -> VbCapMap {
+    let all = vb_stack_captures(f)
     if all.len() == 0 { return VbCapMap { all, has_mut: false, regs: [], slots: [] } }
     let reg_count = f.reg_types.len()
     let slot_count = f.slots.len()
@@ -993,8 +1041,160 @@ priv fn vb_cap_map_with_defs(
     let solved = CaptureFlow.new(
         types, f, cfg, .Captures, param_seed, has_mut, reg_hold, slot_hold,
     )
-    let _ = CaptureFlow.run(mut solved, f, cfg, all, reg_hold, slot_hold)
+    let _ = CaptureFlow.run(mut solved, types, f, cfg, all, reg_hold, slot_hold)
     VbCapMap { all, has_mut, regs: move solved.regs, slots: move solved.slots }
+}
+
+/// Union of the bits held by every `Closure` in `args[from..to]` that `to_fn` says feeds an `Fn`
+/// formal ([[compiler.read_callable_pair]] lets the pair cross a `Read` argument).
+priv fn vb_fn_formal_bits(
+    m: compiler.BirModule,
+    f: compiler.BirFunction,
+    args: Vec<compiler.BirCallArg>,
+    from: u64,
+    to: u64,
+    held: CaptureBits,
+    to_fn: u64 -> bool,
+) -> u64 {
+    let bits: u64 = 0
+    for i in from..to {
+        let (ty, has) = match args[i] {
+            .ByValue { reg, .. } => (f.reg_types[reg.to_u64()], held.regs[reg.to_u64()])
+            .ByPlace { place, .. } => (compiler.place_ty(f, place), held.slots[place.root.to_u64()])
+        }
+        if has != 0 && m.types[ty.to_u64()] is .Closure && to_fn(i - from) { bits = bits | has }
+    }
+    bits
+}
+
+/// The capture bits of every register and slot, as [[vb_fn_entry_bits]] reads them.
+priv struct CaptureBits { priv regs: Vec<u64>, priv slots: Vec<u64> }
+
+/// Union of the bits `op` moves out of closures and into `Fn` values. `closures` are the types
+/// that hold a `Closure` ([[own_closure_types]]).
+priv fn vb_fn_entry_bits(
+    m: compiler.BirModule,
+    abi: compiler.AbiMemo,
+    closures: Vec<bool>,
+    f: compiler.BirFunction,
+    op: compiler.BirOp,
+    held: CaptureBits,
+) -> u64 {
+    match op {
+        .MakeFn { captures, .. } => {
+            let bits: u64 = 0
+            for reg in captures {
+                if closures[f.reg_types[reg.to_u64()].to_u64()] { bits = bits | held.regs[reg.to_u64()] }
+            }
+            bits
+        }
+        .Call { callee, args, .. } => {
+            let row = compiler.fn_row(abi.functions, callee) ?? return 0
+            let formals = m.functions[row].function.params
+            vb_fn_formal_bits(m, f, args, 0, args.len(), held) { i => m.types[formals[i].ty.to_u64()] is .Fn }
+        }
+        .CallFn { callee, args, .. } => match m.types[f.reg_types[callee.to_u64()].to_u64()] {
+            .Fn { params, .. } | .Closure { params, .. } => {
+                vb_fn_formal_bits(m, f, args, 0, args.len(), held) { i => m.types[params[i].ty.to_u64()] is .Fn }
+            }
+            _ => 0
+        }
+        .CCall { sig, args, .. } => {
+            let bits: u64 = 0
+            let at: u64 = 0
+            for param in sig.params {
+                let index = match param {
+                    .Callback { index } | .Block { index, .. } => index
+                    _ => { at += 1; continue }
+                }
+                let cb = sig.callbacks[index.to_u64()]
+                let from = at
+                at += cb.captures
+                let .Some(target) = cb.target else { continue }
+                let .Some(row) = compiler.fn_row(abi.functions, target) else { continue }
+                let formals = m.functions[row].function.params
+                bits = bits | vb_fn_formal_bits(m, f, args, from, at, held) { i =>
+                    m.types[formals[cb.params.len() + i].ty.to_u64()] is .Fn
+                }
+            }
+            bits
+        }
+        _ => 0
+    }
+}
+
+/// An `Fn` value can be stored and returned, so it outlives the frame that made it. Refuse every
+/// way a closure with an environment, or one handed in from outside, could enter one: as the
+/// argument of an `Fn` formal, or inside the heap environment of a `MakeFn`. This is what lets
+/// [[own_callable_carrier_types]] leave `Fn` out. Runs after the per-op type rules, so every
+/// operand is in range and every call has as many arguments as formals.
+priv fn vb_req_fn_values_plain(
+    m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, mut om: OwnMemo,
+) fails { BirFault } {
+    if om.closure_types is .None { om.closure_types = .Some(own_closure_types(m, om.abi)) }
+    let .Some(OwnClosureTypes { hold: closures, .. }) = om.closure_types else { return }
+    if !f.reg_types.any(|ty| closures[ty.to_u64()]) && !f.slots.any(|slot| closures[slot.ty.to_u64()]) { return }
+    let reg_count = f.reg_types.len()
+    let slot_count = f.slots.len()
+    let any = CaptureBits { regs: Vec.filled(reg_count, 1u64), slots: Vec.filled(slot_count, 1u64) }
+    let enters: u64 = 0
+    for block in f.blocks {
+        for inst in block.insts { enters = enters | vb_fn_entry_bits(m, om.abi, closures, f, inst.op, any) }
+    }
+    if enters == 0 { return }
+    let types = own_cap_types(m, om.abi)
+    let all = vb_stack_captures(f)
+    let has_mut = for capture in all { if capture.mutates { break true } } else { false }
+    let reg_hold = [vb_can_hold_closure(types, f.reg_types[i], 0) for i in 0..reg_count]
+    let slot_hold = [vb_can_hold_closure(types, f.slots[i].ty, 0) for i in 0..slot_count]
+    let flow = CaptureFlow.new(
+        types, f, cfg, .Captures, .Unknown, has_mut, reg_hold, slot_hold,
+    )
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is .MakeStackFn { dst, captures, .. } && captures.len() != 0 {
+                CaptureFlow.merge_reg(mut flow, dst, CAP_UNK)
+            }
+        }
+    }
+    let _ = CaptureFlow.run(mut flow, types, f, cfg, all, reg_hold, slot_hold)
+    let held = CaptureBits { regs: move flow.regs, slots: move flow.slots }
+    for bi in 0..f.blocks.len() {
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            if vb_fn_entry_bits(m, om.abi, closures, f, insts[ii].op, held) != 0 {
+                fail struct_fault(bi, ii, compiler.VerifyRule.ParamType, insts[ii].origin)
+            }
+        }
+    }
+}
+
+/// Closures are second class: none is stored after it is made. Refuse a stack closure whose
+/// environment hands its body a closure it can write, be it captured `Inout` or behind a `Mut`, a
+/// slice or an interior-mutable cell. So the environment of a closure never comes to hold another
+/// one later, and a call leaves the closures handed in from outside as they were
+/// ([[call_may_relay]]).
+priv fn vb_req_sealed_env(
+    m: compiler.BirModule, f: compiler.BirFunction, mut om: OwnMemo,
+) fails { BirFault } {
+    for bi in 0..f.blocks.len() {
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            let .MakeStackFn { captures, .. } = insts[ii].op else { continue }
+            if captures.len() == 0 { continue }
+            if om.closure_types is .None { om.closure_types = .Some(own_closure_types(m, om.abi)) }
+            let .Some(OwnClosureTypes { hold, cells }) = om.closure_types else { return }
+            for capture in captures {
+                let (ty, writes) = match capture {
+                    .ByValue { reg, .. } => (f.reg_types[reg.to_u64()], false)
+                    .ByPlace { place, convention } => (compiler.place_ty(f, place), !(convention is .Read))
+                }
+                if cells[ty.to_u64()] || (writes && hold[ty.to_u64()]) {
+                    fail struct_fault(bi, ii, compiler.VerifyRule.ParamType, insts[ii].origin)
+                }
+            }
+        }
+    }
 }
 
 priv fn vb_ty_no_inline_borrow(m: compiler.BirModule, abi: compiler.AbiMemo, ty: u32, depth: u32) -> bool {

@@ -1,0 +1,130 @@
+/// End-to-end coverage for a frame that passes its own closures around and then uses, moves or drops
+/// what they captured, while it also has an `fn` value in a struct or a closure from outside: none
+/// of the later calls reaches the captured value again. Checked in the VM and in dev and release
+/// programs. The answers of `??` on a place in a function result run beside them.
+namespace blood.drive
+
+/// `wrong()` is `0`, or the number of the first shape whose answer is wrong.
+priv const HOLDER_FIXTURE: str = """
+namespace holder
+
+struct Hooks { run: fn(u32) -> u32, live: Vec<str> }
+@derive(Copy)
+struct Pos { x: u64, y: u64 }
+struct Look { clip: Option<str>, alt: Option<str>, name: str, spot: Option<Pos>, at: Pos }
+
+fn hooks() -> Hooks { Hooks { run: { x => x + 1u32 }, live: [] } }
+fn call(f: () -> u64) -> u64 { f() }
+fn both(cb: () -> u64, f: () -> u64) -> u64 { cb() + f() }
+fn edit(f: (mut str) -> ()) { let s = "x".clone(); f(mut s) }
+fn text(n: u64) -> str { "a text too long to be kept inside its own value $$n" }
+
+/// The block exchanges the local, which moves on.
+fn swapped(mut h: Hooks, move held: str) {
+    let next = move held
+    edit({ mut v => std.mem.swap(mut v, mut next) })
+    h.live.push(move next)
+}
+
+/// The block only reads it.
+fn read_then_moved(mut h: Hooks, move held: str) -> u64 {
+    let next = move held
+    let n = call({ => next.len() })
+    h.live.push(move next)
+    n + (h.run)(1u32).to_u64()
+}
+
+/// The captured payload is out of scope at the next call.
+fn payload(mut h: Hooks, o: Option<str>) -> u64 {
+    let n = 0u64
+    if o is .Some(r) { n = call({ => r.len() }) }
+    h.live.clear()
+    n
+}
+
+fn in_loop(mut h: Hooks, names: Vec<Option<str>>) -> u64 {
+    let n = 0u64
+    for name in names {
+        let .Some(x) = name else { continue }
+        n += call({ => x.len() })
+        h.live.push(x.clone())
+    }
+    n + h.live.len()
+}
+
+fn beside(cb: () -> u64, move held: str) -> u64 {
+    let next = move held
+    let a = both(cb, { => next.len() })
+    let b = call({ => cb() + next.len() })
+    let out = move next
+    a + b + cb() + out.len()
+}
+
+fn given(cb: (u64 -> u64) -> u64, move held: str) -> u64 {
+    let next = move held
+    let a = cb({ n => n + next.len() })
+    let out = move next
+    a + cb({ n => n }) + out.len()
+}
+
+fn changed(mut h: Hooks, cb: () -> u64) -> str {
+    let kept = text(0u64)
+    let n = cb()
+    let _ = both(cb, { => kept = text(n); 0u64 })
+    h.live.push(kept.clone())
+    let _ = cb()
+    kept
+}
+
+fn shown(l: Look) -> view str from { l } { l.clip ?? l.alt ?? "" }
+fn place(l: Look) -> view Pos from { l } { l.spot ?? l.at }
+fn placed(o: view Option<Pos>, p: Pos) -> view Pos from { o, p } { o ?? p }
+fn held(l: Look) -> view str from { l } { let clip = l.clip; clip ?? l.name }
+
+fn wrong() -> u8 {
+    let long = text(7u64)
+    let h = hooks()
+    swapped(mut h, long.clone())
+    if h.live.len() != 1u64 || h.live[0u64] != "x" { return 1u8 }
+    if read_then_moved(mut h, long.clone()) != long.len() + 2u64 || h.live[1u64] != long { return 2u8 }
+    if payload(mut h, .Some(long.clone())) != long.len() || h.live.len() != 0u64 { return 3u8 }
+    if in_loop(mut h, [.Some("a"), .None, .Some(long.clone())]) != long.len() + 3u64 { return 4u8 }
+    if beside({ => 1u64 }, long.clone()) != long.len() * 3u64 + 3u64 { return 5u8 }
+    if given({ f => f(1u64) }, long.clone()) != long.len() * 2u64 + 2u64 { return 6u8 }
+    let n = 3u64
+    if changed(mut h, { => n }) != text(3u64) || h.live[2u64] != text(3u64) { return 7u8 }
+    let l = Look { clip: .Some(long.clone()), alt: .None, name: "n", spot: .Some(Pos { x: 1u64, y: 2u64 }), at: Pos { x: 3u64, y: 4u64 } }
+    if shown(l) != long || held(l) != long { return 8u8 }
+    l.clip = .None
+    if shown(l) != "" || held(l) != "n" { return 9u8 }
+    if place(l).y != 2u64 || placed(l.spot, l.at).x != 1u64 { return 11u8 }
+    l.spot = .None
+    if place(l).y != 4u64 || placed(l.spot, l.at).x != 3u64 { return 12u8 }
+    l.alt = .Some("alt")
+    if shown(l) != "alt" { return 10u8 }
+    0u8
+}
+
+pub fn main() -> u8 { wrong() }
+
+test "each shape gives its answer" { assert wrong() == 0u8 }
+"""
+
+test "e2e: what a closure captured can move on beside an fn value and a closure from outside" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-holder")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+
+        let (root, db, std_lib, std_id) = sc_stage(dir, "holder", HOLDER_FIXTURE)?
+        tgt_test_with_std(db, root, "main.blood", .Vm, 1, mut std_lib, std_id)?
+        for dev in [true, false] {
+            let out = "$dir/out/holder-$dev"
+            sc_build(mut std_lib, std_id, db, root, .Build { entry: "holder.main", out: out.clone(), dev })?
+            let ran = std.sys.Process.run_status(std.sys.command(out))?
+            assert ran.status is .Code { code: 0 }
+        }
+    }
+}

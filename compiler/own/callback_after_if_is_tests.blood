@@ -16,6 +16,12 @@ priv struct CallbackTrace {
     priv post_forwarded: Vec<u32>
 }
 
+/// Whether `slot` is an incoming closure or `fn` value.
+priv fn is_callable_param(types: Vec<compiler.BirTypeNode>, slot: compiler.BirSlot) -> bool {
+    let is_param = slot.kind is .ParamBorrow | .ParamValue | .ParamSink
+    is_param && types[slot.ty.to_u64()] is .Closure | .Fn
+}
+
 /// Map each register loaded (or copied) from a bare incoming callable parameter to its slot index.
 priv fn collect_callable_param_regs(
     types: Vec<compiler.BirTypeNode>,
@@ -30,7 +36,7 @@ priv fn collect_callable_param_regs(
                     let di = dst.to_u64()
                     if root < f.slots.len()
                         && di < regs.len()
-                        && blood.prove.is_bare_callable_param(types, f.slots[root]) {
+                        && is_callable_param(types, f.slots[root]) {
                         regs[di] = .Some(place.root)
                     }
                 }
@@ -60,7 +66,7 @@ priv fn callable_param_slot_of_arg(
         }
         .ByPlace { place, .. } if place.projections.len() == 0 => {
             let root = place.root.to_u64()
-            if root < f.slots.len() && blood.prove.is_bare_callable_param(types, f.slots[root]) {
+            if root < f.slots.len() && is_callable_param(types, f.slots[root]) {
                 .Some(place.root)
             } else {
                 .None
@@ -305,4 +311,65 @@ test "two callbacks remain isolated after the same capture" {
     assert trace.saw_branch_before_post
     assert trace.post_direct.contains(1)
     assert trace.post_direct.contains(2)
+}
+
+test "a struct with an fn field after the captured local is moved or out of scope" {
+    for (holder, last) in [
+        ("h: Hooks", "tell(h)"),
+        ("mut h: Hooks", "tell(h)"),
+        ("mut h: Hooks", "edit(mut h)"),
+        ("h: Hooks", "(h.run)(1)"),
+    ] {
+        for body in [
+            "if whole is Opt.Some { value: name } { let _ = once({ => std.text.len(name) }) }",
+            "for x in xs { let Opt.Some { value: name } = x else { continue }; let _ = once({ => std.text.len(name) }) }",
+            """
+            let owned = std.text.concat("a", "b")
+            let _ = once({ => std.text.len(owned) })
+            let _ = take_str(move owned)
+            """,
+            """
+            let owned = std.text.concat("a", "b")
+            each([1, 2], { x => if x > 1 { owned = std.text.concat("c", "d") } })
+            let _ = take_str(move owned)
+            """,
+        ] {
+            let trace = run_callback_gate("""
+            priv struct Hooks { run: fn(u64) -> u64, kept: str }
+            priv fn tell(h: Hooks) -> u64 { std.text.len(h.kept) }
+            priv fn edit(mut h: Hooks) -> u64 { h.kept = "changed"; 1 }
+            priv fn probe(whole: Opt<str>, xs: [Opt<str>], ${holder}) -> u64 {
+                ${body}
+                ${last}
+            }
+            """, ".probe")?
+            assert trace.saw_capture
+        }
+    }
+}
+
+test "a callback that got a closure of this frame, after the captured local is moved" {
+    let own = """
+    let owned = std.text.concat("a", "b")
+    """
+    for pass in [
+        "both(read, { => std.text.len(owned) })",
+        "once({ => read(\"a\") + std.text.len(owned) })",
+    ] {
+        assert_post_direct("""
+        priv fn both(read: str -> u64, f: () -> u64) -> u64 { read("a") + f() }
+        priv fn probe(read: str -> u64) -> u64 {
+            ${own}
+            let n = ${pass}
+            n + take_str(move owned) + read("a")
+        }
+        """, 0)?
+    }
+    assert_post_direct("""
+    priv fn probe(ask: (u64 -> u64) -> u64) -> u64 {
+        ${own}
+        let n = ask({ x => x + std.text.len(owned) })
+        n + take_str(move owned) + ask({ x => x })
+    }
+    """, 0)?
 }

@@ -283,6 +283,47 @@ test "check/build parity: a plain entry closes green in both" {
     }
 }
 
+test "check/build parity: a body with a need may move what its closure captured, and both accept it" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            cbp_init()?
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("t", cbp_pkg("t", true, .User, "t.main"))]
+            let text = """
+namespace t
+service Log { fn put(n: u64) }
+layer Log.Live: Log { fn put(n: u64) { let _ = n } }
+enum Opt { None, Some { value: str } }
+struct Hooks { run: fn(u64) -> u64, kept: str }
+fn once(f: () -> u64) -> u64 { f() }
+fn both(cb: () -> u64, f: () -> u64) -> u64 { cb() + f() }
+fn tell(mut h: Hooks, o: Opt, cb: () -> u64, move held: str) needs { Log } {
+    if o is .Some { value } { Log.put(once({ => value.len })) }
+    let next = move held
+    Log.put(both(cb, { => next.len }))
+    h.kept = move next
+    Log.put((h.run)(cb()))
+}
+fn plain(mut h: Hooks, cb: () -> u64, move held: str) -> u64 {
+    let next = move held
+    let n = both(cb, { => next.len })
+    h.kept = move next
+    n + (h.run)(cb())
+}
+fn main() -> u8 {
+    let h = Hooks { run: { n => n }, kept: "" }
+    provide { Log.Live } { tell(mut h, .Some { value: "ab" }, { => 1u64 }, "cd") }
+    if plain(mut h, { => 1u64 }, "ef") == 4u64 { 0u8 } else { 1u8 }
+}
+"""
+            let units: Vec<(str, str, str)> = [("t/main.blood", "t", text)]
+            for mode in [CacheMode.Cold, CacheMode.Incremental] {
+                assert cbp_faults(pkgs, units, "t:t.main", .Some(.Access), "/cbp-cache-check", mode)?.len() == 0u64
+                assert cbp_faults(pkgs, units, "t:t.main", .Some(.Link), "/cbp-cache-build", mode)?.len() == 0u64
+            }
+        }
+    }
+}
+
 test "check and build both refuse recursive delegating provide cycles and accept finite ones" {
     let hdr = """
 namespace t

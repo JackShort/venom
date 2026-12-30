@@ -289,7 +289,7 @@ priv fn plan_add_rev_edge(from: u32, to: u32, mut head: Vec<u32>, mut edge_to: V
 /// call in `verify_bir_own` (`own_call_inout_loans` via a borrow-bearing `Inout` argument or
 /// mutable stack-closure capture, or `own_call_input_loans` via a borrow-bearing return type).
 /// When any `Op.Closure` in `g` captures a borrow-bearing target non-`View` (`!(how is View)`,
-/// matching `verify_bir`'s `CAP_UNK` capture propagation, which treats `Fn`, `Struct`, `Enum`, and
+/// matching `verify_bir`'s `CAP_UNK` capture propagation, which treats `Struct`, `Enum`, and
 /// `Closure` parameters as potential closure holders), every `Op.Call` is seeded conservatively so
 /// this check cannot drift from `vb_can_hold_closure`. Uses a single-pass reverse-edge adjacency
 /// list plus worklist (`O(ops + edges)`). Returns an empty `std.Worklist` when no
