@@ -49,6 +49,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 - `?` propagates: on `Result<T, E>`, returns `.Err(e)` in a `Result`-returning fn (same `E`), else
   raises `e` (`fails { E }`, `try`, or test; `E` an error type, not `str`). On `Option`, returns
   `.None` (only in an `Option`-returning fn). `??` defaults a failure/`.None` (right-assoc).
+  As the result of a `-> view T` fn, `x.name ?? ""` hands back the value in its place, not a copy.
   `try f()` or `try { .. }` without `catch` turns one error type into `Result<T, E>`.
 - `try { .. } catch { .. }`: name an enum error's variant; `|` joins patterns across error types;
   cover all or end `_ => ?` / `_ => v`. Postfix `expr catch { .. }` (same line) wraps the whole

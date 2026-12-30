@@ -358,3 +358,38 @@ fn ok_clone(o: view std.Option<str>) -> str { (o ?? "").clone() }
     let prp = blood.own.compile_probe_closed(lin_gen, ".p_read_plain")?.verdict
     assert pr == "linear_not_consumed" && pr == prp
 }
+
+test "`??` on a place in a function result lends the payload where it stands" {
+    let hdr = """
+${blood.own.STRICT_STD}
+namespace app;
+struct Part { text: str, n: u64 }
+@derive(Copy) struct Pos { x: u64, y: u64 }
+struct Look { clip: std.Option<str>, alt: std.Option<str>, part: std.Option<Part>, pos: std.Option<Pos>, name: str, gone: Part, at: Pos }
+fn owned_str() -> str { "hi".clone() }
+fn made() -> std.Option<str> { std.Option.Some { value: owned_str() } }
+fn ok_const(l: Look) -> view str from { l } { l.clip ?? "" }
+fn ok_return(l: Look) -> view str from { l } { return l.clip ?? "" }
+fn ok_field(l: Look) -> view str from { l } { l.clip ?? l.name }
+fn ok_chain(l: Look) -> view str from { l } { l.clip ?? l.alt ?? l.name }
+fn ok_view(o: view std.Option<str>) -> view str from { o } { o ?? "" }
+fn ok_struct(l: Look) -> view Part from { l } { l.part ?? l.gone }
+fn ok_copy(l: Look) -> view Pos from { l } { l.pos ?? l.at }
+fn ok_view_struct(o: view std.Option<Part>, p: Part) -> view Part from { o, p } { o ?? p }
+fn ok_held(l: Look) -> view str from { l } { let clip = l.clip; clip ?? l.name }
+fn ok_arm(l: Look, a: bool) -> view str from { l } { if a { l.clip ?? "" } else { l.name } }
+fn ok_element(v: std.Vec<Look>, i: u64) -> view str from { v } { v[i].clip ?? "" }
+fn ok_mut(mut l: Look) -> view str from { l } { l.name = "x"; l.clip ?? "" }
+fn bad_fallback(l: Look) -> view str from { l } { l.clip ?? owned_str() }
+fn bad_made() -> view str { made() ?? "" }
+fn bad_local(l: Look) -> view str from { l } { let mine = l.clip.clone(); mine ?? "" }
+fn bad_from(l: Look, m: Look) -> view str from { l } { m.clip ?? "" }
+fn bad_owned(l: Look) -> str { l.clip ?? "" }
+"""
+    for name in [".ok_const", ".ok_return", ".ok_field", ".ok_chain", ".ok_view", ".ok_struct", ".ok_copy", ".ok_view_struct", ".ok_held", ".ok_arm", ".ok_element", ".ok_mut"] {
+        assert "$name: ${blood.own.compile_probe_closed(hdr, name)?.verdict}" == "$name: accepted"
+    }
+    for name in [".bad_fallback", ".bad_made", ".bad_local", ".bad_from", ".bad_owned"] {
+        assert "$name: ${blood.own.compile_probe_closed(hdr, name)?.verdict}" == "$name: view_escapes"
+    }
+}

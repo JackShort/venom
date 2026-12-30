@@ -560,9 +560,14 @@ pub fn flow_dead(s: State, n: u32) -> bool {
 }
 
 pub fn flow_operand(env: Env, mut s: State, r: Request, e: std.meta.Expr, expected: blood.TyId) -> u32 fails { blood.Rejected, blood.Unsupported } {
-    let n = expr(env, mut s, child_check(r, e, expected, ExpectOrigin.Slot { site: site(e) }))?
+    flow_operand_from(env, mut s, r, e, expected, ExpectOrigin.Slot { site: site(e) })?
+}
+
+/// Like `flow_operand`, for the place `origin` names.
+priv fn flow_operand_from(env: Env, mut s: State, r: Request, e: std.meta.Expr, expected: blood.TyId, origin: ExpectOrigin) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let n = expr(env, mut s, child_check(r, e, expected, origin))?
     if !node_open(mut s, n)? { n = refine_read_known(env, mut s, n, expected, blood.Binder.View, e, r.scope)? }
-    let _ = elab_expect(env, mut s, n, expected, Rel.Write, ExpectOrigin.Slot { site: site(e) }, blood.Code.TypeMismatch)?
+    let _ = elab_expect(env, mut s, n, expected, Rel.Write, origin, blood.Code.TypeMismatch)?
     n
 }
 
@@ -647,7 +652,7 @@ pub fn return_expr(env: Env, mut s: State, r: Request, value: std.meta.Expr) -> 
     }
     if s.in_conc_arm { fail reject(site(r.expr), blood.Code.JumpOutOfDefer, [blood.DiagArg.Word { text: "`return` cannot leave a concurrent arm: it runs as its own task" }]) }
     let ret = s.ret
-    let n = flow_operand(env, mut s, r, value, ret)?
+    let n = flow_operand_from(env, mut s, r, value, ret, ExpectOrigin.Return { site: site(value) })?
     stage_result_owned(env, mut s, n, site(value))?
     let never = ty(mut s, blood.TyNode.Never, site(r.expr))?
     s.returns = s.returns + 1

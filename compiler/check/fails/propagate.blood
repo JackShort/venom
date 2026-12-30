@@ -683,6 +683,24 @@ priv fn failure_refine_fallback(
     failure_refine_read(env, mut s, out, join, origin)?
 }
 
+/// The `view` of payload `t` a function result asks of `??`. A copy of the payload dies with the
+/// frame, so nothing but the payload in its own place can answer it.
+priv fn failure_result_view(
+    env: Env,
+    mut s: State,
+    elab: Mode,
+    t: blood.TyId,
+    at: blood.Site,
+) -> Option<blood.TyId> fails { blood.Unsupported } {
+    if !(elab is .Check { origin: .Return, .. }) { return .None }
+    let .Some(want) = Mode.closed(mut s, elab)? else { return .None }
+    let .Some(elem) = v_view_elem(s, want) else { return .None }
+    if ty_same(env, s.b.g.types, elem, t, blood.ViewRule.Exact, at)? { .Some(want) } else { .None }
+}
+
+/// The value of `value ?? fallback` for an `Option`-shaped `value` checked as node `n`. The payload
+/// is read out of its enum, except where a function result asks for a `view` of it: then an operand
+/// that is a place is opened there, as by a `match`, and lends the payload where it stands.
 pub fn failure_option(env: Env, mut s: State, r: Request, value: std.meta.Expr, n: u32, fallback: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let val_at = site(value)
     let input = known_ty(mut s, n, val_at)?
@@ -702,8 +720,28 @@ pub fn failure_option(env: Env, mut s: State, r: Request, value: std.meta.Expr, 
     let full_ty = parts[shape.full.to_u64()][0]
     let t = scalar_unwrap_ty(mut s, r.ctx.elab, full_ty)
     let open_check = r.ctx.elab is Mode.Check && Mode.closed(mut s, r.ctx.elab)? is .None
-    let join = failure_default_target(env, mut s, r.ctx.elab, t, val_at)?
-    let .Some(raw_temp) = v_value(env, mut s, n)? else { return v_dead(mut s, join, r.expr) }
+    let result_view: Option<blood.TyId> = if view_depth > 0 || coerce_addressable(s, n) {
+        failure_result_view(env, mut s, r.ctx.elab, t, val_at)?
+    } else { .None }
+    let join = match result_view {
+        .Some(want) => want
+        .None => failure_default_target(env, mut s, r.ctx.elab, t, val_at)?
+    }
+    let root: Option<u32> = if result_view is .Some(_) && view_depth == 0 {
+        .Some(pat_root(mut s, enum_ty, .Whole))
+    } else { .None }
+    let operand: Option<blood.cfg.TempId> = match root {
+        .Some(local) => {
+            let linear = ref_linear(env, mut s, enum_ty, val_at)?
+            let bound = if linear { v_bind_view(env, mut s, local, n)? } else { v_bind(env, mut s, local, n)? }
+            if bound {
+                let staged = v_local_place(mut s, local)?
+                .Some(s.b.read(staged, blood.cfg.Use.View)?)
+            } else { .None }
+        }
+        .None => v_value(env, mut s, n)?
+    }
+    let .Some(raw_temp) = operand else { return v_dead(mut s, join, r.expr) }
     // `Term.Switch`, `v_step_one`, and variant tracking read through one outer `view` layer; peel
     // extra layers to a single `view E` and stage it in a holder local (like `match`) so both the
     // switch and the `Some` arm's `Op.Bind` read that local and keep the payload borrowed in place.
@@ -715,17 +753,23 @@ pub fn failure_option(env: Env, mut s: State, r: Request, value: std.meta.Expr, 
         } else {
             (raw_temp, input)
         }
-        let holder = new_view_local(mut s, view_ty)
+        let holder = if result_view is .Some(_) { pat_root(mut s, view_ty, .Whole) } else { new_view_local(mut s, view_ty) }
         let dst = v_local_place(mut s, holder)?
         let _ = s.b.emit(blood.cfg.Op.Fill { dst, src: view_temp })?
         let sw = s.b.read(dst, blood.cfg.Use.View)?
         (sw, blood.cfg.Root.Local { local: blood.Ordinal.of(holder.to_u64()) }, view_ty)
     } else {
-        (raw_temp, blood.cfg.Root.Temp { temp: raw_temp }, input)
+        let from = match root {
+            .Some(local) => blood.cfg.Root.Local { local: blood.Ordinal.of(local.to_u64()) }
+            .None => blood.cfg.Root.Temp { temp: raw_temp }
+        }
+        (raw_temp, from, input)
     }
     let (empty, full) = failure_switch(mut s, temp, shape, r.expr)?
     s.b.enter(empty)?
-    let alt = expr(env, mut s, child(r, fallback, Option.Some(join)))?
+    // A chain (`a ?? b ?? c`) keeps the result position for its next `??`.
+    let alt_req = if result_view is .Some(_) { child_mode(r, fallback, r.ctx.elab) } else { child(r, fallback, .Some(join)) }
+    let alt = expr(env, mut s, alt_req)?
     if open_check {
         join = failure_default_target(env, mut s, r.ctx.elab, t, val_at)?
     }
@@ -737,7 +781,8 @@ pub fn failure_option(env: Env, mut s: State, r: Request, value: std.meta.Expr, 
     let step = VStep.VariantField { variant: shape.full, index: 0, ty: full_ty }
     failure_bind_at(env, mut s, bind_root, bind_ty, [step], local, r.expr)?
     let read = v_local_use(mut s, local, move [], t, r.expr)
-    if join != t { read = failure_refine_read(env, mut s, read, join, value)? }
+    if result_view is .Some(_) { read = coerce_view(env, mut s, read, join, blood.Binder.View, value)? }
+    else if join != t { read = failure_refine_read(env, mut s, read, join, value)? }
     ends.push(v_arm_end(mut s, read))
     v_join_ends(env, mut s, ends, join, r.expr)?
 }
