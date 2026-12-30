@@ -637,11 +637,12 @@ priv fn check_unmap_diag(d: CheckDiag, ci: u32, order: Vec<blood.LocalId>) -> Ch
             arg_op,
             other_op,
         }
-        Why.Escape { local, lender, borrow_op, binder } => Why.Escape {
+        Why.Escape { local, lender, borrow_op, binder, copied_from } => Why.Escape {
             local: check_unmap_local_opt(local, order),
             lender: check_unmap_local_opt(lender, order),
             borrow_op,
             binder: check_unmap_local_opt(binder, order),
+            copied_from: check_unmap_local_opt(copied_from, order),
         }
         Why.ReadParam { param, local } => Why.ReadParam {
             param: check_unmap_local(param, order),

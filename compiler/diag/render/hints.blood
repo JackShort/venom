@@ -61,6 +61,10 @@ priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> st
     }
     if len is Option.Some(n) {
         let lword = blood.drive_core.cause_local_word(cause, n, pres)
+        if cause.copied_from is .Some(p) && raw_local_name(n, pres) is .Some(name) {
+            let pword = blood.drive_core.cause_local_word(cause, p, pres)
+            return "$lword is a copy of a value from $pword and ends with this function: bind it as a view of the original (`let $name: view T = ...`), or return the original without copying it into a local"
+        }
         let prefix = if raw_local_name(n, pres) is Option.Some { "local " } else { "" }
         let remedy = "keep an owned copy ($VIEW_COPY_FORMS; a local cannot escape via `from`), or `move` $lword if it is owned"
         return match loc {

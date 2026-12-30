@@ -1191,6 +1191,11 @@ test "render hint: a for element kept past its loop says to clone the binder and
     for h in [named, bare, own] { assert !h.contains("from {") && !h.contains("in move") }
 }
 
+test "render hint: a view of a local that a plain let copied names the original" {
+    let copy = loop_escape_hint([("lender", 1), ("copied_from", 0), ("borrow_expr", 3)])
+    assert copy == "`out` is a copy of a value from `notes` and ends with this function: bind it as a view of the original (`let out: view T = ...`), or return the original without copying it into a local"
+}
+
 /// ViewEscapes and Region hints list all three copy forms by type and omit empty `from`.
 test "render hint: ViewEscapes and Region list copy forms by type and omit empty from" {
     let breach = hint_for_word(blood.Code.ViewEscapes, "the result borrows param 1, which its `from` does not name")

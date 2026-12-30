@@ -853,6 +853,20 @@ test "own ViewEscapes carries borrowed variable, lender, and lender borrow span"
     assert pd_tag_num(d7.args, "lender") == Option.Some(2u64)
     assert !pd_has_tag(d7.args, "param")
     assert pd_has_tag(d7.args, "borrow_expr")
+
+    // 8. A local that only holds a copy names the parameter it came from; one with a second value
+    // or a copy of something that ends too does not. Presentation locals: line 0, shown 1.
+    for (body, copied_from) in [
+        ("let shown = line.shown; shown.x", Option<u64>.Some(0)),
+        ("let shown = line.shown; shown = Pos { x: 1, y: 2 }; shown.x", .None),
+        ("let own = Pos { x: 1, y: 2 }; let shown = own; let _ = line.n; shown.x", .None),
+    ] {
+        let p_copy = compile_probe("namespace p; @derive(Copy) struct Pos { x: u64, y: u64 }\nstruct Line { shown: Pos, n: u64 }\nfn bad(line: Line) -> view u64 from { line } { $body }", ".bad")?
+        let d8 = pd_reject(p_copy.cfg, p_copy.env, p_copy.callees)?
+        assert d8.code is blood.Code.ViewEscapes
+        assert !pd_has_tag(d8.args, "param")
+        assert pd_tag_num(d8.args, "copied_from") == copied_from
+    }
 }
 
 test "own ownership gaps always carry a non-zero PartialGap rule and local when known" {

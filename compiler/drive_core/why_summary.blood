@@ -793,12 +793,14 @@ priv struct AccessCause {
     exit_row: Option<u64> = Option<u64>.None
     /// The `for` binder whose element a kept view borrows.
     binder: Option<u64> = Option<u64>.None
+    /// The parameter `lender` is a copy of a value from.
+    copied_from: Option<u64> = .None
 }
 
 @derive(Copy)
 priv enum AccessCauseTag {
     Local, View, Lender, Param, StorableParam, SliceView,
-    BorrowExpr, MoveExpr, BindExpr, ArgExpr, OtherExpr, Binder,
+    BorrowExpr, MoveExpr, BindExpr, ArgExpr, OtherExpr, Binder, CopiedFrom,
     Overwrite, OverwritePart, OverwriteInPlace, OverwritePartial,
     MovedField, OverwrittenField, Capture,
 }
@@ -817,6 +819,7 @@ priv fn parse_access_cause_tag(w: str) -> Option<AccessCauseTag> {
         "arg_expr" => .Some(.ArgExpr)
         "other_expr" => .Some(.OtherExpr)
         "binder" => .Some(.Binder)
+        "copied_from" => .Some(.CopiedFrom)
         "overwrite" => .Some(.Overwrite)
         "overwrite_part" => .Some(.OverwritePart)
         "overwrite_in_place" => .Some(.OverwriteInPlace)
@@ -912,6 +915,7 @@ pub fn decode_access_cause(d: blood.Diag) -> AccessCause {
                 .Some(.ArgExpr) => c.arg_expr = .Some(val.to_u32())
                 .Some(.OtherExpr) => c.other_expr = .Some(val.to_u32())
                 .Some(.Binder) => c.binder = .Some(val)
+                .Some(.CopiedFrom) => c.copied_from = .Some(val)
                 .Some(.Overwrite) => has_overwrite = val != 0
                 .Some(.OverwritePart) => overwrite_part = val != 0
                 .Some(.OverwriteInPlace) => overwrite_in_place = val != 0

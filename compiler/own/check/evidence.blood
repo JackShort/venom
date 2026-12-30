@@ -248,7 +248,32 @@ priv fn check_escape_why(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, cur
         Option.None => (check_loan_lender(d, flow.loans, li), Option<u32>.None)
     }
     let local = if raw_local is Option.Some && raw_local == lender { Option<u32>.None } else { raw_local }
-    Why.Escape { local, lender, borrow_op: flow.loans.metas[li].site, binder }
+    Why.Escape { local, lender, borrow_op: flow.loans.metas[li].site, binder, copied_from: check_copied_from(g, lender) }
+}
+/// The parameter a plain `let` copied local `lender` from (`let shown = line.shown`), when it never
+/// gets another value: a view of the original outlives the body, one of the copy does not.
+priv fn check_copied_from(g: blood.cfg.Cfg, lender: Option<u32>) -> Option<u32> {
+    let .Some(local) = lender else { return .None }
+    let params = g.header.param_count
+    if local < params { return .None }
+    let value: Option<blood.cfg.TempId> = .None
+    for op in g.ops.rows {
+        let blood.cfg.Op.Fill { dst, src } = op else { continue }
+        let place = g.place_view(dst)
+        let blood.cfg.Root.Local { local: filled } = place.root else { continue }
+        if place.steps.len() != 0 || blood.Ordinal.index(filled) != local.to_u64() { continue }
+        if value is .Some(_) { return .None }
+        value = .Some(src)
+    }
+    let .Some(temp) = value else { return .None }
+    let defs = own_temp_defs(g, TempDefMode.Unique)
+    let ti = blood.Ordinal.index(temp)
+    if ti >= defs.len() { return .None }
+    let .Some(made) = defs[ti] else { return .None }
+    let blood.cfg.Op.Read { site, .. } = g.op_view(made) else { return .None }
+    let blood.cfg.Root.Local { local: source } = g.place_view(g.use_site(site).place).root else { return .None }
+    let from = blood.Ordinal.index(source).to_u32()
+    if from < params && g.locals.rows[from.to_u64()].binder != blood.Binder.Move { .Some(from) } else { .None }
 }
 /// The named binder of the innermost `for` element loan that escaping loan `li` is, descends
 /// from, or lends to what `holder` keeps (in a nested loop, the inner binder, whose storage the
