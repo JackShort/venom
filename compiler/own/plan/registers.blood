@@ -304,7 +304,7 @@ priv fn plan_reg_binds(ctx: PlanRegCtx, local_loans: Vec<u32>, mut loan_idx: Pla
         let blood.cfg.Op.Bind { local, site, .. } = ctx.g.ops.rows[i] else { continue }
         let source = ctx.g.place_view(ctx.g.use_site(site).place)
         let storage = blood.cfg.lower_storage(env, source.ty, mut memo)?
-        // A local that would lend but is written in place copies instead (AGY R2 P0-6).
+        // A local that would lend but is written in place copies instead.
         let l_idx = blood.Ordinal.index(local)
         let held: Option<blood.cfg.LoanId> = if l_idx < local_loans.len() && local_loans[l_idx] != std.u32.MAX { Option.Some(blood.Ordinal.of(local_loans[l_idx].to_u64())) } else { Option.None }
         let pinned = match held {
@@ -423,7 +423,7 @@ priv fn plan_reg_mark_consumes(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, mut p:
 /// lent or static text read only by views, or a borrowed `BufGet` read: the verifier's
 /// `BorrowedDef` forms. A read that a projection in another op takes an owned part out of
 /// (`plan_extracting_temps`) is a copy. Results of calls, constants, enum payloads and built
-/// structs stay owned (AGY #2), and an unused read keeps its kind when it is elided.
+/// structs stay owned, and an unused read keeps its kind when it is elided.
 priv fn plan_registers(ctx: PlanRegCtx, acts: PlanActs, mut env: blood.cfg.WriteEnv, mut p: blood.cfg.Plan, mut memo: compiler.AbiMemo, ret_temps: Vec<bool>, local_loans: Vec<u32>) fails { blood.Unsupported } {
     plan_unused_reads(ctx.g, p, mut env, mut memo)
     let stored_owned = plan_reg_stored_owned(ctx.g, ctx.mode, acts, env, p)

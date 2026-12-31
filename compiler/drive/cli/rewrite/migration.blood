@@ -33,6 +33,7 @@ priv struct RewritePlan {
     priv files: std.BTreeMap<str, PlannedFile>
     priv blocked: Vec<RewriteBlockedJson>
     priv notes: Vec<RewriteNoteJson>
+    priv used_retired_overlay: bool = false
     priv retired_remaining: bool = false
     priv replace_hold: ReplaceHold = ReplaceHold {}
 }
@@ -486,13 +487,15 @@ priv struct NoteGroupKey {
 @derive(Eq, Ord)
 priv struct NoteLineKey {
     priv line: u64
+    priv col: u64
     priv symbol: str
     priv message: str
 }
 
 /// Convert one file's notes to `RewriteNoteJson` in a single `byte_to_line_cols` pass, collapsing
-/// same-line `(line, symbol, message)` duplicates only for non-JSON formats so `--json` keeps every
-/// distinct column.
+/// identical `(line, col, symbol, message)` rows in `--json` (preserving distinct columns while
+/// folding chained open-dot notes that share a start offset) and `(line, symbol, message)` rows in
+/// non-JSON formats.
 priv fn push_file_notes_json(
     mut out: Vec<RewriteNoteJson>, path: str, text: str,
     notes: [blood.rewrite.Migration.Note], fmt: blood.diag.RenderFormat,
@@ -504,10 +507,9 @@ priv fn push_file_notes_json(
     for i in 0..notes.len() {
         let n = notes[i]
         let lc = lcs[i]
-        if !(fmt is .Json) {
-            let key = NoteLineKey { line: lc.line, symbol: n.symbol.clone(), message: n.message.clone() }
-            if !seen.insert(move key) { continue }
-        }
+        let col = if fmt is .Json { lc.col } else { 0 }
+        let key = NoteLineKey { line: lc.line, col, symbol: n.symbol.clone(), message: n.message.clone() }
+        if !seen.insert(move key) { continue }
         out.push(RewriteNoteJson { path: path.clone(), line: lc.line, col: lc.col, symbol: n.symbol.clone(), message: n.message.clone() })
     }
 }
@@ -731,19 +733,6 @@ priv fn to_blocked_json(path: str, text: str, at: Option<u64>, symbol: str, mess
     RewriteBlockedJson { path: path.clone(), line, col, symbol: sym, message: message.clone() }
 }
 
-priv fn unshift_through_edits(edits: [blood.rewrite.SpanEdit], new_pos: u64) -> u64 {
-    let src_at: u64 = 0
-    let out_at: u64 = 0
-    for e in edits {
-        let new_lo = out_at + (e.lo - src_at)
-        let new_hi = new_lo + e.after.len()
-        if new_hi <= new_pos { src_at = e.hi; out_at = new_hi; continue }
-        if new_lo <= new_pos { return e.lo }
-        break
-    }
-    src_at + (new_pos - out_at)
-}
-
 priv fn fault_offset(lf: blood.ingest.LocatedFault) -> Option<u64> {
     let has_span = lf.span.lo < lf.span.hi
     if lf.diags.len() > 0 && lf.diags[0].site is .Text { lo, hi } {
@@ -768,7 +757,7 @@ priv fn fault_to_blocked(
     let .Upsert { unit } = ops[oi] else { return to_blocked_json(path, "", .None, "", msg) }
     let orig_off: Option<u64> = match fault_offset(lf) {
         .Some(off) => match drafts.get_view(oi) {
-            .Some(fp) => .Some(unshift_through_edits(fp.edits.view_of(), off))
+            .Some(fp) => .Some(blood.rewrite.unshift_span_offset(fp.edits.view_of(), off))
             .None => .Some(off)
         }
         .None => .None
@@ -1197,7 +1186,7 @@ priv fn build_rewrite_plan_with_std(
         .Ok(p) => p
         .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("invalid_migration", message, fmt, 2))
     }
-    if plan.is_empty() { return .Ok(RewritePlan { digests, files: std.BTreeMap.new(), blocked: [], notes: [], retired_remaining: used_retired_overlay }) }
+    if plan.is_empty() { return .Ok(RewritePlan { digests, files: std.BTreeMap.new(), blocked: [], notes: [], used_retired_overlay, retired_remaining: used_retired_overlay }) }
 
     let ops = capture.delta.ops.view_of()
     let op_by_path: Map<str, u64> = Map.with_capacity(ops.len())
@@ -1315,7 +1304,7 @@ priv fn build_rewrite_plan_with_std(
             files.insert(unit.path.clone(), PlannedFile { edits: fp.edits, notes: fp.notes })
         }
     }
-    .Ok(RewritePlan { digests, files, blocked: [], notes: [], retired_remaining })
+    .Ok(RewritePlan { digests, files, blocked: [], notes: [], used_retired_overlay, retired_remaining })
 }
 
 /// Verify `text` still matches the staged content digest for `rel` and take its pre-planned
