@@ -22,6 +22,8 @@ priv const LIBLLVM_MAC_PATHS: Vec<str> = [
     "/opt/homebrew/opt/llvm@23/lib/libLLVM.23.1.dylib",
     "/opt/homebrew/opt/llvm/lib/libLLVM.23.1.dylib",
     "/usr/local/opt/llvm@23/lib/libLLVM.23.1.dylib",
+    "/opt/homebrew/opt/llvm@22/lib/libLLVM.dylib",
+    "/usr/local/opt/llvm@22/lib/libLLVM.dylib",
     "/opt/homebrew/opt/llvm/lib/libLLVM.dylib",
     "/usr/local/opt/llvm/lib/libLLVM.dylib",
 ]
