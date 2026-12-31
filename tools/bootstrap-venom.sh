@@ -115,8 +115,16 @@ fi
 sync_bootstrap_ws() {
   dst=$1
   stage_kind=$2
-  if [ "$use_cache" -eq 1 ] && command -v python3 >/dev/null 2>&1; then
-    python3 -B - "$root" "$dst" "$stage_kind" <<'PY'
+  py=""
+  if [ "$use_cache" -eq 1 ]; then
+    if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+      py="python3"
+    elif command -v python >/dev/null 2>&1 && python -c 'import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+      py="python"
+    fi
+  fi
+  if [ "$use_cache" -eq 1 ] && [ -n "$py" ]; then
+    "$py" -B - "$root" "$dst" "$stage_kind" <<'PY'
 import os
 import shutil
 import sys

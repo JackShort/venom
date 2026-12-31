@@ -1009,3 +1009,73 @@ test "drive test_runner: win-lld recipe cache bypasses empty cache_dir and BLOOD
         let _ = assert_recipe_cache_bypass(dir, .Win { drv }, pos_path, neg_path, mode_file, count, lld_a, lld_b, 1u64)?
     }
 }
+
+test "drive test_runner: native win-lld probe merges %LIB% dirs (vcvars64) and falls back without LIB when incomplete" {
+    let parsed_dirs = win_env_lib_dirs([
+        "PATH=C:\\LLVM\\bin",
+        "LIB=C:\\MSVC\\lib\\x64; \"C:\\Program Files\\WinSDK\\ucrt\\x64\" ; ; C:\\WinSDK\\um\\x64",
+        "lib=D:\\extra\\lib",
+    ])
+    assert parsed_dirs == [
+        "C:\\MSVC\\lib\\x64",
+        "C:\\Program Files\\WinSDK\\ucrt\\x64",
+        "C:\\WinSDK\\um\\x64",
+        "D:\\extra\\lib",
+    ]
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        let old_lib = tcm_env_var("LIB")
+        let old_cfg = tcm_env_var("CLANG_NO_DEFAULT_CONFIG")
+        defer {
+            tcm_restore_env("LIB", old_lib)
+            tcm_restore_env("CLANG_NO_DEFAULT_CONFIG", old_cfg)
+        }
+        host_setenv("CLANG_NO_DEFAULT_CONFIG", "1")
+
+        let dir = scratch_work_dir("win-lld-vcvars-lib")?
+        defer { std.os.remove_all(dir) ?? () }
+        let cc_dir = path_join_sep(dir, "llvm")
+        let rt_dir = path_join_sep(dir, "clang-rt")
+        let msvc_dir = path_join_sep(dir, "msvc-x64")
+        let ucrt_dir = path_join_sep(dir, "ucrt-x64")
+        let um_dir = path_join_sep(dir, "um-x64")
+        let auto_dir = path_join_sep(dir, "auto-sdk")
+        let empty_dir = path_join_sep(dir, "partial-lib")
+        for d in [cc_dir.clone(), rt_dir.clone(), msvc_dir.clone(), ucrt_dir.clone(), um_dir.clone(), auto_dir.clone(), empty_dir.clone()] {
+            std.os.mkdir_all(d)?
+        }
+        write_rsp(path_join_sep(msvc_dir, "msvcrt.lib"), "msvc")?
+        write_rsp(path_join_sep(ucrt_dir, "ucrt.lib"), "ucrt")?
+        write_rsp(path_join_sep(um_dir, "kernel32.lib"), "um")?
+        for req in WIN_LLD_REQUIRED_LIBS { write_rsp(path_join_sep(auto_dir, req), "auto")? }
+        let lld_exe = path_join_sep(cc_dir, "lld-link.exe")
+        write_rsp(lld_exe, "lld")?
+        let drv = path_join_sep(cc_dir, "clang.exe")
+        // Mimic real clang.exe -### on Windows: when LIB is set, clang only emits lib/clang/...
+        // and relies on lld-link reading %LIB%; when LIB is unset, clang auto-discovers MSVC/SDK.
+        let (qlld, qrt, qauto) = (std.os.shell_quote(lld_exe), std.os.shell_quote(rt_dir), std.os.shell_quote(auto_dir))
+        let script = "#!/bin/sh\nif [ -n \"$$LIB\" ]; then\n  printf ' \"%s\" \"-libpath:%s\"\\n' $qlld $qrt\nelse\n  printf ' \"%s\" \"-libpath:%s\" \"-libpath:%s\"\\n' $qlld $qrt $qauto\nfi\n"
+        dlt_write_exec(drv, script)?
+
+        // 1. Active vcvars64 %LIB% supplying MSVC/UCRT/WinSDK dirs: probe merges them and succeeds.
+        host_setenv("LIB", "${msvc_dir};${ucrt_dir};${um_dir}")
+        let WinLldProbeAttempt.Found { tc: tc_lib, .. } = probe_win_lld_toolchain(drv, WINDOWS_X64) else {
+            assert false
+            return
+        }
+        assert tc_lib.lld_link == lld_exe
+        assert tc_lib.lib_paths.contains(rt_dir)
+        assert tc_lib.lib_paths.contains(msvc_dir)
+        assert tc_lib.lib_paths.contains(ucrt_dir)
+        assert tc_lib.lib_paths.contains(um_dir)
+
+        // 2. Partial/stale %LIB% lacking required libs: probe falls back cleanly to LIB-stripped discovery.
+        host_setenv("LIB", empty_dir)
+        let WinLldProbeAttempt.Found { tc: tc_fb, .. } = probe_win_lld_toolchain(drv, WINDOWS_X64) else {
+            assert false
+            return
+        }
+        assert tc_fb.lld_link == lld_exe
+        assert tc_fb.lib_paths.contains(auto_dir)
+    }
+}

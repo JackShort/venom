@@ -332,6 +332,12 @@ priv fn win_token_is_lld_link(prog: str) -> bool {
 /// Parse `clang.exe -### --target=... -fuse-ld=lld -fms-runtime-lib=dll NUL` output to extract
 /// the resolved `lld-link` executable path and deduplicated `-libpath:` / `/libpath:` directories.
 priv fn parse_win_clang_dry_run(output: str) -> Option<WinLldToolchain> {
+    parse_win_clang_dry_run_with_extra(output, [])
+}
+
+/// Like [[parse_win_clang_dry_run]], also appending `extra_lib_dirs` (e.g. from native `%LIB%`
+/// when `vcvars64.bat` causes `clang.exe -###` to omit MSVC/UCRT/WinSDK `-libpath:` flags).
+priv fn parse_win_clang_dry_run_with_extra(output: str, extra_lib_dirs: Vec<str>) -> Option<WinLldToolchain> {
     for raw_line in output.split("\n") {
         let .Some(tokens) = tokenize_clang_dry_run_line(raw_line) else { continue }
         if tokens.len() < 2 { continue }
@@ -346,6 +352,12 @@ priv fn parse_win_clang_dry_run(output: str) -> Option<WinLldToolchain> {
                 if dir != "" && seen.insert(ascii_lower(dir)) {
                     lib_paths.push(dir)
                 }
+            }
+        }
+        for raw_dir in extra_lib_dirs {
+            let dir = raw_dir.trim()
+            if dir != "" && seen.insert(ascii_lower(dir)) {
+                lib_paths.push(dir)
             }
         }
         if lib_paths.len() == 0 { return .None }
@@ -393,6 +405,27 @@ priv fn win_env_without_lib(env: Vec<str>) -> Vec<str> {
             continue
         }
         out.push(entry.clone())
+    }
+    out
+}
+
+/// Extract `;`-separated directory entries from any `LIB=...` variable (case-insensitively) in
+/// `env`, stripping surrounding whitespace and quotes. Used on native Windows probes when
+/// `vcvars64.bat` sets `%LIB%` (causing `clang.exe -###` to omit MSVC/UCRT/WinSDK `-libpath:`).
+priv fn win_env_lib_dirs(env: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in env {
+        if !ascii_starts_with_ignore_case(entry, "lib=") { continue }
+        let val = entry[4u64..entry.len()].clone()
+        for part in val.split(";") {
+            let trimmed = part.trim()
+            let clean = if trimmed.len() >= 2u64 && trimmed.byte(0) == '"' && trimmed.byte(trimmed.len() - 1u64) == '"' {
+                trimmed[1u64..trimmed.len() - 1u64].trim()
+            } else {
+                trimmed
+            }
+            if clean != "" { out.push(clean.clone()) }
+        }
     }
     out
 }
@@ -496,8 +529,13 @@ priv enum WinLldProbeAttempt {
     SpawnFailed
 }
 
-priv fn probe_win_lld_toolchain(cc_prog: str, target: Target) -> WinLldProbeAttempt needs { std.os.Libc } {
-    let pre = clang_config_pre_probe(cc_prog)
+priv fn probe_win_lld_once(
+    cc_prog: str,
+    target: Target,
+    pre: ClangConfigPre,
+    probe_env: Vec<str>,
+    extra_lib_dirs: Vec<str>,
+) -> WinLldProbeAttempt needs { std.os.Libc } {
     let cmd = std.sys.command(cc_prog)
     std.sys.arg(mut cmd, "-###")
     std.sys.arg(mut cmd, "-v")
@@ -506,12 +544,7 @@ priv fn probe_win_lld_toolchain(cc_prog: str, target: Target) -> WinLldProbeAtte
     std.sys.arg(mut cmd, "-fuse-ld=lld")
     std.sys.arg(mut cmd, "-fms-runtime-lib=dll")
     std.sys.arg(mut cmd, "NUL")
-    let base_env = cc_scrubbed_env()
-    cmd.env = if std.os.target() is .Windows && win_is_cross_arch(target, windows_host_cpu()) {
-        .Some(win_env_without_lib(base_env))
-    } else {
-        .Some(base_env)
-    }
+    cmd.env = .Some(probe_env.clone())
     let out: std.sys.Output = provide { std.sys.SystemProcess } {
         try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return WinLldProbeAttempt.SpawnFailed }
     }
@@ -519,7 +552,7 @@ priv fn probe_win_lld_toolchain(cc_prog: str, target: Target) -> WinLldProbeAtte
     let combined = "${out.stdout}\n${out.stderr}"
     let cfg = clang_config_probe_from_output(cc_prog, combined, pre)
     if !(cfg.state is .Absent) { return WinLldProbeAttempt.Incomplete }
-    let .Some(parsed) = parse_win_clang_dry_run(combined) else {
+    let .Some(parsed) = parse_win_clang_dry_run_with_extra(combined, extra_lib_dirs) else {
         return WinLldProbeAttempt.Missing { lld_found: false, config_guard: cfg.guard.clone() }
     }
     let .Some(lld_link) = win_lld_resolve_exe(parsed.lld_link) else {
@@ -534,6 +567,21 @@ priv fn probe_win_lld_toolchain(cc_prog: str, target: Target) -> WinLldProbeAtte
     // entry so installing the missing component takes effect immediately.
     if !win_lld_lib_paths_have_required(lib_paths) { return WinLldProbeAttempt.Incomplete }
     WinLldProbeAttempt.Found { tc: WinLldToolchain { lld_link, lib_paths }, config_guard: cfg.guard }
+}
+
+priv fn probe_win_lld_toolchain(cc_prog: str, target: Target) -> WinLldProbeAttempt needs { std.os.Libc } {
+    let pre = clang_config_pre_probe(cc_prog)
+    let base_env = cc_scrubbed_env()
+    if std.os.target() is .Windows && win_is_cross_arch(target, windows_host_cpu()) {
+        return probe_win_lld_once(cc_prog, target, pre, win_env_without_lib(base_env), [])
+    }
+    let env_lib_dirs = win_env_lib_dirs(base_env)
+    let first = probe_win_lld_once(cc_prog, target, pre.clone(), base_env.clone(), env_lib_dirs.clone())
+    if env_lib_dirs.len() > 0 && !(first is WinLldProbeAttempt.Found | WinLldProbeAttempt.SpawnFailed) {
+        let fallback = probe_win_lld_once(cc_prog, target, pre, win_env_without_lib(base_env), [])
+        if fallback is WinLldProbeAttempt.Found { return fallback }
+    }
+    first
 }
 
 pub fn discover_win_lld_toolchain_cached(cache_dir: str, cc_prog: str, target: Target) -> Option<WinLldToolchain> needs { std.os.Libc } {
