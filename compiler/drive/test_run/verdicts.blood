@@ -164,6 +164,8 @@ struct K2VerdictStore {
     /// Pre/post-link `NativeBuildProof` outcomes captured by test builders, keyed by the built
     /// test's `DefId` so an unproved executable never inherits another executable's proof.
     priv observed_native: Map<blood_core.DefId, ObservedNativeProof> = Map.new()
+    /// Whether opt-in `--release` verdict caching (`BLOOD_TEST_RELEASE_VERDICTS=1`) is enabled.
+    priv allow_release: bool = false
 }
 
 /// Whether [[native_proof_check]] may invoke toolchain/native proof probes. `.ReadOnly` declines
@@ -220,6 +222,8 @@ priv enum NativeProofCapture { Off, Record }
 priv enum NativeCcRoute {
     /// LLVM test binary (`k2_emit_cached_test_binary`, `EmitPurpose.Test`).
     LlvmTest
+    /// LLVM release test binary (`k2_emit_cached_test_binary`, `EmitPurpose.Release`).
+    LlvmRelease
     /// Direct arm64 dev image (`dev_package`, `blood.emit.dev_provider_cc`).
     DevProvider
 }
@@ -280,14 +284,14 @@ enum K2Verdicts {
     On(K2VerdictStore),
 }
 
-fn k2_verdicts_open(move dir: str, move runs_dir: str, access: VerdictAccess, context: blood.Hash, pure_context: blood.Hash) -> K2Verdicts {
+fn k2_verdicts_open(move dir: str, move runs_dir: str, access: VerdictAccess, context: blood.Hash, pure_context: blood.Hash, allow_release: bool = false) -> K2Verdicts {
     if dir == "" { return .Off }
-    .On(K2VerdictStore { dir, runs_dir, access, context: .Some(context), pure_context })
+    .On(K2VerdictStore { dir, runs_dir, access, context: .Some(context), pure_context, allow_release })
 }
 
-priv fn verdicts_open_pure(move dir: str, move runs_dir: str, access: VerdictAccess, pure_context: blood.Hash) -> K2Verdicts {
+priv fn verdicts_open_pure(move dir: str, move runs_dir: str, access: VerdictAccess, pure_context: blood.Hash, allow_release: bool = false) -> K2Verdicts {
     if dir == "" { return .Off }
-    .On(K2VerdictStore { dir, runs_dir, access, context: .None, pure_context })
+    .On(K2VerdictStore { dir, runs_dir, access, context: .None, pure_context, allow_release })
 }
 
 fn k2_verdicts_record_native(mut verdicts: K2Verdicts, move pkg: str, print: Option<blood.Hash>, move row: Option<K2NativeRow>) {
@@ -385,17 +389,38 @@ fn k2_verdicts_fingerprint_native(mut verdicts: K2Verdicts, disk_system: bool, m
     (print, move recorded)
 }
 
+/// Whether opt-in `--release` verdict caching (`BLOOD_TEST_RELEASE_VERDICTS=1`) is active.
+priv fn release_verdicts_enabled() -> bool needs { std.os.Libc } {
+    blood.drive_core.env_is_one("BLOOD_TEST_RELEASE_VERDICTS")
+}
+
+/// Like [[k2_verdict_request]], optionally admitting plain `--release` requests when
+/// `allow_release` is true (still excluding `--guard`, sanitizers, and non-default engines/spans).
+fn k2_verdict_request_with(req: TestRequest, allow_release: bool) -> bool {
+    let rel = req.effective_release()
+    let engine_ok = (req.engine is .Auto) || (allow_release && rel && (req.engine is .Release))
+    let release_ok = !rel || allow_release
+    req.cases is .Default && engine_ok && release_ok && !req.effective_guard().enabled() && !req.sanitizer.is_enabled() && !req.list && !req.failed &&
+        req.exact_targets.len() == 0u64 && !req.trace && !req.show_output && !req.update && req.trials is .None && req.shrink_probes is .None
+}
+
 /// A request whose answer is a plain default verdict: Auto engine, default case span, no
 /// listing, trace, captured output, --trials or --shrink-probes.
 fn k2_verdict_request(req: TestRequest) -> bool {
-    req.cases is .Default && req.engine is .Auto && !req.release && !req.guard.enabled() && !req.sanitizer.is_enabled() && !req.list && !req.failed &&
-        req.exact_targets.len() == 0u64 && !req.trace && !req.show_output && !req.update && req.trials is .None && req.shrink_probes is .None
+    k2_verdict_request_with(req, false)
+}
+
+/// Like [[k2_verdict_revoke_request]], optionally including `--release` runs when `allow_release`
+/// is true so failing `--release --failed` / `--release --trace` runs revoke cached release passes.
+fn k2_verdict_revoke_request_with(req: TestRequest, allow_release: bool) -> bool {
+    let release_ok = !req.effective_release() || allow_release
+    !req.list && release_ok && !req.effective_guard().enabled() && !req.sanitizer.is_enabled()
 }
 
 /// A non-listing request sharing the default build mode (no release, page-guard, or sanitizer)
 /// whose real failures invalidate cached default verdicts for the failing test name(s).
 fn k2_verdict_revoke_request(req: TestRequest) -> bool {
-    !req.list && !req.effective_release() && !req.effective_guard().enabled() && !req.sanitizer.is_enabled()
+    k2_verdict_revoke_request_with(req, false)
 }
 
 /// Which verdict context is collecting environment inputs.
@@ -846,11 +871,21 @@ priv fn verdict_context_in(
     bind.Pack.pack(resolved_cc, mut out.items)
     bind.Pack.pack(cc_digest, mut out.items)
     bind.Pack.pack(driver_kind, mut out.items)
-    // When Test compiles in process with libLLVM (e.g. Linux default or BLOOD_TEST_CC=libllvm),
-    // fold the located library's bytes digest into the verdict context (failing closed if located
-    // but unreadable) so installing, upgrading or removing libLLVM never replays a stale pass.
+    // `--release` PGO-generate triggers `link_needs_clang_rt` (vendor driver triple); fail closed
+    // so ELF linker observation stays exact.
+    if p.effective_release() && (blood.drive_core.pgo_mode_or_env(.None) is .Generate) {
+        return .None
+    }
+    // When Test or Release compiles in process with libLLVM, fold the located library's bytes
+    // digest into the verdict context (failing closed if located but unreadable) so installing,
+    // upgrading or removing libLLVM never replays a stale pass.
     // Note: when absent (.None), emit_cc_digest_for falls back cleanly to clang children.
-    let libllvm_digest: Option<blood.Hash> = if blood.emit.test_build_in_process_for(target) {
+    let uses_libllvm = if p.effective_release() {
+        blood.emit.release_build_in_process_for(target)
+    } else {
+        blood.emit.test_build_in_process_for(target)
+    }
+    let libllvm_digest: Option<blood.Hash> = if uses_libllvm {
         match blood.emit.libllvm_locate() {
             .Some(loc) => {
                 let .Some(d) = k2_cc_digest_with(loc.path, opts.write_memo) else { return .None }
@@ -947,9 +982,10 @@ fn k2_verdicts_for(inv: CliInvocation, req: TestRequest, identity: blood.emit.Bi
     }
     if !(blood.drive_core.VerifyMode.from_env() is .Remember) { return .Off }
     let no_cache = blood.drive_core.env_is_one("BLOOD_NO_VERDICT_CACHE")
-    if !k2_verdict_request(req) {
-        if !inv.read_only_store && k2_verdict_revoke_request(req) {
-            return verdicts_open_pure("$db/$K2_VERDICT_LEAF", "$db/$K2_RUN_LEAF", .RevokeOnly { no_cache }, blood.zero_hash())
+    let allow_release = release_verdicts_enabled()
+    if !k2_verdict_request_with(req, allow_release) {
+        if !inv.read_only_store && k2_verdict_revoke_request_with(req, allow_release) {
+            return verdicts_open_pure("$db/$K2_VERDICT_LEAF", "$db/$K2_RUN_LEAF", .RevokeOnly { no_cache }, blood.zero_hash(), allow_release)
         }
         return .Off
     }
@@ -962,15 +998,23 @@ fn k2_verdicts_for(inv: CliInvocation, req: TestRequest, identity: blood.emit.Bi
     let context = k2_verdict_context_with(identity, library, target, p, direct, !inv.read_only_store)
     let pure_context = k2_verdict_pure_context(identity, library, p, direct)
     match context {
-        .Some(ctx) => k2_verdicts_open("$db/$K2_VERDICT_LEAF", "$db/$K2_RUN_LEAF", access, ctx, pure_context)
-        .None => verdicts_open_pure("$db/$K2_VERDICT_LEAF", "$db/$K2_RUN_LEAF", access, pure_context)
+        .Some(ctx) => k2_verdicts_open("$db/$K2_VERDICT_LEAF", "$db/$K2_RUN_LEAF", access, ctx, pure_context, allow_release)
+        .None => verdicts_open_pure("$db/$K2_VERDICT_LEAF", "$db/$K2_RUN_LEAF", access, pure_context, allow_release)
     }
+}
+
+/// Like [[k2_verdict_cone]], optionally allowing plain `--release` tests when `allow_release` is true.
+fn k2_verdict_cone_with(t: blood.runner.SelectedTest, allow_release: bool) -> bool {
+    let rel = t.effective_release()
+    let engine_ok = (t.engine is .Vm | .Native) || (allow_release && rel && (t.engine is .Release))
+    let release_ok = !rel || allow_release
+    t.cone.tier.cacheable() && !t.process && !t.abi.uses_fibers && t.span.count > 0 && engine_ok &&
+        release_ok && !t.effective_guard().enabled() && !t.sanitizer.is_enabled()
 }
 
 /// One cone that may answer from memory: cacheable tier, no process state, no fibers, a real span.
 fn k2_verdict_cone(t: blood.runner.SelectedTest) -> bool {
-    t.cone.tier.cacheable() && !t.process && !t.abi.uses_fibers && t.span.count > 0 && t.engine is .Vm | .Native &&
-        !t.effective_release() && !t.effective_guard().enabled() && !t.sanitizer.is_enabled()
+    k2_verdict_cone_with(t, false)
 }
 
 fn k2_engine_code(e: blood.runner.TestEngine) -> u8 {
@@ -980,6 +1024,7 @@ fn k2_engine_code(e: blood.runner.TestEngine) -> u8 {
 fn k2_engine_of(code: u8) -> Option<blood.runner.TestEngine> {
     if code == 1u8 { return .Some(.Vm) }
     if code == 2u8 { return .Some(.Native) }
+    if code == 3u8 { return .Some(.Release) }
     .None
 }
 
@@ -1802,14 +1847,14 @@ priv fn k2_verdict_probe(
     read_mode: VerdictReadMode = .Allow,
     proof_override: Option<NativeProofMode> = .None,
 ) -> K2VerdictProbe needs { std.os.Libc, std.sys.Fs } {
-    let (access, has_native_ctx) = match h.verdicts {
+    let (access, has_native_ctx, allow_release) = match h.verdicts {
         .Off => return K2VerdictProbe {}
-        .On(store) => (store.access, store.context is .Some(_))
+        .On(store) => (store.access, store.context is .Some(_), store.allow_release)
     }
     // `RevokeOnly` never reads cached passes, writes passes, or populates `c.recallable`/`store.rows`.
     // Returning an empty probe here avoids hashing FFI inputs or touching `ffi-symbols`/`native-memo`.
     if access is .RevokeOnly { return K2VerdictProbe {} }
-    if !k2_verdict_cone(t) { return K2VerdictProbe {} }
+    if !k2_verdict_cone_with(t, allow_release) { return K2VerdictProbe {} }
     // Without a proved native toolchain context, only pure VM tests with empty native link inputs
     // may read or record a verdict; skip FFI resolution and proof work for everything else.
     if !has_native_ctx && !k2_verdict_is_pure(t, blood.zero_hash()) { return K2VerdictProbe {} }
@@ -2171,6 +2216,7 @@ priv fn native_route_for_backend(backend: blood.emit.DevBackend) -> NativeCcRout
 /// Select the compiler route a native test build for `t` uses, sharing [[k2_direct_step]] with
 /// [[k2_resolve_direct_step]].
 priv fn k2_native_cc_route(disk: blood.drive_core.Disk, h: K2TestHost, t: blood.runner.SelectedTest) -> NativeCcRoute needs { std.os.Libc } {
+    if t.effective_release() { return .LlvmRelease }
     let picked = k2_direct_step(K2DirectInputs {
         engine: .Native, direct: h.direct, system_disk: disk.is_system(),
         eligible: blood.runner.direct_native_eligible(t, h.policy), auto: blood.emit.dev_test_auto_backend(),
@@ -2184,11 +2230,12 @@ priv fn k2_native_cc_route(disk: blood.drive_core.Disk, h: K2TestHost, t: blood.
 
 priv fn native_proof_cc(target: str, route: NativeCcRoute) -> Option<(str, blood.emit.CcIdentity)> needs { std.os.Libc } {
     match route {
-        .LlvmTest => {
+        .LlvmTest | .LlvmRelease => {
+            let purpose: blood.drive_core.EmitPurpose = if route is .LlvmRelease { .Release } else { .Test }
             let parsed = (try blood.drive_core.Target.parse_or_host(target)).ok() ?? return .None
             let cc_path = (try blood.drive_core.cc_program_for_link(parsed, .Executable, .None)).ok() ?? return .None
             let info = (try blood.emit.emit_cc_digest_for_build(
-                cc_path, target, .Test, .Executable, .None, blood.drive_core.BuildKnobs {},
+                cc_path, target, purpose, .Executable, .None, blood.drive_core.BuildKnobs {},
             )).ok() ?? return .None
             .Some((cc_path, blood.emit.cc_identity_from_digest(info)))
         }
@@ -2247,14 +2294,15 @@ priv fn native_proof_check(
     }
     let (cc_path, cc) = native_proof_cc(target, route) ?? return .Unprovable
     let spec = k2_native_spec(row)
-    let host_cache: Option<str> = if route is .LlvmTest && row.c_sources.len() > 0 {
+    let purpose: blood.drive_core.EmitPurpose = if route is .LlvmRelease { .Release } else { .Test }
+    let host_cache: Option<str> = if (route is .LlvmTest | .LlvmRelease) && row.c_sources.len() > 0 {
         guarded_host_obj_cache_dir(checkout_root)
     } else {
         .None
     }
     let sys_disk = blood.drive_core.system_disk()
     native_proof_outcome_of(blood.emit.prove_native_inputs(
-        spec, .Test, .Executable, target, objs_dir, cc_path, cc, mut sys_disk, .None, host_cache,
+        spec, purpose, .Executable, target, objs_dir, cc_path, cc, mut sys_disk, .None, host_cache,
     ))
 }
 
@@ -2368,7 +2416,7 @@ priv fn k2_verdicts_cohort_proof_capture(
             let cfg_key = k2_native_cfg_digest(native)
             if store.declined_cfgs.contains((cfg_key, route)) { return .Off }
             for i in 0..eligible_ids.len() {
-                if picked_ids.contains(eligible_ids[i]) && k2_verdict_cone(eligible_tests[i]) {
+                if picked_ids.contains(eligible_ids[i]) && k2_verdict_cone_with(eligible_tests[i], store.allow_release) {
                     return .Record
                 }
             }

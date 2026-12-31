@@ -901,25 +901,40 @@ pub fn link_and_prove_test_package(
 /// direct-image builds may drop it without finishing.
 pub struct NativeBuildProof.DevGuard {
     priv spec: NativeLinkSpec
-    priv pin: DevNativePin
+    priv pin: Option<DevNativePin>
+    priv target: str
+    priv objs_dir: str
+    priv cc_path: str
+    priv cc: CcIdentity
     priv compiled: Vec<str>
     priv before: NativeBuildProof
 }
 
 /// Capture a pre-link `.Test` proof for `package` using `package`'s pinned compiler identity and
 /// ordered compiled `c_sources` objects. Returns `.None` when `package` was not pinned on a system
-/// disk, when `dev_backend_for(opts)` resolves to `.X64`, when `opts`'s `target`, `objs_dir`,
-/// `cc_path`, or non-`native_objs` `link.inputs` fields differ from the pin, when the pinned
-/// `native_objs` do not start with `opts.link.inputs.native_objs`, or when the source spec cannot
-/// be proved.
+/// disk (unless `opts` has no compiled or link-side native inputs, e.g. `include_dirs`-only), when
+/// `dev_backend_for(opts)` resolves to `.X64`, when `opts`'s `target`, `objs_dir`, `cc_path`, or
+/// non-`native_objs` `link.inputs` fields differ from the pin, when the pinned `native_objs` do
+/// not start with `opts.link.inputs.native_objs`, or when the source spec cannot be proved.
 pub fn NativeBuildProof.begin_dev(
     opts: ConductBuildOptions,
     package: DevPackage,
     mut disk: blood.drive_core.Disk,
 ) -> Option<NativeBuildProof.DevGuard> needs { std.os.Libc } {
-    if !disk.is_system() || !package.proved { return .None }
-    let .Some(pin) = package.native_pin else { return .None }
-    if !pin.disk_is_system || dev_backend_for(opts) is .X64 { return .None }
+    if !disk.is_system() || !package.proved || dev_backend_for(opts) is .X64 { return .None }
+    let .Some(pin) = package.native_pin else {
+        if dev_has_native(opts) { return .None }
+        let cc = (try dev_provider_cc(opts.cc_path, opts.target)).ok() ?? return .None
+        let .Some(before) = prove_native_inputs(opts.link, .Test, .Executable, opts.target, opts.objs_dir, opts.cc_path, cc, mut disk) else {
+            return .None
+        }
+        return .Some(NativeBuildProof.DevGuard {
+            spec: opts.link.clone(), pin: .None, target: opts.target.clone(),
+            objs_dir: opts.objs_dir.clone(), cc_path: opts.cc_path.clone(), cc,
+            compiled: [], before,
+        })
+    }
+    if !pin.disk_is_system { return .None }
     if pin.target != opts.target || pin.objs_dir != opts.objs_dir || pin.cc_path != opts.cc_path {
         return .None
     }
@@ -946,21 +961,26 @@ pub fn NativeBuildProof.begin_dev(
     let .Some(before) = prove_native_inputs(opts.link, .Test, .Executable, pin.target, pin.objs_dir, pin.cc_path, pin.cc, mut disk) else {
         return .None
     }
-    .Some(NativeBuildProof.DevGuard { spec: opts.link.clone(), pin: pin.clone(), compiled, before })
+    .Some(NativeBuildProof.DevGuard {
+        spec: opts.link.clone(), pin: .Some(pin.clone()), target: pin.target.clone(),
+        objs_dir: pin.objs_dir.clone(), cc_path: pin.cc_path.clone(), cc: pin.cc.clone(),
+        compiled, before,
+    })
 }
 
-/// Re-verify `guard`'s `DevNativePin` and re-prove the source spec after direct-image selection,
-/// requiring both snapshots to agree on `input_digest` and match the pinned compiled objects in
-/// link order. Returns `.None` if inputs could not be proved, the pin no longer holds, or the
-/// snapshots disagree; a change reverted before the post-link snapshot is not detected.
+/// Re-verify `guard`'s `DevNativePin` (when present) and re-prove the source spec after
+/// direct-image selection, requiring both snapshots to agree on `input_digest` and match the
+/// pinned compiled objects in link order. Returns `.None` if inputs could not be proved, the pin
+/// no longer holds, or the snapshots disagree; a change reverted before the post-link snapshot is
+/// not detected.
 pub fn NativeBuildProof.DevGuard.finish(
     move guard: NativeBuildProof.DevGuard,
     mut disk: blood.drive_core.Disk,
 ) -> Option<NativeBuildProof> needs { std.os.Libc } {
     if !disk.is_system() { return .None }
-    let NativeBuildProof.DevGuard { spec, pin, compiled, before } = move guard
-    if !dev_native_pin_holds(pin) { return .None }
-    let after = prove_native_inputs(spec, .Test, .Executable, pin.target, pin.objs_dir, pin.cc_path, pin.cc, mut disk)
+    let NativeBuildProof.DevGuard { spec, pin, target, objs_dir, cc_path, cc, compiled, before } = move guard
+    if pin is .Some(p) && !dev_native_pin_holds(p) { return .None }
+    let after = prove_native_inputs(spec, .Test, .Executable, target, objs_dir, cc_path, cc, mut disk)
     native_link_proof_agrees(.Some(move before), move after, compiled.view_of())
 }
 

@@ -805,7 +805,7 @@ test "deferred native verdict probes preserve batch eviction, cold revocation, a
         let t_sg4 = kv_selected(id_sg4, "sg_app.four", host, .Pure, .Native)
         let sg_route = k2_native_cc_route(disk, h3, t_sg1)
         let other_route: NativeCcRoute = match sg_route {
-            .LlvmTest => .DevProvider
+            .LlvmTest | .LlvmRelease => .DevProvider
             .DevProvider => .LlvmTest
         }
         let sg_spec = k2_native_inputs(mut disk, sg_app, host, "t_tests.blood", .None)?

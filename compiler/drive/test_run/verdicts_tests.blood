@@ -4353,3 +4353,128 @@ test "K2 verdicts: Darwin shim aliases resolve zero-spawn, fail closed, and bind
         assert observe_link_driver_in(switch_clang, shim_opt) == .Some(obs_direct)
     }
 }
+
+test "BLOOD_TEST_RELEASE_VERDICTS=1 opts into --release verdict/run caching without altering defaults and K2_COHORT_MAX_ROOTS is 1024" {
+    assert K2_COHORT_MAX_ROOTS == 1024u64
+    assert !k2_cohort_scope_needs_index(829u64, .Package, K2_COHORT_MAX_ROOTS)
+    assert k2_cohort_scope_needs_index(1025u64, .Package, K2_COHORT_MAX_ROOTS)
+    assert k2_engine_of(k2_engine_code(.Release)) == .Some(.Release)
+
+    let id = blood_core.DefId { hi: 44, lo: 1 }
+    let target = blood.drive_core.host_target_triple()
+    let rel_req = TestRequest { release: true }
+    let rel_eng_req = TestRequest { engine: .Release, release: true }
+    let rel_guard_req = TestRequest { engine: .Release, release: true, guard: .On }
+    let rel_san_req = TestRequest { engine: .Release, release: true, sanitizer: compiler.Sanitizer.Address }
+    let rel_trace_req = TestRequest { engine: .Release, release: true, trace: true }
+    let native_req = TestRequest { engine: .Native }
+
+    // Default (`allow_release = false`) stays unchanged.
+    assert !k2_verdict_request(rel_req.clone())
+    assert !k2_verdict_request(rel_eng_req.clone())
+    assert !k2_verdict_revoke_request(rel_trace_req.clone())
+
+    // Opt-in (`allow_release = true`) admits plain `--release`, rejects guard/sanitizer/non-release forced engines.
+    assert k2_verdict_request_with(rel_req.clone(), true)
+    assert k2_verdict_request_with(rel_eng_req.clone(), true)
+    assert !k2_verdict_request_with(rel_guard_req.clone(), true)
+    assert !k2_verdict_request_with(rel_san_req.clone(), true)
+    assert !k2_verdict_request_with(rel_trace_req.clone(), true)
+    assert !k2_verdict_request_with(native_req.clone(), true)
+    assert k2_verdict_revoke_request_with(rel_trace_req.clone(), true)
+    assert !k2_verdict_revoke_request_with(rel_guard_req.clone(), true)
+    assert !k2_verdict_revoke_request_with(rel_san_req.clone(), true)
+
+    let base_rel = kv_selected(id, "app.rel", target, .TargetPure, .Release)
+    let sel_rel = blood.runner.SelectedTest { release: true, ..base_rel.clone() }
+    let sel_rel_guard = blood.runner.SelectedTest { release: true, guard: .On, ..base_rel.clone() }
+    let sel_rel_san = blood.runner.SelectedTest { release: true, sanitizer: compiler.Sanitizer.Address, ..base_rel }
+    assert !k2_verdict_cone(sel_rel.clone())
+    assert k2_verdict_cone_with(sel_rel.clone(), true)
+    assert !k2_verdict_cone_with(sel_rel_guard, true)
+    assert !k2_verdict_cone_with(sel_rel_san, true)
+
+    // Stored release verdict row replays only for `.Release`, never cross-engine `.Native`.
+    let rel_key = kv_hash("rel-key")
+    let rel_row = K2VerdictRow {
+        key: rel_key, name: sel_rel.name.clone(), engine: k2_engine_code(.Release),
+        ran: sel_rel.span.count, cutover: .None,
+    }
+    let probe_ok = K2VerdictProbe {}
+    assert k2_verdict_apply_row(mut probe_ok, rel_key, sel_rel.clone(), rel_row.clone(), false)
+    assert probe_ok.hit is .Some(obs) && (obs.engine is .Release) && obs.ran == sel_rel.span.count
+    let sel_nat = kv_selected(id, "app.rel", target, .TargetPure, .Native)
+    let probe_wrong = K2VerdictProbe {}
+    assert !k2_verdict_apply_row(mut probe_wrong, rel_key, sel_nat, rel_row, false)
+
+    // Whole-run receipt storeability admits clean `--release` receipts and rejects guarded/sanitized ones.
+    let rel_obs = blood.runner.TestObservation { engine: .Release, stop: .Complete, ran: 1u64 }
+    let rel_choice = K2Choice {
+        name: "app.rel", id: "id-rel", path: "app.blood", depth: 0, reason: .Direct,
+        cone: "cone-rel", tier: .Some(.TargetPure), engine: .Some(.Release),
+        limit_ms: 1000, first: 0, cases: 1, widths: [], tape: false, engine_bound: false,
+        recallable: true, observation: .Some(rel_obs),
+    }
+    let rel_receipt = K2Receipt {
+        ok: true, picked: 1u64, passed: 1u64, requested_engine: .Release, release: true,
+        choices: [rel_choice.clone()],
+    }
+    assert k2_run_store_kind(rel_receipt) == .Whole
+    assert k2_run_store_kind(K2Receipt {
+        ok: true, picked: 1u64, passed: 1u64, requested_engine: .Release, release: true, guard: .On,
+        choices: [rel_choice.clone()],
+    }) is .None
+    assert k2_run_store_kind(K2Receipt {
+        ok: true, picked: 1u64, passed: 1u64, requested_engine: .Release, release: true,
+        sanitizer: compiler.Sanitizer.Address, choices: [rel_choice],
+    }) is .None
+
+    // Live env gating on `k2_verdicts_for`, `k2_run_request`, and PGO-generate fail-closed context.
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = blood.drive_core.scratch_work_dir("k2-rel-verdict") ?? { assert false; return }
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_save_env([
+            "BLOOD_TEST_RELEASE_VERDICTS", "BLOOD_NO_VERDICT_CACHE", "BLOOD_VERIFY",
+            "BLOOD_RT_NOCACHE", "BLOOD_QUERY_V2_COLD", "BLOOD_BUDGET_AUDIT",
+            "BLOOD_VERIFY_INCREMENTAL", "BLOOD_PGO_GENERATE",
+        ])
+        defer bp_restore_env(saved)
+        for k in [
+            "BLOOD_TEST_RELEASE_VERDICTS", "BLOOD_NO_VERDICT_CACHE", "BLOOD_VERIFY",
+            "BLOOD_RT_NOCACHE", "BLOOD_QUERY_V2_COLD", "BLOOD_BUDGET_AUDIT",
+            "BLOOD_VERIFY_INCREMENTAL", "BLOOD_PGO_GENERATE",
+        ] {
+            bp_unsetenv(k)
+        }
+        let ident = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(89), "")?
+        let lib_hash = kv_hash("std-rel")
+        let pol_rel = k2_apply_request_policy(blood.runner.TestPolicy {}, rel_eng_req.clone(), .Default)
+        let inv = kv_inv(dir, rel_eng_req.clone(), false)
+
+        // Default env: disabled.
+        assert k2_verdicts_for(inv.clone(), rel_eng_req.clone(), ident, lib_hash, target, pol_rel, false) is .Off
+        assert !k2_run_request(inv.clone(), rel_eng_req.clone())
+
+        // Opt-in env: enabled for plain `--release`, RevokeOnly for `--release --trace`, Off for guarded/sanitized.
+        blood.drive_core.host_setenv("BLOOD_TEST_RELEASE_VERDICTS", "1")
+        assert match k2_verdicts_for(inv.clone(), rel_eng_req.clone(), ident, lib_hash, target, pol_rel, false) {
+            .On(st) => st.access is .ReadWrite && st.allow_release
+            .Off => false
+        }
+        assert k2_run_request(inv.clone(), rel_eng_req.clone())
+        assert match k2_verdicts_for(kv_inv(dir, rel_trace_req.clone(), false), rel_trace_req, ident, lib_hash, target, pol_rel, false) {
+            .On(st) => st.access is .RevokeOnly && st.allow_release
+            .Off => false
+        }
+        let pol_guard = k2_apply_request_policy(blood.runner.TestPolicy {}, rel_guard_req.clone(), .Default)
+        assert k2_verdicts_for(kv_inv(dir, rel_guard_req.clone(), false), rel_guard_req, ident, lib_hash, target, pol_guard, false) is .Off
+
+        // PGO-generate on `--release` fails closed in `k2_verdict_context_with`.
+        blood.drive_core.host_setenv("BLOOD_PGO_GENERATE", "/tmp/pgo-rel")
+        assert k2_verdict_context_with(ident, lib_hash, target, pol_rel, false, false) is .None
+        bp_unsetenv("BLOOD_PGO_GENERATE")
+        let .Some(ctx_rel) = k2_verdict_context_with(ident, lib_hash, target, pol_rel, false, false) else { assert false; return }
+        let .Some(ctx_dev) = k2_verdict_context_with(ident, lib_hash, target, blood.runner.TestPolicy {}, false, false) else { assert false; return }
+        assert ctx_rel != ctx_dev
+    }
+}

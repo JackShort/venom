@@ -301,10 +301,11 @@ fn k2_cohort_subdir(pkg_root: str, path: str) -> str {
 
 /// Maximum tests in one whole-package cohort before partitioning deterministically by first
 /// subdirectory under `pkg_home` (and stable sorted slices if a single subdir exceeds this cap).
-/// Keeps normal packages (including `bgrep`, `bfd`, `pkg/terminal`, `toml`, `ui`, `tls`) as one
-/// canonical cohort while preventing monolith packages (`compiler/`, `bsqlite`, `std`) from
-/// linking thousands of unrelated tests on a narrow `-k` or subdir-scoped run.
-const K2_COHORT_MAX_ROOTS: u64 = 512
+/// Keeps large packages up to 1,024 tests (e.g. `world`, `render`, `engine`, `bgrep`, `ui`, `tls`)
+/// as one canonical cohort without duplicating shared library shards across cohorts, while
+/// preventing monolith packages (`compiler/`, `bsqlite`, `std`) from linking thousands of
+/// unrelated tests. Narrow `-k` runs remain bounded by `K2_COHORT_WIDEN_MAX`.
+const K2_COHORT_MAX_ROOTS: u64 = 1024
 
 /// Maximum unselected sibling tests that writable cohort widening may add to a package,
 /// subdirectory, or file cohort. Keeps small/medium packages (e.g. `bwc`, `toml`, `bsed`, and

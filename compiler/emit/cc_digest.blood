@@ -130,6 +130,17 @@ pub fn test_build_in_process_for(target: str) -> bool needs { std.os.Libc } {
     !(build_in_process_for(target, "TEST_CC") is .Off)
 }
 
+/// Whether a default Release executable build for `target` (respecting `BLOOD_LTO`, `BLOOD_NO_LTO`,
+/// `BLOOD_PGO_*`, `BLOOD_RELEASE_CC`, and `BLOOD_CC`) compiles in this process with libLLVM.
+pub fn release_build_in_process_for(target: str) -> bool needs { std.os.Libc } {
+    emit_cc_in_process_with_knobs(
+        blood.drive_core.EmitPurpose.Release,
+        target,
+        blood.drive_core.LinkKind.Executable,
+        blood.drive_core.BuildKnobs {},
+    )
+}
+
 /// `release_build_in_process` with the LTO and PGO knobs supplied, so a test pins both without
 /// writing the environment.
 priv fn release_build_in_process_with(target: str, lto: blood.drive_core.LtoMode, pgo: blood.drive_core.PgoMode) -> bool needs { std.os.Libc } {
