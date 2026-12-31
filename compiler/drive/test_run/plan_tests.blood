@@ -1882,7 +1882,9 @@ fn kp_slow() -> blood.ingest.IngestDelta {
 
 test "K2 observe answers a spent VM step budget with the native child under Auto" {
     provide { std.os.Libc } {
-        let r = kp_receipt(kp_slow(), kp_slow(), TestRequest { targets: ["app.slow"] })?
+        // No wall-clock limit: on a busy machine the VM's 500 ms cutover would win over the budget.
+        let timeout = blood.runner.TestTimeouts { default_ms: .Some(0u64) }
+        let r = kp_receipt(kp_slow(), kp_slow(), TestRequest { targets: ["app.slow"], timeout })?
         let o = r.choices[0].observation ?? fail NotFound {}
         // The VM gapped on its budget, so Auto ran the native child; the receipt keeps the cutover
         // as its reason and still counts the case as a pass, never as a verdict from the gap.

@@ -2611,9 +2611,10 @@ test "blood run: standalone script cache binds build env knobs and honors cache-
 
         // Under `libLLVM`, `finish_observed_cc` declines when the link driver changes across the
         // link, and an end-to-end `libLLVM` build (when available) declines publication when the
-        // link driver is atomically replaced mid-link.
-        let drv_cc = "$root/llvm-link-driver"
-        let drv_next = "$root/llvm-link-driver.next"
+        // link driver is atomically replaced mid-link. The name ends in `-clang` so that a macOS link
+        // gets its SDK, and `BLOOD_DIRECT_LD=0` keeps that link on the driver.
+        let drv_cc = "$root/llvm-link-clang"
+        let drv_next = "$root/llvm-link-clang.next"
         let drv_staged = "$root/llvm-link-staged"
         let drv_a_body = "#!/bin/sh\n# drv-a\nfor a in \"$$@\"; do\n  case \"$$a\" in '$cache'/*|'@$cache'/*) : > '$drv_staged' ;; esac\ndone\nif [ -f '$drv_staged' ] && [ -f '$drv_next' ]; then mv -f '$drv_next' '$drv_cc' 2>/dev/null || true; fi\nexec '$real_cc' \"$$@\"\n"
         let drv_b_body = "#!/bin/sh\n# drv-b\nexec '$real_cc' \"$$@\"\n"
@@ -2628,6 +2629,7 @@ test "blood run: standalone script cache binds build env knobs and honors cache-
         let has_libllvm = blood.emit.libllvm_locate() is .Some
         blood.drive_core.host_setenv("BLOOD_CC", drv_cc)
         blood.drive_core.host_setenv("BLOOD_RELEASE_CC", "libllvm")
+        blood.drive_core.host_setenv("BLOOD_DIRECT_LD", "0")
         let .Some(lib_env) = run_script_env_identity(id, host, rel) else { assert false; return }
         if has_libllvm {
             assert lib_env.toolchain.cc.backend is .LibLlvm
@@ -2637,6 +2639,7 @@ test "blood run: standalone script cache binds build env knobs and honors cache-
             assert std.sys.Fs.exists(drv_staged)? && !std.sys.Fs.exists(drv_next)?
             assert [e.name.clone() for e in std.sys.Fs.list(cache)?] == [key.clone()]
         }
+        bp_unsetenv("BLOOD_DIRECT_LD")
         // `run_script_env_identity` tracks the Clang link driver's default config (under both
         // `clang` and `libLLVM` via `native_c_driver_id`) and declines `.Unverified` configs.
         let saved_no_cfg = bp_save_env(["CLANG_NO_DEFAULT_CONFIG"])

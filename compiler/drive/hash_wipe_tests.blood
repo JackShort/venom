@@ -128,7 +128,7 @@ priv fn hash_wipe_volatile_ops(body: str) -> u64 {
 
 /// Counts `body`'s own volatile-zero ops and `asm sideeffect` barriers plus `call_count * helper`
 /// for any un-inlined `blake3_wipe_*` helper call (resolved recursively at the same optimization
-/// level in `ir`, capped at depth 4 to cover `output_if_keyed -> output -> words{,16}`). The three
+/// level in `ir`, capped at depth 4 to cover `output_if_keyed -> output -> words{,16}`). The four
 /// `@inline(always)` wipe helpers may remain as calls only when absent from `owner_raw` (unmirrored
 /// cross-shard declaration), and every resolved helper must retain its own wipe.
 priv fn hash_wipe_sum_with_helpers(
@@ -142,11 +142,13 @@ priv fn hash_wipe_sum_with_helpers(
     let must_inline = [
         r"std.hash.blake3_wipe_x4$",
         r"std.hash.blake3_wipe_x4_if_keyed$",
+        r"std.hash.blake3_wipe_words16_if_keyed$",
         r"std.hash.blake3_wipe_output_if_keyed$",
     ]
     let helpers = [
         r"std.hash.blake3_wipe_x4$",
         r"std.hash.blake3_wipe_x4_if_keyed$",
+        r"std.hash.blake3_wipe_words16_if_keyed$",
         r"std.hash.blake3_wipe_x8$",
         r"std.hash.blake3_wipe_words$",
         r"std.hash.blake3_wipe_words16$",
@@ -423,6 +425,7 @@ test "blake3 keyed 4-chunk and collapse paths keep homing and retain wipes at -O
         for sym in [
             r"std.hash.blake3_wipe_x4$",
             r"std.hash.blake3_wipe_x4_if_keyed$",
+            r"std.hash.blake3_wipe_words16_if_keyed$",
             r"std.hash.blake3_wipe_output_if_keyed$",
             r"std.hash.unpack_cv4_into$",
             r"std.hash.zip64_pair$",
@@ -468,6 +471,12 @@ test "blake3 keyed 4-chunk and collapse paths keep homing and retain wipes at -O
             assert std.text.count(raw_cv, "alloca [8 x i32]") == 0
             assert std.text.count(raw_cv, r"std.hash.blake3_wipe_output_if_keyed$") == 1
         }
+        // `parent_cv` returns its chaining value in `%__sret`: a local copy would stay on the stack
+        // unwiped wherever LLVM inlines the call and keeps the copy.
+        let .Some(raw_pcv) = hash_wipe_find_fn(raw_ir, r"std.hash.parent_cv$")
+            else { assert false; return }
+        assert std.text.count(raw_pcv, "alloca [8 x i32]") == 0
+        assert hash_wipe_call_count(raw_pcv, r"std.hash.blake3_wipe_words16_if_keyed$") == 1
 
         // Optimize each unmodified `std.hash` shard at `-O3`, plus a copy pinning the shard-local
         // helpers that `-O2`/`-O3` may inline and drop under `internal` linkage so their standalone
