@@ -1515,7 +1515,7 @@ test "release keeps clang children for WebAssembly so -flto=thin bitcode still r
     }
 }
 
-test "a Test build defaults to in-process libLLVM on Linux when installed and honors BLOOD_TEST_CC=clang" {
+test "a Test build defaults to in-process libLLVM on Linux and macOS when installed and honors BLOOD_TEST_CC=clang" {
     provide { std.os.Libc } {
         let saved_pub = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_TEST_CC") } ?? ""
         let saved_cc = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_CC") } ?? ""
@@ -1527,15 +1527,16 @@ test "a Test build defaults to in-process libLLVM on Linux when installed and ho
         blood.drive_core.host_set_knob("CC", "")
         let cc_path = blood.drive_core.cc_program()
         let target = blood.drive_core.host_target_triple()
-        // Unsupported, Windows, and Android targets stay on clang; wasm32 follows the Linux default.
+        let auto_host = std.os.linux() || std.os.macos()
+        // Unsupported, Windows, and Android targets stay on clang; wasm32 follows the Linux/macOS default.
         assert !test_build_in_process_for("not-a-real-target")
-        assert test_build_in_process_for("wasm32-unknown-unknown") == std.os.linux()
-        assert test_build_in_process_for("wasm32-wasip1") == std.os.linux()
+        assert test_build_in_process_for("wasm32-unknown-unknown") == auto_host
+        assert test_build_in_process_for("wasm32-wasip1") == auto_host
         assert !test_build_in_process_for("x86_64-pc-windows-msvc")
         assert !test_build_in_process_for("aarch64-unknown-linux-android28")
         assert !release_build_in_process_with("aarch64-unknown-linux-android28", blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off)
         let Option.Some { value: inproc } = emit_cc_digest_libllvm(cc_path.clone(), target.clone(), blood.drive_core.EmitPurpose.Test) else { return }
-        if std.os.linux() {
+        if auto_host {
             let def_info = emit_cc_digest(cc_path.clone(), target.clone(), blood.drive_core.EmitPurpose.Test)?
             assert def_info.backend is CcBackend.LibLlvm && def_info.digest.eq(inproc.digest)
             let wasm_info = emit_cc_digest(cc_path.clone(), "wasm32-unknown-unknown", blood.drive_core.EmitPurpose.Test)?
@@ -1553,6 +1554,8 @@ test "a Test build defaults to in-process libLLVM on Linux when installed and ho
         blood.drive_core.host_setenv("BLOOD_CC", cc_path.clone())
         let pinned = emit_cc_digest(cc_path.clone(), target.clone(), blood.drive_core.EmitPurpose.Test)?
         assert pinned.backend is CcBackend.Clang
+        let wasm_pinned = emit_cc_digest(cc_path.clone(), "wasm32-unknown-unknown", blood.drive_core.EmitPurpose.Test)?
+        assert wasm_pinned.backend is CcBackend.Clang
         blood.drive_core.host_setenv("BLOOD_TEST_CC", "libllvm")
         assert test_build_in_process_for("wasm32-unknown-unknown")
         assert test_build_in_process_for("x86_64-pc-windows-msvc")
@@ -1562,7 +1565,7 @@ test "a Test build defaults to in-process libLLVM on Linux when installed and ho
     }
 }
 
-test "a Dev build defaults to in-process libLLVM on Linux when installed and honors BLOOD_DEV_CC and BLOOD_CC" {
+test "a Dev build defaults to in-process libLLVM on Linux and macOS when installed and honors BLOOD_DEV_CC and BLOOD_CC" {
     provide { std.os.Libc } {
         let saved_dev = blood.drive_core.env_text("BLOOD_DEV_CC")
         let saved_cc = blood.drive_core.env_text("BLOOD_CC")
@@ -1580,10 +1583,11 @@ test "a Dev build defaults to in-process libLLVM on Linux when installed and hon
         blood.drive_core.host_setenv("BLOOD_CPU", "")
         let cc_path = blood.drive_core.cc_program()
         let target = blood.drive_core.host_target_triple()
-        // Unsupported and Windows targets stay on clang; wasm32 follows the Linux default.
+        let auto_host = std.os.linux() || std.os.macos()
+        // Unsupported and Windows targets stay on clang; wasm32 follows the Linux/macOS default.
         assert !dev_build_in_process_for("not-a-real-target")
-        assert dev_build_in_process_for("wasm32-unknown-unknown") == std.os.linux()
-        assert dev_build_in_process_for("wasm32-wasip1") == std.os.linux()
+        assert dev_build_in_process_for("wasm32-unknown-unknown") == auto_host
+        assert dev_build_in_process_for("wasm32-wasip1") == auto_host
         assert !dev_build_in_process_for("x86_64-pc-windows-msvc")
         let .Some(inproc) = emit_cc_digest_libllvm(cc_path.clone(), target.clone(), blood.drive_core.EmitPurpose.Dev) else {
             assert !std.os.linux()
@@ -1591,7 +1595,7 @@ test "a Dev build defaults to in-process libLLVM on Linux when installed and hon
         }
         if std.os.windows() { return }
         let def_info = emit_cc_digest(cc_path.clone(), target.clone(), blood.drive_core.EmitPurpose.Dev)?
-        if std.os.linux() {
+        if auto_host {
             assert def_info.backend is CcBackend.LibLlvm && def_info.digest.eq(inproc.digest)
             let def_cc = cc_identity_from_digest(def_info)
             let o = emit_llvm_options(def_cc.clone())
@@ -1606,7 +1610,7 @@ test "a Dev build defaults to in-process libLLVM on Linux when installed and hon
             assert def_info.backend is CcBackend.Clang
         }
         let wasm_info = emit_cc_digest(cc_path.clone(), "wasm32-unknown-unknown", blood.drive_core.EmitPurpose.Dev)?
-        if std.os.linux() {
+        if auto_host {
             assert wasm_info.backend is CcBackend.LibLlvm
             let wasm_cc = cc_identity_from_digest(wasm_info.clone())
             let wo = emit_llvm_options(wasm_cc.clone())
@@ -1631,15 +1635,23 @@ test "a Dev build defaults to in-process libLLVM on Linux when installed and hon
         assert opt_out.backend is CcBackend.Clang && !opt_out.digest.eq(inproc.digest)
         let wasm_opt_out = emit_cc_digest(cc_path.clone(), "wasm32-unknown-unknown", blood.drive_core.EmitPurpose.Dev)?
         assert wasm_opt_out.backend is CcBackend.Clang
-        if std.os.linux() { assert !wasm_opt_out.digest.eq(wasm_info.digest) }
+        if auto_host { assert !wasm_opt_out.digest.eq(wasm_info.digest) }
         // Unrecognized values fall back safely to clang.
         blood.drive_core.host_setenv("BLOOD_DEV_CC", "unknown")
         assert !dev_build_in_process_for(target.clone())
-        // A pinned BLOOD_CC keeps clang unless BLOOD_DEV_CC=libllvm overrides it.
+        // A pinned BLOOD_CC (such as wasm_threads.py) keeps clang for both native and wasm32
+        // unless BLOOD_DEV_CC=libllvm overrides it.
         blood.drive_core.host_setenv("BLOOD_DEV_CC", "")
         blood.drive_core.host_setenv("BLOOD_CC", cc_path.clone())
         let pinned = emit_cc_digest(cc_path.clone(), target.clone(), blood.drive_core.EmitPurpose.Dev)?
         assert pinned.backend is CcBackend.Clang
+        let wasm_pinned = emit_cc_digest(cc_path.clone(), "wasm32-unknown-unknown", blood.drive_core.EmitPurpose.Dev)?
+        assert wasm_pinned.backend is CcBackend.Clang
+        // Wrapper pinning both BLOOD_CC and BLOOD_DEV_CC=clang stays on clang.
+        blood.drive_core.host_setenv("BLOOD_DEV_CC", "clang")
+        assert !dev_build_in_process_for("wasm32-unknown-unknown")
+        let wasm_wrapper = emit_cc_digest(cc_path.clone(), "wasm32-unknown-unknown", blood.drive_core.EmitPurpose.Dev)?
+        assert wasm_wrapper.backend is CcBackend.Clang
         blood.drive_core.host_setenv("BLOOD_DEV_CC", "libllvm")
         assert dev_build_in_process_for("wasm32-unknown-unknown")
         assert dev_build_in_process_for("x86_64-pc-windows-msvc")

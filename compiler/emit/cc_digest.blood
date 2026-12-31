@@ -50,11 +50,11 @@ priv fn cc_identity_for_compile(info: CcDigestInfo) -> CcIdentity needs { std.os
 /// PGO knob (`BLOOD_PGO_GENERATE`, `BLOOD_PGO_USE`) keeps them whatever else is set, and a missing
 /// library falls back to them. WebAssembly Release stays on clang children: its `-flto=thin`
 /// bitcode feeds `wasm-ld --lto-O3`, and libLLVM emits objects, never bitcode, so switching it
-/// would silently drop ThinLTO. On Linux hosts, Dev and Test builds targeting non-Android
-/// (including `wasm32`, plain `-O0` objects with no LTO) follow the same default
-/// (`BLOOD_DEV_CC=clang` / `BLOOD_TEST_CC=clang` or a pinned `BLOOD_CC` keep clang; `=libllvm`
-/// opts in on eligible hosts — including macOS and Windows/COFF — even when `BLOOD_CC` is pinned;
-/// non-Linux hosts default to clang, and Android, Linux musl x86_64 `--cdylib`, and missing
+/// would silently drop ThinLTO. On Linux and macOS hosts, Dev and Test builds targeting
+/// non-COFF/non-Android (including `wasm32`, plain `-O0` objects with no LTO) follow the same
+/// default (`BLOOD_DEV_CC=clang` / `BLOOD_TEST_CC=clang` or a pinned `BLOOD_CC` keep clang;
+/// `=libllvm` opts in on eligible hosts — including Windows/COFF — even when `BLOOD_CC` is
+/// pinned; Windows hosts default to clang, and Android, Linux musl x86_64 `--cdylib`, and missing
 /// libraries stay on clang). Automatic Linux `wasm32` Dev/Test selection also falls back to clang
 /// before cache lookup when the located `libLLVM` lacks host or `WebAssembly` initializers in its
 /// ELF64 `DT_GNU_HASH` exports (probed without `dlopen`). Every knob uses [[std.sys.env_knob]].
@@ -107,23 +107,23 @@ priv fn build_in_process_for(target: str, knob_suffix: str) -> InProcessMode nee
     if pt.is_android() { return .Off }
     let knob = provide { std.sys.SystemEnv } { std.sys.env_knob(knob_suffix) } ?? ""
     if knob == "libllvm" { return .Explicit }
-    if !std.os.linux() || pt.is_coff() || blood.drive_core.env_text("BLOOD_CC") != "" { return .Off }
+    if (!std.os.linux() && !std.os.macos()) || pt.is_coff() || blood.drive_core.env_text("BLOOD_CC") != "" { return .Off }
     if knob == "" { .Auto } else { .Off }
 }
 
-/// Whether a Dev build compiles in this process with libLLVM: defaults on for Linux hosts
+/// Whether a Dev build compiles in this process with libLLVM: defaults on for Linux and macOS hosts
 /// targeting non-COFF/non-Android (including `wasm32`) when `libLLVM` is installed and `BLOOD_CC`
 /// is not pinned; `BLOOD_DEV_CC=clang` opts out, and `BLOOD_DEV_CC=libllvm` wins over a pinned
-/// `BLOOD_CC` on any non-Android host/target (including macOS and Windows/COFF). Android targets
+/// `BLOOD_CC` on any non-Android host/target (including Windows/COFF). Android targets
 /// stay on the NDK `clang`.
 pub fn dev_build_in_process_for(target: str) -> bool needs { std.os.Libc } {
     !(build_in_process_for(target, "DEV_CC") is .Off)
 }
 
-/// Whether a Test build compiles in this process with libLLVM: defaults on for Linux hosts
+/// Whether a Test build compiles in this process with libLLVM: defaults on for Linux and macOS hosts
 /// targeting non-COFF/non-Android (including `wasm32`) when `libLLVM` is installed and `BLOOD_CC`
 /// is not pinned; `BLOOD_TEST_CC=clang` opts out, and `BLOOD_TEST_CC=libllvm` wins over a pinned
-/// `BLOOD_CC` on any non-Android host/target (including macOS and Windows/COFF; Wasm Release stays
+/// `BLOOD_CC` on any non-Android host/target (including Windows/COFF; Wasm Release stays
 /// on clang for ThinLTO bitcode in `release_build_in_process_with`). Android targets stay on the
 /// NDK `clang`.
 pub fn test_build_in_process_for(target: str) -> bool needs { std.os.Libc } {
