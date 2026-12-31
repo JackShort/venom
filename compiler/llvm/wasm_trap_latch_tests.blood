@@ -86,7 +86,7 @@ priv fn wtl_harness_ir(triple: str, alloc_exports: WtlAllocExports, cstr: WtlCst
     let s = "source_filename = \"wasm_trap_latch\"\n"
     s.push("target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\n")
     s.push("target triple = \"$triple\"\n\n")
-    s.push("@__blood_wasm_latch = external hidden global i32, align 4\n")
+    s.push("@__blood_wasm_latch = external hidden thread_local global i32, align 4\n")
     s.push("declare hidden void @__blood_export_enter(ptr, ptr, i64) nounwind\n")
     s.push("declare hidden void @__blood_export_leave(ptr) nounwind\n")
     s.push("declare hidden void @__blood_schedule_clone(ptr nonnull, ptr nonnull) noinline nounwind\n")
@@ -288,7 +288,7 @@ test "wasm32 latch IR is emitted once per wasm runtime and omitted on native tar
     for (mode, vis) in [(RtMode.Library, "hidden "), (RtMode.Program, "hidden "), (RtMode.HostExport, "")] {
         let ir = RtInput { target: "wasm32-unknown-unknown", arena_capacity_bytes: 0, unchecked_bounds: false, mode }.emit_wasm_rt_ir()?
         assert std.text.count(ir, "@__blood_wasm_latch = ") == 1
-        assert ir.contains("@__blood_wasm_latch = ${vis}global i32 0, align 4\n")
+        assert ir.contains("@__blood_wasm_latch = ${vis}thread_local global i32 0, align 4\n")
         assert ir.contains("define ${vis}void @__blood_wasm_enter() #0")
         assert ir.contains("define ${vis}void @__blood_wasm_leave() #0")
         assert ir.contains("define ${vis}i32 @__blood_wasm_host_enter() #0")
@@ -304,6 +304,7 @@ test "wasm32 latch IR is emitted once per wasm runtime and omitted on native tar
     for mode in [RtMode.Library, RtMode.Program] {
         let wir = unit_rt_ir(RtInput { target: "wasm32-wasip1", arena_capacity_bytes: 65536, unchecked_bounds: false, mode })?
         assert std.text.count(wir, "@__blood_wasm_latch = ") == 1
+        assert wir.contains("@__blood_wasm_latch = hidden thread_local global i32 0, align 4\n")
         let ent = wasm_rt_fn(wir, "define hidden void @__blood_export_enter(")
         let lv = wasm_rt_fn(wir, "define hidden void @__blood_export_leave(")
         assert ent.contains("entry:\n  call void @__blood_wasm_enter()\n")
@@ -321,7 +322,7 @@ test "wasm32 latch IR is emitted once per wasm runtime and omitted on native tar
         let p_call = eir.find("call fastcc i8 @wtl_main()")?
         let p_lv = eir.find("  call void @__blood_wasm_leave()\n  ret i32 %prog_ec\n")?
         assert p_alloca < p_ent && p_ent < p_argc && p_argc < p_call && p_call < p_lv
-        if lt is LlvmTarget.Wasm32Wasi { assert eir.contains("exit:\n  $WASM_LATCH_RETIRE_IR\n  call void @__wasi_proc_exit(i32 %ec)\n") }
+        if lt is LlvmTarget.Wasm32Wasi { assert eir.contains("exit:\n  $WASM_LATCH_RETIRE_IR\n  call void @__wasi_proc_exit(i32 %ec)\n") && eir.contains("@__blood_wasm_latch = external hidden thread_local global i32, align 4\n") }
     }
     let nat_entry = wtl_entry_ir("x86_64-unknown-linux-gnu", LlvmTarget.X86_64Linux, EntryProcess.Used)?
     assert !nat_entry.contains("__blood_wasm_enter") && !nat_entry.contains("__blood_wasm_leave")

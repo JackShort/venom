@@ -88,10 +88,14 @@ priv const WASM_LATCH_RETIRE_IR: str = "store volatile i32 2, ptr @__blood_wasm_
 /// whenever any trap or exception escapes an export. Volatile accesses and single-thread compiler
 /// fences keep LLVM and ThinLTO from folding or reordering memory operations across `enter`/`leave`
 /// and `nounwind` calls (with zero emitted Wasm instructions for the fence).
+///
+/// The latch is `thread_local` like the other per-instance words: threads run one instance each over
+/// one shared memory, where a plain global would make a worker's entry look like a second entry of
+/// the main thread. Without atomics LLVM lowers it to a plain global.
 priv fn ensure_wasm_latch_runtime(mut out: str, link: str) {
     if out.contains("@__blood_wasm_latch = ") { return }
     ensure_rt_decl(mut out, "@llvm.trap", DECL_TRAP)
-    out.push("@__blood_wasm_latch = ${link}global i32 0, align 4\n")
+    out.push("@__blood_wasm_latch = ${link}thread_local global i32 0, align 4\n")
     push_ir_fn(mut out, "define ${link}void @__blood_wasm_enter() #0", [
         ("entry", [
             "%s = load volatile i32, ptr @__blood_wasm_latch, align 4",
