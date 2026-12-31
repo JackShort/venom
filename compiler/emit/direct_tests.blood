@@ -6176,9 +6176,21 @@ test "release direct emit optimizes nested-Vec fast-loop, cross-shard enum take,
         let cc_path = blood.drive_core.cc_program()
         let cc = CcIdentity { version: "0", target: target.clone(), flags: [] }
         let emitter = compiler.unit_emitter_id(compiler.DefHash { a: 781u64, b: 0u64, c: 0u64, d: 0u64 }, "")?
-        let (plan, inp, _, _) = emit_build_direct_input(closed.clone(), blood.drive_core.EmitPurpose.Release, cc_path, cc, "$dir/objs", emitter, 1u64, Option<str>.None)?
+        let (plan, inp, _, _) = emit_build_direct_input(closed.clone(), blood.drive_core.EmitPurpose.Release, cc_path, cc.clone(), "$dir/objs", emitter.clone(), 1u64, Option<str>.None)?
+        assert inp.enum_take_hints is Option.Some
         let rlp = emit_direct_plan_release_leaves(plan.clone(), mut inp)?
         assert rlp.enum_takes_by_bucket.len() > 0u64
+        // Verify cached ScanEnumTake hints persist across cold + warm saved scans and match the uncached decode path.
+        let (plan_c, inp_c, sc_c) = emit_build_direct_input_scanned(closed.clone(), blood.drive_core.EmitPurpose.Release, cc_path, cc.clone(), "$dir/objs", emitter.clone(), 1u64, Option<str>.None, true)?
+        let (plan_w, inp_w, sc_w) = emit_build_direct_input_scanned(closed.clone(), blood.drive_core.EmitPurpose.Release, cc_path, cc, "$dir/objs", emitter, 1u64, Option<str>.None, true)?
+        assert sc_c.misses > 0u64 && sc_w.misses == 0u64 && inp_c.enum_take_hints is Option.Some && inp_w.enum_take_hints is Option.Some
+        let rlp_c = emit_direct_plan_release_leaves(plan_c, mut inp_c)?
+        let rlp_w = emit_direct_plan_release_leaves(plan_w.clone(), mut inp_w)?
+        assert rlp_c.enum_takes_by_bucket == rlp.enum_takes_by_bucket
+        assert rlp_w.enum_takes_by_bucket == rlp.enum_takes_by_bucket
+        inp_w.enum_take_hints = Option.None
+        let rlp_fb = emit_direct_plan_release_leaves(plan_w, mut inp_w)?
+        assert rlp_fb.enum_takes_by_bucket == rlp.enum_takes_by_bucket
         inp.leaf_plan = Option.Some(move rlp)
         let ep = emit_direct_cold_shards(plan, mut inp, false)?
         let all_ir: str = ""

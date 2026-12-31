@@ -1765,12 +1765,20 @@ test "emit_scan_file rejects hard-linked and unlinked inodes for snapshot matchi
     }
 }
 
-test "scan-table v24 round-trips ScanInlineClass and emit_record_inline_class keeps Plain absent" {
-    assert emit_scan_file_path("/tmp/objs", false).ends_with("scan-table.v24")
-    assert emit_scan_file_path("/tmp/objs", true).ends_with("scan-table.v24.release")
+test "scan-table v25 round-trips ScanInlineClass and ScanEnumTake and keeps Plain/None absent" {
+    assert emit_scan_file_path("/tmp/objs", false).ends_with("scan-table.v25")
+    assert emit_scan_file_path("/tmp/objs", true).ends_with("scan-table.v25.release")
     let classes: Vec<ScanInlineClass> = [ScanInlineClass.Plain, ScanInlineClass.Always, ScanInlineClass.Never, ScanInlineClass.Cold]
+    let id_a = blood.link.unit_id_content(uic_hash(91u64))
+    let id_b = blood.link.unit_id_content(uic_hash(92u64))
+    let et_samples: Vec<ScanEnumTake> = [
+        ScanEnumTake.None,
+        ScanEnumTake.MemReplaceDirect,
+        ScanEnumTake.UnitEnumCtor { ev: 0u32 },
+        ScanEnumTake.EnumTakeViaCtorReplace { ctor: id_a, replace: id_b },
+    ]
     let rows: Vec<CachedUnitScan> = [
-        CachedUnitScan { inline_class: classes[i], ..uic_scan_row(990_000u64 + i, i, false) }
+        CachedUnitScan { inline_class: classes[i], enum_take: et_samples[i], ..uic_scan_row(990_000u64 + i, i, false) }
         for i in 0u64..classes.len()
     ]
     provide { std.os.Libc } {
@@ -1781,9 +1789,16 @@ test "scan-table v24 round-trips ScanInlineClass and emit_record_inline_class ke
         let loaded = emit_scan_file_load_verified(path)
         for i in 0u64..classes.len() {
             let Option.Some(got) = loaded.rows.lookup(uic_hash(990_000u64 + i)) else { assert false; break }
-            assert got.inline_class == classes[i]
+            assert got.inline_class == classes[i] && got.enum_take == et_samples[i]
         }
     }
+    let et_map = Map.new<blood.link.UnitId, ScanEnumTake>()
+    emit_record_enum_take(mut et_map, id_a, ScanEnumTake.None)
+    assert et_map.len() == 0u64
+    emit_record_enum_take(mut et_map, id_a, ScanEnumTake.MemReplaceDirect)
+    assert et_map.lookup(id_a) == Option.Some(ScanEnumTake.MemReplaceDirect)
+    emit_record_enum_take(mut et_map, id_a, ScanEnumTake.None)
+    assert et_map.len() == 0u64
     let m = Map.new<blood.link.UnitId, ScanInlineClass>()
     let id = blood.link.unit_id_content(uic_hash(1u64))
     emit_record_inline_class(mut m, id, ScanInlineClass.Plain)

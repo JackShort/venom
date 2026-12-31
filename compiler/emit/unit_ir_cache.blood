@@ -33,6 +33,31 @@ priv fn emit_record_inline_class(mut out: Map<blood.link.UnitId, ScanInlineClass
     }
 }
 
+/// Cached per-unit structural fact for closed-program 1-arg enum-take discovery
+/// (`emit_direct_plan_enum_takes`), populated once in parallel during Release scans so incremental
+/// and cold Release builds never serially re-decode every small BIR body in the program.
+@derive(Eq, bind.Pack, Copy)
+priv enum ScanEnumTake {
+    None,
+    MemReplaceDirect,
+    UnitEnumCtor { ev: u32 },
+    MemReplaceWrapper { callee: blood.link.UnitId },
+    EnumTakeDirect { ev: u32 },
+    EnumTakeViaReplace { replace: blood.link.UnitId, ev: u32 },
+    EnumTakeViaCtor { ctor: blood.link.UnitId },
+    EnumTakeViaCtorReplace { ctor: blood.link.UnitId, replace: blood.link.UnitId },
+    NeedsDecode,
+}
+
+/// Record `et` for `id` with last-wins semantics while keeping `None` entries absent from `out`.
+priv fn emit_record_enum_take(mut out: Map<blood.link.UnitId, ScanEnumTake>, id: blood.link.UnitId, et: ScanEnumTake) {
+    if et is ScanEnumTake.None {
+        if out.len() > 0u64 { let _ = out.remove(id) }
+    } else {
+        out.insert(id, et)
+    }
+}
+
 @derive(bind.Pack)
 priv struct CachedUnitScan {
     priv key: blood.Hash
@@ -62,6 +87,8 @@ priv struct CachedUnitScan {
     priv inline_class: ScanInlineClass = ScanInlineClass.Plain
     /// Target-OS reachability summary after `compiler.target_live_blocks`.
     priv target_reach: TargetReachScan = TargetReachScan {}
+    /// Release only: cached 1-block `mem_replace` / `unit_enum_ctor` / `enum_take` classification.
+    priv enum_take: ScanEnumTake = ScanEnumTake.None
 }
 
 @derive(bind.Pack)
@@ -328,8 +355,9 @@ priv fn emit_scan_keys(
 /// `switch_arm_inline` to `ResolvedCallee` and `BodyMarks` (invalidating packed `CachedUnitScan`
 /// rows), v19 adds `binds_objc` to `TargetReachScan`, v20 adds
 /// `UnitStepBudget.UncountedBody`, v21 drops `TargetReachScan.pruned_any`, v22 adds
-/// `ForkRole` / `BirOp.Fork` scan fields, v23 switches `fork` lowering to `BirOp.Fork`, and v24
-/// drops `BirSlotOwn.CellDrop` and `IntrinsicId.CellDropAt`.
+/// `ForkRole` / `BirOp.Fork` scan fields, v23 switches `fork` lowering to `BirOp.Fork`, v24 drops
+/// `BirSlotOwn.CellDrop` and `IntrinsicId.CellDropAt`, and v25 adds `enum_take` (`ScanEnumTake`)
+/// so Release `emit_direct_plan_enum_takes` skips full-program serial BIR re-decoding.
 ///
 /// Binary layout (header magic `"BLST"`, version byte `EMIT_SCAN_FORMAT_VERSION` in
 /// `unit_ir_cache/file.blood`, 3 reserved zero bytes):
@@ -341,6 +369,6 @@ priv fn emit_scan_keys(
 /// - Every frame begins with a fixed 41-byte header (`kind: u8`, `body_len: u64` LE, and 32-byte
 ///   LE BLAKE3 derive-key digest under `EMIT_SCAN_FILE_DOMAIN` over `[kind] || body`).
 /// Earlier headerless single-frame caches do not match the `"BLST"` header and rebuild cleanly.
-pub const EMIT_SCAN_FILE_DOMAIN: str = "blood.emit.scan-table.v24"
+pub const EMIT_SCAN_FILE_DOMAIN: str = "blood.emit.scan-table.v25"
 /// Largest scan table a build reads back; a longer file is not a table, and the scan decodes cold.
 pub const EMIT_SCAN_FILE_MAX_BYTES: u64 = 1073741824u64

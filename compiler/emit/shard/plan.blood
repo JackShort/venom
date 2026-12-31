@@ -83,6 +83,9 @@ pub struct ReleaseShardHints {
     make_fns: Option<Map<blood.link.UnitId, Vec<blood.link.UnitId>>> = Option.None
     /// Non-plain effective inline-affinity attributes (`@inline(never)`, `@inline(always)`, `@cold`).
     inline_class: Map<blood.link.UnitId, ScanInlineClass> = Map.new()
+    /// Sparse non-`None` cached 1-block `mem_replace` / `unit_enum_ctor` / `enum_take` hints
+    /// from the Release scan (`None` falls back to decoding small units in leaf planning).
+    enum_takes: Option<Map<blood.link.UnitId, ScanEnumTake>> = Option.None
 }
 
 /// Partition `units` across `FnShard` buckets, returning the shared `ShardDepIndex`.
@@ -1495,7 +1498,7 @@ priv fn emit_finish_direct_input_with(
     if is_lib { const_units.insert(EMIT_LIBRARY_META_BUCKET, [entry_unit.clone()]) }
     let plan_roots = prog.roots(); let plan_target = prog.target.clone()
     let plan_nodes = std.mem.replace<Vec<blood.query.ClosedNodeEntry>>(mut prog.graph_nodes, [])
-    let is_rel = purpose is blood.drive_core.EmitPurpose.Release; let ReleaseShardHints { wops, calls, sites, has_sites, make_fns, inline_class } = move rel_hints
+    let is_rel = purpose is blood.drive_core.EmitPurpose.Release; let ReleaseShardHints { wops, calls, sites, has_sites, make_fns, inline_class, enum_takes } = move rel_hints
     let shard_hints: Option<ReleaseShardHints> = if is_rel { Option.Some(ReleaseShardHints { wops, calls, inline_class }) } else { Option.None }
     let lto_mode = emit_release_lto_mode(purpose, cc)
     let export_units: Vec<blood.link.UnitId> = if !(lto_mode is .Off) {
@@ -1522,6 +1525,7 @@ priv fn emit_finish_direct_input_with(
         leaf_cands: if is_rel { Option.Some(leaf_cands) } else { Option.None },
         call_sites: if is_rel && has_sites { Option.Some(sites) } else { Option.None },
         make_fn_targets: if is_rel { make_fns } else { Option.None },
+        enum_take_hints: if is_rel { enum_takes } else { Option.None },
         export_units,
         target_dead_units: if is_rel { flags.target_dead_units.clone() } else { Set.new() },
         body_store: move body_store,

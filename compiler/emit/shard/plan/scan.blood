@@ -565,6 +565,7 @@ priv struct UncachedScanRow {
     priv calls: Vec<(blood.link.UnitId, u64)>
     priv sites: Vec<(blood.link.UnitId, u64, u64)>
     priv leaf: Option<LeafCandSummary>
+    priv enum_take: ScanEnumTake
 }
 
 /// Decode every unit exactly once and read all it says: arena and process use, its call edges
@@ -600,12 +601,19 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         let rcalls: Vec<(blood.link.UnitId, u64)> = []
         let rsites: Vec<(blood.link.UnitId, u64, u64)> = []
         let rleaf: Option<LeafCandSummary> = Option.None
+        let ret = ScanEnumTake.None
         if collect_leaves {
             rw = compiler.leaf_weight(dec.function)
             ric = emit_scan_inline_class(dec.function)
             let in_loop = emit_loop_blocks(dec.function)
             rcalls = emit_unit_call_weights(cu.id, dec.function, dec.refs, in_loop.view_of())
             rsites = emit_unit_call_sites(dec.function, dec.refs, in_loop.view_of())
+            if cu.unit.unit.body.len() > 0u64
+                && cu.unit.unit.body.len() <= ENUM_TAKE_SCAN_MAX_BODY
+                && dec.refs.len() <= ENUM_TAKE_SCAN_MAX_REFS
+            {
+                ret = emit_scan_enum_take(dec.function, dec.types, dec.refs.view_of())
+            }
             if cu.id is blood.link.UnitId.Symbol
                 && cu.unit.unit.body.len() <= DIRECT_LEAF_MAX_BODY_BYTES
                 && ((dec.function.always_inline || dec.function.inline_hint) || !emit_direct_has_fn_type(cu.unit.unit.types))
@@ -631,6 +639,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
             calls: rcalls,
             sites: rsites,
             leaf: rleaf,
+            enum_take: ret,
         })
     }
     let dead = emit_target_dead_units(prog, unit_edges.view_of(), reaches.view_of())
@@ -646,6 +655,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
     let calls = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>()
     let sites = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>()
     let inline_class = Map.new<blood.link.UnitId, ScanInlineClass>()
+    let enum_takes = Map.new<blood.link.UnitId, ScanEnumTake>()
     let uncounted_bases = emit_uncounted_own_bases(prog)
     let i: u64 = 0u64
     for row in move staged {
@@ -659,6 +669,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         if collect_leaves {
             wops.insert(uid, row.wops)
             emit_record_inline_class(mut inline_class, uid, row.inline_class)
+            emit_record_enum_take(mut enum_takes, uid, row.enum_take)
             if row.calls.len() > 0u64 { calls.insert(uid, row.calls) }
             if row.sites.len() > 0u64 { sites.insert(uid, row.sites) }
             if row.leaf is Option.Some(sm) { leaves.push(sm) }
@@ -679,7 +690,10 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         arena_cone: cones.arena_cone, frame_cone: cones.frame_cone,
         alloc_cone: cones.alloc_cone, heap_budget_units, target_dead_units: dead,
         unit_binds_objc,
-    }, leaves, ReleaseShardHints { wops, calls, sites, has_sites: collect_leaves, inline_class })
+    }, leaves, ReleaseShardHints {
+        wops, calls, sites, has_sites: collect_leaves, inline_class,
+        enum_takes: if collect_leaves { Option.Some(enum_takes) } else { Option.None },
+    })
 }
 
 /// Whether `value` is an Objective-C binding symbol (prefixed selector, super, class, or block),

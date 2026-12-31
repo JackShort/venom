@@ -2,6 +2,46 @@
 /// scan patching for `unit_ir_cache.blood`.
 namespace blood.emit;
 
+priv fn emit_scan_resolve_ref_unit(refs: [Option<blood.link.DefRef>], ri: u32) -> Option<blood.link.UnitId> {
+    let idx = ri.to_u64()
+    if idx >= refs.len() { return Option.None }
+    match refs[idx] {
+        Option.Some(blood.link.DefRef.Unit { id }) => Option.Some(id)
+        _ => Option.None
+    }
+}
+
+priv fn emit_scan_enum_take(
+    f: compiler.BirFunction,
+    types: Vec<compiler.BirTypeNode>,
+    refs: [Option<blood.link.DefRef>],
+) -> ScanEnumTake {
+    match compiler.body_classify_enum_take(f, types) {
+        compiler.BodyEnumTakeKind.None => ScanEnumTake.None
+        compiler.BodyEnumTakeKind.MemReplaceDirect => ScanEnumTake.MemReplaceDirect
+        compiler.BodyEnumTakeKind.UnitEnumCtor { ev } => ScanEnumTake.UnitEnumCtor { ev }
+        compiler.BodyEnumTakeKind.MemReplaceWrapper { callee_ref } => match emit_scan_resolve_ref_unit(refs, callee_ref) {
+            Option.Some(callee) => ScanEnumTake.MemReplaceWrapper { callee }
+            Option.None => ScanEnumTake.None
+        }
+        compiler.BodyEnumTakeKind.EnumTakeDirect { ev } => ScanEnumTake.EnumTakeDirect { ev }
+        compiler.BodyEnumTakeKind.EnumTakeViaReplace { replace_ref, ev } => match emit_scan_resolve_ref_unit(refs, replace_ref) {
+            Option.Some(replace) => ScanEnumTake.EnumTakeViaReplace { replace, ev }
+            Option.None => ScanEnumTake.None
+        }
+        compiler.BodyEnumTakeKind.EnumTakeViaCtor { ctor_ref } => match emit_scan_resolve_ref_unit(refs, ctor_ref) {
+            Option.Some(ctor) => ScanEnumTake.EnumTakeViaCtor { ctor }
+            Option.None => ScanEnumTake.None
+        }
+        compiler.BodyEnumTakeKind.EnumTakeViaCtorReplace { ctor_ref, replace_ref } => {
+            let Option.Some(ctor) = emit_scan_resolve_ref_unit(refs, ctor_ref) else { return ScanEnumTake.None }
+            let Option.Some(replace) = emit_scan_resolve_ref_unit(refs, replace_ref) else { return ScanEnumTake.None }
+            ScanEnumTake.EnumTakeViaCtorReplace { ctor, replace }
+        }
+        compiler.BodyEnumTakeKind.NeedsDecode => ScanEnumTake.NeedsDecode
+    }
+}
+
 priv fn emit_scan_decode_one(
     cu: blood.query.FinalUnit,
     key: blood.Hash,
@@ -21,6 +61,7 @@ priv fn emit_scan_decode_one(
     let calls: Vec<(blood.link.UnitId, u64)> = []
     let sites: Vec<(blood.link.UnitId, u64, u64)> = []
     let leaf: Option<LeafCandSummary> = Option.None
+    let enum_take = ScanEnumTake.None
     let inline_class = if collect_leaves { emit_scan_inline_class(dec.function) } else { ScanInlineClass.Plain }
     // A rewritten runtime marker could hide a whole copy from the body `specialize_owned_units`
     // decodes, so such a unit stays a candidate.
@@ -30,6 +71,12 @@ priv fn emit_scan_decode_one(
         let in_loop = emit_loop_blocks(dec.function)
         calls = emit_unit_call_weights(cu.id, dec.function, dec.refs, in_loop.view_of())
         sites = emit_unit_call_sites(dec.function, dec.refs, in_loop.view_of())
+        if cu.unit.unit.body.len() > 0u64
+            && cu.unit.unit.body.len() <= ENUM_TAKE_SCAN_MAX_BODY
+            && dec.refs.len() <= ENUM_TAKE_SCAN_MAX_REFS
+        {
+            enum_take = emit_scan_enum_take(dec.function, dec.types, dec.refs.view_of())
+        }
         if cu.id is blood.link.UnitId.Symbol
             && cu.unit.unit.body.len() <= DIRECT_LEAF_MAX_BODY_BYTES
             && ((dec.function.always_inline || dec.function.inline_hint) || !emit_direct_has_fn_type(cu.unit.unit.types))
@@ -91,6 +138,7 @@ priv fn emit_scan_decode_one(
         may_sink,
         inline_class,
         target_reach,
+        enum_take,
     }
 }
 
@@ -462,6 +510,7 @@ priv fn emit_scan_merge(
     let calls = if collect_leaves { Map.with_capacity<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>(n) } else { Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>() }
     let sites = if collect_leaves { Map.with_capacity<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>(n) } else { Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>() }
     let inline_class = Map.new<blood.link.UnitId, ScanInlineClass>()
+    let enum_takes = Map.new<blood.link.UnitId, ScanEnumTake>()
     if cache.len() < n { cache.reserve(n - cache.len()) }
     let uncounted_bases = emit_uncounted_own_bases(prog)
     let sig_len = sigs.len()
@@ -474,6 +523,7 @@ priv fn emit_scan_merge(
             local_may_alloc: lma, has_heap_budget: hhb,
             process: rp, edges: re, resolved: rr, wops: rw, calls: rcalls, leaf: rleaf,
             marks: rmarks, sites: rsites, may_sink: _, inline_class: ric, target_reach: tr,
+            enum_take: ret,
         } = move row
         // Keep ABI cache populated for every unit (including target-dead units) so unpruned
         // callers still verify against `EmitFrozenTable` before `prune_target_blocks` cuts them.
@@ -505,6 +555,7 @@ priv fn emit_scan_merge(
         if collect_leaves {
             wops.insert(cu.id, rw)
             emit_record_inline_class(mut inline_class, cu.id, ric)
+            emit_record_enum_take(mut enum_takes, cu.id, ret)
             if rcalls.len() > 0u64 {
                 calls.insert(cu.id, { let v = move rcalls; rcalls = []; v })
             }
@@ -552,6 +603,7 @@ priv fn emit_scan_merge(
         leaves,
         hints: ReleaseShardHints {
             wops, calls, sites, has_sites: collect_leaves, make_fns, inline_class,
+            enum_takes: if collect_leaves { Option.Some(enum_takes) } else { Option.None },
         },
         all_refs, all_refs_keys, hits, misses: n_misses,
     }

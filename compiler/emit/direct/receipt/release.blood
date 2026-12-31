@@ -297,7 +297,7 @@ priv fn emit_release_prep_inputs(mut inp: DirectEmitInput) {
     let width = emit_release_width(inp.workers)
     if width < 2u64 || !emit_release_prep_is_big(inp) {
         inp.dep_index = Option.None; inp.leaf_cands = Option.None; inp.call_sites = Option.None
-        inp.make_fn_targets = Option.None; inp.foreign_leaf_units = []
+        inp.make_fn_targets = Option.None; inp.enum_take_hints = Option.None; inp.foreign_leaf_units = []
         return
     }
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -333,6 +333,7 @@ priv fn emit_release_prep_inputs(mut inp: DirectEmitInput) {
             }
             Option.None => ()
         }
+        inp.enum_take_hints = Option.None
         if inp.foreign_leaf_units.len() != 0u64 {
             let foreign = std.mem.take<Vec<DirectFnUnit>>(mut inp.foreign_leaf_units)
             emit_release_fn_units_vec(mut foreign, width)

@@ -105,6 +105,9 @@ pub struct DirectEmitInput {
     /// Each scanned unit's `MakeFn`/`MakeStackFn` targets (non-empty lists only), so shard-private
     /// linkage reads which units are address-taken without decoding a body; `None` decodes them.
     make_fn_targets: Option<Map<blood.link.UnitId, Vec<blood.link.UnitId>>> = Option.None
+    /// Sparse cached 1-block `mem_replace` / `unit_enum_ctor` / `enum_take` hints from the Release
+    /// scan (`None` falls back to decoding small bodies in `emit_direct_plan_enum_takes`).
+    enum_take_hints: Option<Map<blood.link.UnitId, ScanEnumTake>> = Option.None
     /// The release leaf plan a patch replays from its link's `LeafRecipe` (`patch_leaf_plan`).
     /// None selects it from `fn_units`, which must then hold every unit.
     leaf_plan: Option<ReleaseLeafPlan> = Option.None

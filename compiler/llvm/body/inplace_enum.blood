@@ -493,6 +493,145 @@ pub fn body_enum_take_empty(
     if res_regs.contains(ret_reg) { replaced_ev } else { Option.None }
 }
 
+/// Per-unit structural summary for closed-program 1-arg enum-take discovery, computed once during
+/// parallel scan decoding (`CachedUnitScan`) so Release leaf planning never re-decodes every small
+/// BIR body in the program.
+@derive(Eq, bind.Pack, Copy)
+pub enum BodyEnumTakeKind {
+    None,
+    MemReplaceDirect,
+    UnitEnumCtor { ev: u32 },
+    MemReplaceWrapper { callee_ref: u32 },
+    EnumTakeDirect { ev: u32 },
+    EnumTakeViaReplace { replace_ref: u32, ev: u32 },
+    EnumTakeViaCtor { ctor_ref: u32 },
+    EnumTakeViaCtorReplace { ctor_ref: u32, replace_ref: u32 },
+    /// Rare fallback for 1-block 1-arg inout enum bodies with multiple 0-arg calls or unused
+    /// 0-arg calls beside a literal `MakeEnum`; only these decode during Release leaf planning.
+    NeedsDecode,
+}
+
+priv const ENUM_TAKE_PROBE_A: u32 = 2147483646u32
+priv const ENUM_TAKE_PROBE_B: u32 = 2147483645u32
+
+/// Classify one decoded BIR function for closed-program `mem_replace` / `unit_enum_ctor` /
+/// `enum_take` discovery in a single pass with zero whole-program tables.
+pub fn body_classify_enum_take(f: BirFunction, types: Vec<BirTypeNode>) -> BodyEnumTakeKind {
+    if f.blocks.len() != 1u64 || f.fails is Option.Some || f.budget is Option.Some || f.signal_safe {
+        return BodyEnumTakeKind.None
+    }
+    if !(f.blocks[0].term is BirTerminator.Return) {
+        return BodyEnumTakeKind.None
+    }
+    let np = f.params.len()
+    if np == 0u64 {
+        return match body_unit_enum_ctor(f, types) {
+            Option.Some(ev) => BodyEnumTakeKind.UnitEnumCtor { ev }
+            Option.None => BodyEnumTakeKind.None
+        }
+    }
+    if np == 2u64 {
+        if !(f.params[0].convention is ParamConvention.Inout) { return BodyEnumTakeKind.None }
+        if !(f.params[1].convention is ParamConvention.Move | ParamConvention.Read) { return BodyEnumTakeKind.None }
+        if body_is_mem_replace_direct(f, types) {
+            return BodyEnumTakeKind.MemReplaceDirect
+        }
+        let s0 = f.params[0].slot
+        let wrap_callee: Option<u32> = Option.None
+        for inst in f.blocks[0].insts {
+            if inplace_classify_small_step(inst, Option.Some(s0)) is InplaceSmallStep.Call {
+                let BirOp.Call { callee, args, .. } = inst.op else { return BodyEnumTakeKind.None }
+                if wrap_callee is Option.Some || args.len() != 2u64 { return BodyEnumTakeKind.None }
+                wrap_callee = Option.Some(callee)
+            }
+        }
+        let Option.Some(callee_ref) = wrap_callee else { return BodyEnumTakeKind.None }
+        let reps = Set.new<u32>()
+        reps.insert(callee_ref); ()
+        return if body_is_mem_replace_wrapper(f, types, reps) {
+            BodyEnumTakeKind.MemReplaceWrapper { callee_ref }
+        } else {
+            BodyEnumTakeKind.None
+        }
+    }
+    if np != 1u64 { return BodyEnumTakeKind.None }
+    if !(f.params[0].convention is ParamConvention.Inout) { return BodyEnumTakeKind.None }
+    let pti = f.params[0].ty.to_u64()
+    let rti = f.return_type.to_u64()
+    if pti >= types.len() || rti >= types.len() { return BodyEnumTakeKind.None }
+    let BirTypeNode.Enum { def: pe } = types[pti] else { return BodyEnumTakeKind.None }
+    let BirTypeNode.Enum { def: re } = types[rti] else { return BodyEnumTakeKind.None }
+    if pe != re { return BodyEnumTakeKind.None }
+    let s0 = f.params[0].slot
+    let zero_callees: Vec<u32> = []
+    let two_callee: Option<u32> = Option.None
+    for inst in f.blocks[0].insts {
+        match inplace_classify_small_step(inst, Option.Some(s0)) {
+            InplaceSmallStep.Other => return BodyEnumTakeKind.None
+            InplaceSmallStep.Call => {
+                let BirOp.Call { callee, args, .. } = inst.op else { return BodyEnumTakeKind.None }
+                if args.len() == 0u64 {
+                    zero_callees.push(callee)
+                } else if args.len() == 2u64 {
+                    if two_callee is Option.Some { return BodyEnumTakeKind.None }
+                    two_callee = Option.Some(callee)
+                } else {
+                    return BodyEnumTakeKind.None
+                }
+            }
+            _ => ()
+        }
+    }
+    let zn = zero_callees.len()
+    if zn == 0u64 {
+        return match two_callee {
+            Option.None => match body_enum_take_empty(f, types, Map.new(), Set.new()) {
+                Option.Some(ev) => BodyEnumTakeKind.EnumTakeDirect { ev }
+                Option.None => BodyEnumTakeKind.None
+            }
+            Option.Some(replace_ref) => {
+                let reps = Set.new<u32>()
+                reps.insert(replace_ref); ()
+                match body_enum_take_empty(f, types, Map.new(), reps) {
+                    Option.Some(ev) => BodyEnumTakeKind.EnumTakeViaReplace { replace_ref, ev }
+                    Option.None => BodyEnumTakeKind.None
+                }
+            }
+        }
+    }
+    if zn == 1u64 {
+        let ctor_ref = zero_callees[0]
+        let reps = Set.new<u32>()
+        if two_callee is Option.Some(r2) { reps.insert(r2); () }
+        let ca = Map.new<u32, u32>()
+        ca.insert(ctor_ref, ENUM_TAKE_PROBE_A)
+        let ra = body_enum_take_empty(f, types, ca, reps)
+        let cb = Map.new<u32, u32>()
+        cb.insert(ctor_ref, ENUM_TAKE_PROBE_B)
+        let rb = body_enum_take_empty(f, types, cb, reps)
+        if ra == Option.Some(ENUM_TAKE_PROBE_A) && rb == Option.Some(ENUM_TAKE_PROBE_B) {
+            return match two_callee {
+                Option.None => BodyEnumTakeKind.EnumTakeViaCtor { ctor_ref }
+                Option.Some(replace_ref) => BodyEnumTakeKind.EnumTakeViaCtorReplace { ctor_ref, replace_ref }
+            }
+        }
+        return if ra is Option.Some || rb is Option.Some {
+            BodyEnumTakeKind.NeedsDecode
+        } else {
+            BodyEnumTakeKind.None
+        }
+    }
+    let ctors = Map.new<u32, u32>()
+    for c0 in zero_callees { ctors.insert(c0, 0u32) }
+    let reps = Set.new<u32>()
+    if two_callee is Option.Some(r2) { reps.insert(r2); () }
+    if body_enum_take_empty(f, types, ctors, reps) is Option.Some {
+        BodyEnumTakeKind.NeedsDecode
+    } else {
+        BodyEnumTakeKind.None
+    }
+}
+
 /// Structurally prove 1-arg enum-take facts from attached unit leaves and insert into `out`.
 pub fn unit_leaf_enum_take_facts(leaves: Vec<UnitLeaf>, types: Vec<BirTypeNode>, mut out: Map<u32, u32>) {
     let replace_defs = Set.new<u32>()

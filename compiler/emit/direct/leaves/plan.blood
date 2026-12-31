@@ -960,6 +960,97 @@ priv fn emit_direct_prove_enum_takes(
     out
 }
 
+/// Fast path for [[emit_direct_plan_enum_takes]] driven by cached `ScanEnumTake` hints from
+/// `emit_scan_flags`: resolves Pass 1..3 over only the ~10-50 flagged units without re-decoding
+/// thousands of BIR bodies, decoding only the rare `NeedsDecode` subset (usually 0 units).
+priv fn emit_direct_prove_enum_takes_cached(
+    hints: Map<blood.link.UnitId, ScanEnumTake>,
+    all: [DirectFnUnit],
+    foreign: [DirectFnUnit],
+    rt_by_name: Map<str, blood.link.UnitId>,
+) -> Map<blood.link.UnitId, u32> {
+    let out = Map.new<blood.link.UnitId, u32>()
+    let hn = hints.len()
+    if hn == 0u64 { return out }
+    let replace_ids = Set.new<blood.link.UnitId>()
+    let unit_ctor_ids = Map.new<blood.link.UnitId, u32>()
+    let wrappers: Vec<(blood.link.UnitId, blood.link.UnitId)> = []
+    let takes_rep: Vec<(blood.link.UnitId, blood.link.UnitId, u32)> = []
+    let takes_ctor: Vec<(blood.link.UnitId, blood.link.UnitId)> = []
+    let takes_both: Vec<(blood.link.UnitId, blood.link.UnitId, blood.link.UnitId)> = []
+    let need_decode = Set.new<blood.link.UnitId>()
+    let hkeys = hints.keys_view()
+    let hvals = hints.values_view()
+    for i in 0u64..hn {
+        let uid = hkeys[i]
+        match hvals[i] {
+            ScanEnumTake.None => ()
+            ScanEnumTake.MemReplaceDirect => { let _ = replace_ids.insert(uid) }
+            ScanEnumTake.UnitEnumCtor { ev } => unit_ctor_ids.insert(uid, ev)
+            ScanEnumTake.MemReplaceWrapper { callee } => wrappers.push((uid, callee))
+            ScanEnumTake.EnumTakeDirect { ev } => out.insert(uid, ev)
+            ScanEnumTake.EnumTakeViaReplace { replace, ev } => takes_rep.push((uid, replace, ev))
+            ScanEnumTake.EnumTakeViaCtor { ctor } => takes_ctor.push((uid, ctor))
+            ScanEnumTake.EnumTakeViaCtorReplace { ctor, replace } => takes_both.push((uid, ctor, replace))
+            ScanEnumTake.NeedsDecode => { let _ = need_decode.insert(uid) }
+        }
+    }
+    if replace_ids.len() > 0u64 {
+        for (uid, callee) in wrappers {
+            if !replace_ids.contains(uid) && replace_ids.contains(callee) {
+                let _ = replace_ids.insert(uid)
+            }
+        }
+    }
+    for (uid, rep, ev) in takes_rep {
+        if replace_ids.contains(rep) { out.insert(uid, ev) }
+    }
+    for (uid, ctor) in takes_ctor {
+        if unit_ctor_ids.get_cloned(ctor) is Option.Some(ev) { out.insert(uid, ev) }
+    }
+    for (uid, ctor, rep) in takes_both {
+        if replace_ids.contains(rep) && unit_ctor_ids.get_cloned(ctor) is Option.Some(ev) {
+            out.insert(uid, ev)
+        }
+    }
+    if need_decode.len() > 0u64 {
+        let done = Set.new<blood.link.UnitId>()
+        for u in all {
+            if !need_decode.contains(u.id) || !done.insert(u.id) { continue }
+            if (try emit_decode_fn_unit(u.content, u.unit, u.unit_refs, u.refs.clone(), rt_by_name)).ok() is Option.Some(dec) {
+                let local_ctors = Map.new<u32, u32>()
+                let local_rep = Set.new<u32>()
+                for ri in 0u64..dec.refs.len() {
+                    if dec.refs[ri] is Option.Some(blood.link.DefRef.Unit { id: cid }) {
+                        if unit_ctor_ids.get_cloned(cid) is Option.Some(ev) { local_ctors.insert(ri.to_u32(), ev) }
+                        if replace_ids.contains(cid) { local_rep.insert(ri.to_u32()); () }
+                    }
+                }
+                if compiler.body_enum_take_empty(dec.function, dec.types, local_ctors, local_rep) is Option.Some(ev) {
+                    out.insert(u.id, ev)
+                }
+            }
+        }
+        for u in foreign {
+            if !need_decode.contains(u.id) || !done.insert(u.id) { continue }
+            if (try emit_decode_fn_unit(u.content, u.unit, u.unit_refs, u.refs.clone(), rt_by_name)).ok() is Option.Some(dec) {
+                let local_ctors = Map.new<u32, u32>()
+                let local_rep = Set.new<u32>()
+                for ri in 0u64..dec.refs.len() {
+                    if dec.refs[ri] is Option.Some(blood.link.DefRef.Unit { id: cid }) {
+                        if unit_ctor_ids.get_cloned(cid) is Option.Some(ev) { local_ctors.insert(ri.to_u32(), ev) }
+                        if replace_ids.contains(cid) { local_rep.insert(ri.to_u32()); () }
+                    }
+                }
+                if compiler.body_enum_take_empty(dec.function, dec.types, local_ctors, local_rep) is Option.Some(ev) {
+                    out.insert(u.id, ev)
+                }
+            }
+        }
+    }
+    out
+}
+
 priv fn emit_direct_plan_enum_takes(
     fn_buckets: Vec<ShardBucket>,
     bucket_units: Map<ShardBucket, Vec<u64>>,
@@ -968,32 +1059,38 @@ priv fn emit_direct_plan_enum_takes(
     leaf_idxs_by_bucket: Map<ShardBucket, Vec<u32>>,
     leaf_pool: Vec<DirectFnUnit>,
     rt_by_name: Map<str, blood.link.UnitId>,
+    enum_take_hints: Option<Map<blood.link.UnitId, ScanEnumTake>> = Option.None,
 ) -> Map<ShardBucket, Vec<(blood.link.UnitId, u32)>> {
     let by_bucket = Map.new<ShardBucket, Vec<(blood.link.UnitId, u32)>>()
-    let cand_ids: Vec<blood.link.UnitId> = []
-    let cand_decs: Vec<blood.link.DecodedClosed> = []
-    let seen = Set.new<blood.link.UnitId>()
-    for u in all {
-        if u.unit.body.len() == 0u64 || u.unit.body.len() > ENUM_TAKE_SCAN_MAX_BODY || u.refs.len() > ENUM_TAKE_SCAN_MAX_REFS {
-            continue
-        }
-        if !seen.insert(u.id) { continue }
-        if (try emit_decode_fn_unit(u.content, u.unit, u.unit_refs, u.refs.clone(), rt_by_name)).ok() is Option.Some(dec) {
-            cand_ids.push(u.id)
-            cand_decs.push(move dec)
+    let proved = match enum_take_hints {
+        Option.Some(hints) => emit_direct_prove_enum_takes_cached(hints, all, foreign, rt_by_name)
+        Option.None => {
+            let cand_ids: Vec<blood.link.UnitId> = []
+            let cand_decs: Vec<blood.link.DecodedClosed> = []
+            let seen = Set.new<blood.link.UnitId>()
+            for u in all {
+                if u.unit.body.len() == 0u64 || u.unit.body.len() > ENUM_TAKE_SCAN_MAX_BODY || u.refs.len() > ENUM_TAKE_SCAN_MAX_REFS {
+                    continue
+                }
+                if !seen.insert(u.id) { continue }
+                if (try emit_decode_fn_unit(u.content, u.unit, u.unit_refs, u.refs.clone(), rt_by_name)).ok() is Option.Some(dec) {
+                    cand_ids.push(u.id)
+                    cand_decs.push(move dec)
+                }
+            }
+            for u in foreign {
+                if u.unit.body.len() == 0u64 || u.unit.body.len() > ENUM_TAKE_SCAN_MAX_BODY || u.refs.len() > ENUM_TAKE_SCAN_MAX_REFS {
+                    continue
+                }
+                if !seen.insert(u.id) { continue }
+                if (try emit_decode_fn_unit(u.content, u.unit, u.unit_refs, u.refs.clone(), rt_by_name)).ok() is Option.Some(dec) {
+                    cand_ids.push(u.id)
+                    cand_decs.push(move dec)
+                }
+            }
+            emit_direct_prove_enum_takes(cand_ids.view_of(), cand_decs.view_of())
         }
     }
-    for u in foreign {
-        if u.unit.body.len() == 0u64 || u.unit.body.len() > ENUM_TAKE_SCAN_MAX_BODY || u.refs.len() > ENUM_TAKE_SCAN_MAX_REFS {
-            continue
-        }
-        if !seen.insert(u.id) { continue }
-        if (try emit_decode_fn_unit(u.content, u.unit, u.unit_refs, u.refs.clone(), rt_by_name)).ok() is Option.Some(dec) {
-            cand_ids.push(u.id)
-            cand_decs.push(move dec)
-        }
-    }
-    let proved = emit_direct_prove_enum_takes(cand_ids.view_of(), cand_decs.view_of())
     if proved.len() == 0u64 { return by_bucket }
     for b in fn_buckets {
         let rows: Vec<(blood.link.UnitId, u32)> = []
@@ -1069,7 +1166,7 @@ priv fn emit_direct_plan_release_leaves_finish(inp: DirectEmitInput, all: [Direc
         fn_buckets, bucket_units, all, leaf_idxs_by_bucket, leaf_pool, inp.pending, inp.workers,
     )
     let enum_takes_by_bucket = emit_direct_plan_enum_takes(
-        fn_buckets, bucket_units, all, inp.foreign_leaf_units.view_of(), leaf_idxs_by_bucket, leaf_pool, rt_by_name,
+        fn_buckets, bucket_units, all, inp.foreign_leaf_units.view_of(), leaf_idxs_by_bucket, leaf_pool, rt_by_name, inp.enum_take_hints,
     )
     ReleaseLeafPlan {
         leaf_pool, leaf_idxs_by_bucket, digests_by_bucket, leaf_emit, private_by_bucket,
