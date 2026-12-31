@@ -198,6 +198,25 @@ pub fn pe_ext_fp_strict_skip_canon_regs(
     let n_regs = f.reg_types.len()
     if n_regs == 0u64 { return Set.new() }
 
+    // Fast zero-allocation pre-scan: folding requires at least one canonicalizing producer and one
+    // downstream canonicalizing consumer (two matching FP ops). FP-free functions and functions
+    // with fewer than two canonicalizing FP ops return immediately without allocating tracking Vecs
+    // or running `BirIds.push_locals`.
+    let canon_ops: u64 = 0u64
+    for bi in 0u64..f.blocks.len() {
+        let n_insts = f.blocks[bi].insts.len()
+        for ii in 0u64..n_insts {
+            if pe_ext_strict_nan_canon_op(f.blocks[bi].insts[ii].op, m) is .Some((_, cls))
+                && pe_ext_should_canon_nan_op(monotonic_contracts, mode, cls)
+            {
+                canon_ops += 1u64
+                if canon_ops >= 2u64 { break }
+            }
+        }
+        if canon_ops >= 2u64 { break }
+    }
+    if canon_ops < 2u64 { return Set.new() }
+
     let slot_cap = f.slots.len()
     for i in 0u64..f.slots.len() {
         let sid = f.slots[i].id.to_u64()

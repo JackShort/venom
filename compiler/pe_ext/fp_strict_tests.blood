@@ -431,3 +431,86 @@ test "pe_ext_fp_strict_skip_canon_regs folds chained NaN-origin ops and preserve
     let w_abs = fp_test_wire(f_abs.clone(), types.clone())
     assert !pe_ext_fp_strict_skip_canon_regs(f_abs, w_abs.module, false, FpStrictMode.Strict).contains(1u32)
 }
+
+test "pe_ext_fp_strict_skip_canon_regs early-exits on FP-free and single-op functions while keeping FP folding identical" {
+    // types: 0 = f32, 1 = u64
+    let types: Vec<BirTypeNode> = [ty_scalar(BirScalar.F32), ty_scalar(BirScalar.U64)]
+
+    // Case 1: Integer-only function with locals, copies, and integer arithmetic (0 FP ops).
+    let f_int = fp_test_fn(
+        [
+            BirParam { name: "a", ty: 1u32, slot: 0u32, convention: ParamConvention.Read },
+            BirParam { name: "b", ty: 1u32, slot: 1u32, convention: ParamConvention.Read },
+        ],
+        1u32,
+        [
+            BirSlot { id: 0u32, name: "a", ty: 1u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "b", ty: 1u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 2u32, name: "tmp", ty: 1u32, kind: BirSlotKind.Local },
+        ],
+        [1u32, 1u32, 1u32, 1u32, 1u32, 1u32],
+        [
+            fp_test_inst(BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }),
+            fp_test_inst(BirOp.LoadPlace { dst: 1u32, place: BirPlace { root: 1u32, projections: [] } }),
+            fp_test_inst(BirOp.Binary { dst: 2u32, operand_ty: 1u32, op: BirBinOp.IntAddChecked, lhs: 0u32, rhs: 1u32 }),
+            fp_test_inst(BirOp.StorePlace { place: BirPlace { root: 2u32, projections: [] }, src: 2u32 }),
+            fp_test_inst(BirOp.LoadPlace { dst: 3u32, place: BirPlace { root: 2u32, projections: [] } }),
+            fp_test_inst(BirOp.Copy { dst: 4u32, src: 3u32 }),
+            fp_test_inst(BirOp.Binary { dst: 5u32, operand_ty: 1u32, op: BirBinOp.IntMulChecked, lhs: 4u32, rhs: 0u32 }),
+        ],
+        5u32,
+    )
+    let w_int = fp_test_wire(f_int, types)
+    assert pe_ext_fp_strict_skip_canon_regs(f_int, w_int.module, false, FpStrictMode.Off).len() == 0u64
+    assert pe_ext_fp_strict_skip_canon_regs(f_int, w_int.module, false, FpStrictMode.Strict).len() == 0u64
+    assert pe_ext_fp_strict_skip_canon_regs(f_int, w_int.module, false, FpStrictMode.FullNan).len() == 0u64
+    assert pe_ext_fp_strict_skip_canon_regs(f_int, w_int.module, true, FpStrictMode.Off).len() == 0u64
+
+    // Case 2: Single canonicalizing FP op (`sqrt(x)` alone) cannot fold -> empty set in all modes.
+    let f_one_fp = fp_test_fn(
+        [BirParam { name: "x", ty: 0u32, slot: 0u32, convention: ParamConvention.Read }],
+        0u32,
+        [BirSlot { id: 0u32, name: "x", ty: 0u32, kind: BirSlotKind.ParamValue }],
+        [0u32, 0u32],
+        [
+            fp_test_inst(BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }),
+            fp_test_inst(BirOp.MathUnary { dst: 1u32, scalar: BirScalar.F32, op: BirMathOp.Sqrt, src: 0u32 }),
+        ],
+        1u32,
+    )
+    let w_one_fp = fp_test_wire(f_one_fp, types)
+    assert pe_ext_fp_strict_skip_canon_regs(f_one_fp, w_one_fp.module, false, FpStrictMode.Strict).len() == 0u64
+    assert pe_ext_fp_strict_skip_canon_regs(f_one_fp, w_one_fp.module, false, FpStrictMode.FullNan).len() == 0u64
+    assert pe_ext_fp_strict_skip_canon_regs(f_one_fp, w_one_fp.module, true, FpStrictMode.Off).len() == 0u64
+
+    // Case 3: Pure FP arithmetic chain `(a + b) * c`: 0 origin ops under Strict (early-exits),
+    // 2 canon ops under FullNan and monotonic_contracts (folds `fadd` r3 into `fmul` r4).
+    let f_arith = fp_test_fn(
+        [
+            BirParam { name: "a", ty: 0u32, slot: 0u32, convention: ParamConvention.Read },
+            BirParam { name: "b", ty: 0u32, slot: 1u32, convention: ParamConvention.Read },
+            BirParam { name: "c", ty: 0u32, slot: 2u32, convention: ParamConvention.Read },
+        ],
+        0u32,
+        [
+            BirSlot { id: 0u32, name: "a", ty: 0u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "b", ty: 0u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 2u32, name: "c", ty: 0u32, kind: BirSlotKind.ParamValue },
+        ],
+        [0u32, 0u32, 0u32, 0u32, 0u32],
+        [
+            fp_test_inst(BirOp.LoadPlace { dst: 0u32, place: BirPlace { root: 0u32, projections: [] } }),
+            fp_test_inst(BirOp.LoadPlace { dst: 1u32, place: BirPlace { root: 1u32, projections: [] } }),
+            fp_test_inst(BirOp.LoadPlace { dst: 2u32, place: BirPlace { root: 2u32, projections: [] } }),
+            fp_test_inst(BirOp.Binary { dst: 3u32, operand_ty: 0u32, op: BirBinOp.FloatAdd, lhs: 0u32, rhs: 1u32 }),
+            fp_test_inst(BirOp.Binary { dst: 4u32, operand_ty: 0u32, op: BirBinOp.FloatMul, lhs: 3u32, rhs: 2u32 }),
+        ],
+        4u32,
+    )
+    let w_arith = fp_test_wire(f_arith, types)
+    assert pe_ext_fp_strict_skip_canon_regs(f_arith, w_arith.module, false, FpStrictMode.Strict).len() == 0u64
+    let s_full = pe_ext_fp_strict_skip_canon_regs(f_arith, w_arith.module, false, FpStrictMode.FullNan)
+    assert s_full.contains(3u32) && !s_full.contains(4u32)
+    let s_mono = pe_ext_fp_strict_skip_canon_regs(f_arith, w_arith.module, true, FpStrictMode.Off)
+    assert s_mono.contains(3u32) && !s_mono.contains(4u32)
+}
