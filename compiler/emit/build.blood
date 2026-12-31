@@ -722,7 +722,7 @@ pub fn emit_with_sources_for_build_archived(
     defer std.os.DirFd.close_quiet(move objs_fd)
     let t_scan = std.rt.monotonic_ns()
     let std_pkg_overridden = blood.drive_core.pkg_opt_match_label(knobs.pkg_opt.view_of(), "std.x") is Option.Some
-    let row_stamps = if std_pkg_overridden || fp_strict.is_strict() || fuel || hot_swap {
+    let row_stamps = if std_pkg_overridden || fuel || hot_swap {
         RowStampRetention.Drop
     } else {
         std_archive_row_stamps(

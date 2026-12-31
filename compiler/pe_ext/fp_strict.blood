@@ -417,51 +417,56 @@ pub struct FpStrictViolation {
     pub reason: str,
 }
 
+@inline
 priv fn pe_ext_is_space(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 13u8
 }
 
-/// Strip an unquoted LLVM IR `; ...` line comment while respecting `"..."` string escapes.
-priv fn pe_ext_strip_ir_comment(line: str) -> str {
-    let n = line.len()
-    let in_quote = false
-    let escaped = false
-    for i in 0u64..n {
-        let b = line.byte(i)
-        if in_quote {
-            if escaped {
-                escaped = false
-            } else if b == 92u8 {
-                escaped = true
-            } else if b == 34u8 {
-                in_quote = false
-            }
-        } else if b == 34u8 {
-            in_quote = true
-        } else if b == 59u8 {
-            return line[0u64..i].clone()
+/// Byte-slice equality against `lit` inside `s[lo..hi]` with zero heap allocation.
+@inline
+priv fn pe_ext_span_eq(s: str, lo: u64, hi: u64, lit: str) -> bool {
+    let m = lit.len()
+    if hi - lo != m { return false }
+    for k in 0u64..m {
+        if s.byte(lo + k) != lit.byte(k) { return false }
+    }
+    true
+}
+
+/// Byte-slice prefix test on `s[lo..hi]` against `lit` with zero heap allocation.
+@inline
+priv fn pe_ext_span_starts_with(s: str, lo: u64, hi: u64, lit: str) -> bool {
+    let m = lit.len()
+    if hi - lo < m { return false }
+    for k in 0u64..m {
+        if s.byte(lo + k) != lit.byte(k) { return false }
+    }
+    true
+}
+
+/// Byte-slice substring test on `s[lo..hi]` against `needle` with zero heap allocation.
+priv fn pe_ext_span_contains(s: str, lo: u64, hi: u64, needle: str) -> bool {
+    let m = needle.len()
+    if m == 0u64 { return true }
+    if hi < lo || hi - lo < m { return false }
+    let first = needle.byte(0u64)
+    let limit = hi - m + 1u64
+    for i in lo..limit {
+        if s.byte(i) == first {
+            let ok = for k in 1u64..m {
+                if s.byte(i + k) != needle.byte(k) { break false }
+            } else { true }
+            if ok { return true }
         }
     }
-    line.clone()
+    false
 }
 
-priv fn pe_ext_trim_ascii(s: str) -> str {
-    let n = s.len()
-    let lo: u64 = 0u64
-    while lo < n && pe_ext_is_space(s.byte(lo)) { lo += 1u64 }
-    let hi: u64 = n
-    while hi > lo && pe_ext_is_space(s.byte(hi - 1u64)) { hi -= 1u64 }
-    if lo == 0u64 && hi == n { s.clone() } else { s[lo..hi].clone() }
-}
-
-/// Locate the first unquoted `" = "` assignment separator in `s`, returning the byte index
-/// immediately following `" = "`.
-priv fn pe_ext_after_assign(s: str) -> Option<u64> {
-    let n = s.len()
-    if n < 3u64 { return .None }
+/// Index of the first unquoted LLVM IR `;` comment in `s[lo..hi]`, or `hi` if absent.
+priv fn pe_ext_comment_end(s: str, lo: u64, hi: u64) -> u64 {
     let in_quote = false
     let escaped = false
-    for i in 0u64..(n - 2u64) {
+    for i in lo..hi {
         let b = s.byte(i)
         if in_quote {
             if escaped { escaped = false }
@@ -469,6 +474,30 @@ priv fn pe_ext_after_assign(s: str) -> Option<u64> {
             else if b == 34u8 { in_quote = false }
         } else if b == 34u8 {
             in_quote = true
+        } else if b == 59u8 {
+            return i
+        }
+    }
+    hi
+}
+
+/// Locate the first unquoted `" = "` assignment separator in `s[lo..hi]` before any unquoted `;`,
+/// returning the byte index immediately after `" = "`.
+priv fn pe_ext_after_assign_in(s: str, lo: u64, hi: u64) -> Option<u64> {
+    if hi < lo + 3u64 { return .None }
+    let in_quote = false
+    let escaped = false
+    let limit = hi - 2u64
+    for i in lo..limit {
+        let b = s.byte(i)
+        if in_quote {
+            if escaped { escaped = false }
+            else if b == 92u8 { escaped = true }
+            else if b == 34u8 { in_quote = false }
+        } else if b == 34u8 {
+            in_quote = true
+        } else if b == 59u8 {
+            return .None
         } else if b == 32u8 && s.byte(i + 1u64) == 61u8 && s.byte(i + 2u64) == 32u8 {
             return .Some(i + 3u64)
         }
@@ -476,63 +505,117 @@ priv fn pe_ext_after_assign(s: str) -> Option<u64> {
     .None
 }
 
-/// Read the next ASCII whitespace-delimited token from `s` starting at `pos`, advancing `pos`.
-priv fn pe_ext_next_token(s: str, mut pos: u64) -> Option<str> {
-    let n = s.len()
-    while pos < n && pe_ext_is_space(s.byte(pos)) { pos += 1u64 }
-    if pos >= n { return .None }
+/// Read the next ASCII whitespace-delimited token span `(start, end)` in `s[pos..hi]`, stopping at
+/// unquoted `;` (LLVM line comment) and advancing `pos`, with zero heap allocation.
+@inline
+priv fn pe_ext_next_token_span(s: str, mut pos: u64, hi: u64) -> Option<(u64, u64)> {
+    while pos < hi && pe_ext_is_space(s.byte(pos)) { pos += 1u64 }
+    if pos >= hi || s.byte(pos) == 59u8 { return .None }
     let start = pos
-    while pos < n && !pe_ext_is_space(s.byte(pos)) { pos += 1u64 }
-    .Some(s[start..pos].clone())
+    while pos < hi {
+        let b = s.byte(pos)
+        if pe_ext_is_space(b) || b == 59u8 { break }
+        pos += 1u64
+    }
+    .Some((start, pos))
 }
 
-/// Whether `s` contains `needle` outside `"..."` string literals.
-priv fn pe_ext_contains_unquoted(s: str, needle: str) -> bool {
-    let n = s.len()
-    let m = needle.len()
-    if m == 0u64 { return true }
-    if m > n { return false }
+@inline
+priv fn pe_ext_is_fp_opcode_span(s: str, lo: u64, hi: u64) -> bool {
+    if hi - lo != 4u64 || s.byte(lo) != 102u8 { return false } // 'f'
+    let b1 = s.byte(lo + 1u64)
+    if b1 == 97u8 { pe_ext_span_eq(s, lo, hi, "fadd") }
+    else if b1 == 115u8 { pe_ext_span_eq(s, lo, hi, "fsub") }
+    else if b1 == 109u8 { pe_ext_span_eq(s, lo, hi, "fmul") }
+    else if b1 == 100u8 { pe_ext_span_eq(s, lo, hi, "fdiv") }
+    else if b1 == 114u8 { pe_ext_span_eq(s, lo, hi, "frem") }
+    else if b1 == 110u8 { pe_ext_span_eq(s, lo, hi, "fneg") }
+    else if b1 == 99u8 { pe_ext_span_eq(s, lo, hi, "fcmp") }
+    else { false }
+}
+
+@inline
+priv fn pe_ext_is_fast_math_flag_span(s: str, lo: u64, hi: u64) -> bool {
+    let n = hi - lo
+    if n < 3u64 || n > 8u64 { return false }
+    let b0 = s.byte(lo)
+    if b0 == 102u8 { pe_ext_span_eq(s, lo, hi, "fast") }
+    else if b0 == 110u8 {
+        pe_ext_span_eq(s, lo, hi, "nnan") || pe_ext_span_eq(s, lo, hi, "ninf") || pe_ext_span_eq(s, lo, hi, "nsz")
+    }
+    else if b0 == 97u8 { pe_ext_span_eq(s, lo, hi, "arcp") || pe_ext_span_eq(s, lo, hi, "afn") }
+    else if b0 == 99u8 { pe_ext_span_eq(s, lo, hi, "contract") }
+    else if b0 == 114u8 { pe_ext_span_eq(s, lo, hi, "reassoc") }
+    else { false }
+}
+
+@inline
+priv fn pe_ext_is_call_prefix_span(s: str, lo: u64, hi: u64) -> bool {
+    let n = hi - lo
+    if n == 4u64 { pe_ext_span_eq(s, lo, hi, "tail") }
+    else if n == 6u64 { pe_ext_span_eq(s, lo, hi, "notail") }
+    else if n == 8u64 { pe_ext_span_eq(s, lo, hi, "musttail") }
+    else { false }
+}
+
+/// Scan `s[lo..hi]` outside `"..."` string literals (stopping at unquoted `;`) for forbidden
+/// `@llvm.fmuladd.` and `@llvm.fma.` intrinsics in a single zero-allocation pass.
+priv fn pe_ext_scan_call_fma_intrinsics(
+    s: str,
+    lo: u64,
+    hi: u64,
+    unit_name: str,
+    line_no: u64,
+    mut out: Vec<FpStrictViolation>,
+) {
+    let seen_fmuladd = false
+    let seen_fma = false
     let in_quote = false
     let escaped = false
-    for i in 0u64..n {
+    let i = lo
+    while i < hi {
         let b = s.byte(i)
         if in_quote {
             if escaped { escaped = false }
             else if b == 92u8 { escaped = true }
             else if b == 34u8 { in_quote = false }
+            i += 1u64
             continue
         }
         if b == 34u8 {
             in_quote = true
+            i += 1u64
             continue
         }
-        if i + m <= n && b == needle.byte(0u64) {
-            let matched = for k in 1u64..m {
-                if s.byte(i + k) != needle.byte(k) { break false }
-            } else { true }
-            if matched { return true }
+        if b == 59u8 { break }
+        // Fast check on '@' (64u8) before inspecting "@llvm.fm".
+        if b == 64u8 && pe_ext_span_starts_with(s, i, hi, "@llvm.fm") {
+            if !seen_fmuladd && pe_ext_span_starts_with(s, i, hi, "@llvm.fmuladd.") {
+                seen_fmuladd = true
+                out.push(FpStrictViolation {
+                    unit: unit_name.clone(),
+                    line: line_no,
+                    reason: "implicit FMA contraction intrinsic @llvm.fmuladd",
+                })
+            } else if !seen_fma && pe_ext_span_starts_with(s, i, hi, "@llvm.fma.") {
+                seen_fma = true
+                out.push(FpStrictViolation {
+                    unit: unit_name.clone(),
+                    line: line_no,
+                    reason: "fused multiply-add intrinsic @llvm.fma (disallowed under --fp-strict)",
+                })
+            }
+            if seen_fmuladd && seen_fma { break }
         }
+        i += 1u64
     }
-    false
-}
-
-priv fn pe_ext_is_fp_opcode(op: str) -> bool {
-    op == "fadd" || op == "fsub" || op == "fmul" || op == "fdiv"
-        || op == "frem" || op == "fneg" || op == "fcmp"
-}
-
-priv fn pe_ext_is_fast_math_flag(tok: str) -> bool {
-    tok == "fast" || tok == "nnan" || tok == "ninf" || tok == "nsz"
-        || tok == "arcp" || tok == "contract" || tok == "afn" || tok == "reassoc"
-}
-
-priv fn pe_ext_is_call_prefix(tok: str) -> bool {
-    tok == "tail" || tok == "musttail" || tok == "notail"
 }
 
 /// Fail-closed LLVM textual IR audit for `--fp-strict` function shards.
 ///
-/// Inspects every line outside comments and string literals:
+/// Inspects every line outside comments and string literals using a zero-allocation byte-index
+/// scanner so non-FP/non-call IR lines are skipped in O(1) without allocating line splits or
+/// token clones:
 /// 1. Rejects any LLVM fast-math flag (`fast`, `nnan`, `ninf`, `nsz`, `arcp`, `contract`, `afn`,
 ///    `reassoc`) in the flag position of `fadd`/`fsub`/`fmul`/`fdiv`/`frem`/`fneg`/`fcmp`/`call`/
 ///    `invoke` without false-positiving on SSA names like `%nsz` or calling convention `fastcc`.
@@ -541,60 +624,93 @@ priv fn pe_ext_is_call_prefix(tok: str) -> bool {
 ///    `"denormal-fp-math"="ieee,ieee"` on attribute group `#0` (and any FP-math attribute group).
 pub fn pe_ext_audit_fp_strict_ir(unit_name: str, ir: str) -> Vec<FpStrictViolation> {
     let out: Vec<FpStrictViolation> = []
+    let total = ir.len()
     let line_no: u64 = 0u64
-    for raw_line in ir.split("\n") {
+    let cursor: u64 = 0u64
+    while cursor <= total {
+        let line_start = cursor
+        while cursor < total && ir.byte(cursor) != 10u8 { cursor += 1u64 }
+        let line_end = cursor
+        cursor += 1u64
         line_no += 1u64
-        let stripped = pe_ext_strip_ir_comment(raw_line)
-        let line = pe_ext_trim_ascii(stripped)
-        if line.len() == 0u64 { continue }
-        if line.starts_with("attributes #") {
-            if line.contains("\"unsafe-fp-math\"=\"true\"") {
+
+        // Trim leading ASCII whitespace.
+        let lo = line_start
+        while lo < line_end && pe_ext_is_space(ir.byte(lo)) { lo += 1u64 }
+        if lo >= line_end { continue }
+
+        let b0 = ir.byte(lo)
+        // Fast-skip comments (';'), metadata ('!'), globals ('@'), and closing braces ('}').
+        if b0 == 59u8 || b0 == 33u8 || b0 == 64u8 || b0 == 125u8 { continue }
+
+        if b0 == 97u8 && pe_ext_span_starts_with(ir, lo, line_end, "attributes #") {
+            let eff_hi = pe_ext_comment_end(ir, lo, line_end)
+            while eff_hi > lo && pe_ext_is_space(ir.byte(eff_hi - 1u64)) { eff_hi -= 1u64 }
+            if pe_ext_span_contains(ir, lo, eff_hi, "\"unsafe-fp-math\"=\"true\"") {
                 out.push(FpStrictViolation { unit: unit_name.clone(), line: line_no, reason: "forbidden attribute \"unsafe-fp-math\"=\"true\"" })
             }
-            if line.contains("\"less-precise-fpmad\"=\"true\"") {
+            if pe_ext_span_contains(ir, lo, eff_hi, "\"less-precise-fpmad\"=\"true\"") {
                 out.push(FpStrictViolation { unit: unit_name.clone(), line: line_no, reason: "forbidden attribute \"less-precise-fpmad\"=\"true\"" })
             }
-            if line.contains("\"no-nans-fp-math\"=\"true\"") {
+            if pe_ext_span_contains(ir, lo, eff_hi, "\"no-nans-fp-math\"=\"true\"") {
                 out.push(FpStrictViolation { unit: unit_name.clone(), line: line_no, reason: "forbidden attribute \"no-nans-fp-math\"=\"true\"" })
             }
-            if line.contains("\"no-infs-fp-math\"=\"true\"") {
+            if pe_ext_span_contains(ir, lo, eff_hi, "\"no-infs-fp-math\"=\"true\"") {
                 out.push(FpStrictViolation { unit: unit_name.clone(), line: line_no, reason: "forbidden attribute \"no-infs-fp-math\"=\"true\"" })
             }
-            if line.contains("\"fp-contract\"=\"fast\"") {
+            if pe_ext_span_contains(ir, lo, eff_hi, "\"fp-contract\"=\"fast\"") {
                 out.push(FpStrictViolation { unit: unit_name.clone(), line: line_no, reason: "forbidden attribute \"fp-contract\"=\"fast\"" })
             }
-            if line.starts_with("attributes #0 = {") || line.contains("\"unsafe-fp-math\"") {
-                if !line.contains("\"unsafe-fp-math\"=\"false\"") {
+            if pe_ext_span_contains(ir, lo, eff_hi, "\"approx-func-fp-math\"=\"true\"") {
+                out.push(FpStrictViolation { unit: unit_name.clone(), line: line_no, reason: "forbidden attribute \"approx-func-fp-math\"=\"true\"" })
+            }
+            if pe_ext_span_starts_with(ir, lo, eff_hi, "attributes #0 = {") || pe_ext_span_contains(ir, lo, eff_hi, "\"unsafe-fp-math\"") {
+                if !pe_ext_span_contains(ir, lo, eff_hi, "\"unsafe-fp-math\"=\"false\"") {
                     out.push(FpStrictViolation { unit: unit_name.clone(), line: line_no, reason: "missing \"unsafe-fp-math\"=\"false\" on strict-FP attribute group" })
                 }
-                if !line.contains("\"denormal-fp-math\"=\"ieee,ieee\"") {
+                if !pe_ext_span_contains(ir, lo, eff_hi, "\"denormal-fp-math\"=\"ieee,ieee\"") {
                     out.push(FpStrictViolation { unit: unit_name.clone(), line: line_no, reason: "missing \"denormal-fp-math\"=\"ieee,ieee\" on strict-FP attribute group" })
                 }
             }
             continue
         }
-        if line.starts_with("target ") || line.starts_with("source_filename")
-            || line.starts_with("define ") || line.starts_with("declare ")
-            || line.starts_with("!") || line.starts_with("@") || line.starts_with("}")
-            || line.ends_with(":") {
+
+        // Fast-skip module headers and function signatures before tokenizing.
+        if (b0 == 100u8 && (pe_ext_span_starts_with(ir, lo, line_end, "define ") || pe_ext_span_starts_with(ir, lo, line_end, "declare ")))
+            || (b0 == 116u8 && pe_ext_span_starts_with(ir, lo, line_end, "target "))
+            || (b0 == 115u8 && pe_ext_span_starts_with(ir, lo, line_end, "source_filename"))
+        {
             continue
         }
-        let pos: u64 = 0u64
-        if line.starts_with("%") {
-            let .Some(rhs_pos) = pe_ext_after_assign(line) else { continue }
+
+        let pos: u64 = lo
+        if b0 == 37u8 {
+            // '%' SSA assignment: advance past first unquoted " = " before any ';'.
+            let .Some(rhs_pos) = pe_ext_after_assign_in(ir, lo, line_end) else { continue }
             pos = rhs_pos
-        }
-        let .Some(first_tok) = pe_ext_next_token(line, mut pos) else { continue }
-        if first_tok == "type" { continue }
-        let op = if pe_ext_is_call_prefix(first_tok) {
-            pe_ext_next_token(line, mut pos) ?? ""
         } else {
-            first_tok
+            // Non-assignment line: only 'f' (FP op), 'c' (call), 'i' (invoke), 't' (tail),
+            // 'm' (musttail), 'n' (notail) can be relevant instructions (skips br/ret/store/labels).
+            if b0 != 102u8 && b0 != 99u8 && b0 != 105u8 && b0 != 116u8 && b0 != 109u8 && b0 != 110u8 {
+                continue
+            }
         }
-        if pe_ext_is_fp_opcode(op) {
+
+        let .Some((t0_lo, t0_hi)) = pe_ext_next_token_span(ir, mut pos, line_end) else { continue }
+        let op_lo = t0_lo
+        let op_hi = t0_hi
+        if pe_ext_is_call_prefix_span(ir, t0_lo, t0_hi) {
+            let .Some((t1_lo, t1_hi)) = pe_ext_next_token_span(ir, mut pos, line_end) else { continue }
+            op_lo = t1_lo
+            op_hi = t1_hi
+        }
+
+        if pe_ext_is_fp_opcode_span(ir, op_lo, op_hi) {
             loop {
-                let .Some(tok) = pe_ext_next_token(line, mut pos) else { break }
-                if pe_ext_is_fast_math_flag(tok) {
+                let .Some((f_lo, f_hi)) = pe_ext_next_token_span(ir, mut pos, line_end) else { break }
+                if pe_ext_is_fast_math_flag_span(ir, f_lo, f_hi) {
+                    let tok = ir[f_lo..f_hi].clone()
+                    let op = ir[op_lo..op_hi].clone()
                     out.push(FpStrictViolation {
                         unit: unit_name.clone(),
                         line: line_no,
@@ -604,10 +720,15 @@ pub fn pe_ext_audit_fp_strict_ir(unit_name: str, ir: str) -> Vec<FpStrictViolati
                     break
                 }
             }
-        } else if op == "call" || op == "invoke" {
+        } else if (op_hi - op_lo == 4u64 && pe_ext_span_eq(ir, op_lo, op_hi, "call"))
+            || (op_hi - op_lo == 6u64 && pe_ext_span_eq(ir, op_lo, op_hi, "invoke"))
+        {
+            let flag_pos = pos
             loop {
-                let .Some(tok) = pe_ext_next_token(line, mut pos) else { break }
-                if pe_ext_is_fast_math_flag(tok) {
+                let .Some((f_lo, f_hi)) = pe_ext_next_token_span(ir, mut pos, line_end) else { break }
+                if pe_ext_is_fast_math_flag_span(ir, f_lo, f_hi) {
+                    let tok = ir[f_lo..f_hi].clone()
+                    let op = ir[op_lo..op_hi].clone()
                     out.push(FpStrictViolation {
                         unit: unit_name.clone(),
                         line: line_no,
@@ -617,20 +738,7 @@ pub fn pe_ext_audit_fp_strict_ir(unit_name: str, ir: str) -> Vec<FpStrictViolati
                     break
                 }
             }
-            if pe_ext_contains_unquoted(line, "@llvm.fmuladd.") {
-                out.push(FpStrictViolation {
-                    unit: unit_name.clone(),
-                    line: line_no,
-                    reason: "implicit FMA contraction intrinsic @llvm.fmuladd",
-                })
-            }
-            if pe_ext_contains_unquoted(line, "@llvm.fma.") {
-                out.push(FpStrictViolation {
-                    unit: unit_name.clone(),
-                    line: line_no,
-                    reason: "fused multiply-add intrinsic @llvm.fma (disallowed under --fp-strict)",
-                })
-            }
+            pe_ext_scan_call_fma_intrinsics(ir, flag_pos, line_end, unit_name, line_no, mut out)
         }
     }
     out

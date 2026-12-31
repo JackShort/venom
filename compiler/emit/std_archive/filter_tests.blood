@@ -658,3 +658,95 @@ test "std_archive_check_no_dropped_refs rejects stray IR references" {
     let bad_res = try std_archive_check_no_dropped_refs([bad_mod], dropped)
     assert bad_res is .Err(EmitFault.BodyGap { .. })
 }
+
+test "std_archive_try_apply_with_sources isolates fp-strict and non-strict archives by key" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc } {
+        let tmp = sat_temp_dir("sa-fp-strict-iso")?
+        defer { std.os.remove_all(tmp) ?? () }
+        let resolved_tmp = sat_resolved_cache_root(tmp)
+
+        let saved_env = blood.drive.bp_save_env(["BLOOD_VERIFY", "BLOOD_CACHE_DIR"])
+        defer { blood.drive.bp_restore_env(saved_env) }
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "")
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", "$resolved_tmp/cache")
+
+        let target = "x86_64-unknown-linux-gnu"
+        let base_em = sat_emitter(61, "")?
+        let strict_em = compiler.unit_emitter_id_fp_strict(base_em.clone(), .Strict)
+        let full_em = compiler.unit_emitter_id_fp_strict(base_em.clone(), .FullNan)
+        let row_key = sat_row_key("fp-strict-iso")
+        let cc = CcIdentity { version: "clang 19", target: target.clone(), flags: sat_base_flags() }
+        let spec = emit_backing_spec_for_std_archive(cc, .Release, false)
+        let key_off = std_archive_key(row_key, base_em, spec)
+        let key_strict = std_archive_key(row_key, strict_em, spec)
+        let key_full = std_archive_key(row_key, full_em, spec)
+        assert key_off != key_strict && key_off != key_full && key_strict != key_full
+
+        let (std_node, std_unit, std_sym) = sat_fn_unit("std.sa.fp0", 62, false)?
+        let (user_node, user_unit, _) = sat_fn_unit("app.main", 63, false)?
+        let table_off = sat_empty_table(target, base_em.clone())
+        let table_strict = sat_empty_table(target, strict_em.clone())
+        let table_full = sat_empty_table(target, full_em.clone())
+        let (_, _, strict_dep) = sat_make_plan_and_inp(target, cc, strict_em.clone(), table_strict.clone(), [])
+        let refs_cache = emit_refs_cache()
+        let unit_stamp = std_archive_unit_stamp(strict_dep, std_unit, mut refs_cache)
+
+        let payload_strict = std.bytes.of_str("!<arch>\nstd-archive-fp-strict\n")
+        let hs = std.hash.Blake3.new()
+        hs.update(payload_strict.view_of())
+        let dig_strict = blood.hash_from_bytes(hs.finish())
+        let name_strict = std_archive_file_name(dig_strict)
+        let idx_strict = StdArchiveIndex {
+            format_version: STD_ARCHIVE_FORMAT_VERSION,
+            key: key_strict,
+            row_key,
+            target: target.clone(),
+            archive_name: name_strict.clone(),
+            archive_digest: dig_strict,
+            shared_rt: strict_dep.shared_rt,
+            units: [StdArchiveUnit { raw_sym: std_sym.clone(), content: std_unit.content, member: 0, unit_stamp }],
+            members: [StdArchiveMember { name: "fn_00.o", raw_syms: [std_sym], deps: [] }],
+        }
+
+        // Publish ONLY the Strict archive in sysroot.
+        let sysroot = "$resolved_tmp/sysroot"
+        let row_hex = std.text.to_hex(blood_core.packed(row_key))
+        let entry_dir = std_archive_entry_dir("$sysroot/k2-std/$row_hex/$STD_ARCHIVE_SUBDIR", target, key_strict)
+        emit_make_dir_all(entry_dir)?
+        sat_write_bytes("$entry_dir/$name_strict", payload_strict.view_of())?
+        sat_write_bytes("$entry_dir/$STD_ARCHIVE_INDEX_NAME", std_archive_encode_index(idx_strict).view_of())?
+
+        let rows: Vec<(u8, Vec<(blood.query.CloseNode, DirectFnUnit)>)> = [(240, [(std_node, std_unit), (user_node, user_unit)])]
+        let empty_sources = EmitSources.Attached
+
+        // 1. Strict build hits the Strict archive and filters std_node out.
+        let st1 = "$resolved_tmp/st1"; std.os.mkdir(st1, 0o700)?
+        let (p_s, i_s, _) = sat_make_plan_and_inp(target, cc, strict_em, table_strict, rows.clone())
+        i_s.fp_strict = .Strict
+        i_s.host_cache_access = .ReadOnly
+        let hit_s = std_archive_try_apply_with_sources(mut p_s, mut i_s, StdArchiveRef { sysroot: sysroot.clone(), row_key, stage_dir: st1.clone() }, .Release, .Executable, true, cc, empty_sources)
+        assert hit_s == .Some("$st1/$name_strict")
+        assert !i_s.fn_units.contains(std_node) && i_s.fn_units.contains(user_node)
+
+        // 2. Non-strict build NEVER links the Strict archive.
+        let st2 = "$resolved_tmp/st2"; std.os.mkdir(st2, 0o700)?
+        let (p_o, i_o, _) = sat_make_plan_and_inp(target, cc, base_em.clone(), table_off.clone(), rows.clone())
+        assert std_archive_try_apply_with_sources(mut p_o, mut i_o, StdArchiveRef { sysroot: sysroot.clone(), row_key, stage_dir: st2 }, .Release, .Executable, true, cc, empty_sources) is .None
+        assert i_o.fn_units.contains(std_node)
+
+        // 3. FullNan build NEVER links the Strict archive.
+        let st3 = "$resolved_tmp/st3"; std.os.mkdir(st3, 0o700)?
+        let (p_f, i_f, _) = sat_make_plan_and_inp(target, cc, full_em, table_full, rows.clone())
+        i_f.fp_strict = .FullNan
+        assert std_archive_try_apply_with_sources(mut p_f, mut i_f, StdArchiveRef { sysroot: sysroot.clone(), row_key, stage_dir: st3 }, .Release, .Executable, true, cc, empty_sources) is .None
+        assert i_f.fn_units.contains(std_node)
+
+        // 4. Mismatched table emitter (`table_off` with `fp_strict = .Strict`) fails closed on shared_rt.
+        let st4 = "$resolved_tmp/st4"; std.os.mkdir(st4, 0o700)?
+        let (p_d, i_d, _) = sat_make_plan_and_inp(target, cc, base_em, table_off, rows)
+        i_d.fp_strict = .Strict
+        assert std_archive_try_apply_with_sources(mut p_d, mut i_d, StdArchiveRef { sysroot, row_key, stage_dir: st4 }, .Release, .Executable, true, cc, empty_sources) is .None
+        assert i_d.fn_units.contains(std_node)
+    }
+}

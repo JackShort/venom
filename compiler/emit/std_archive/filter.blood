@@ -215,7 +215,7 @@ priv fn std_archive_gates_ok(
     rt_prefix: str,
     spec: BackingObjSpec,
 ) -> bool needs { std.os.Libc } {
-    if inp.table.apple_objc || inp.remarks || inp.fp_strict.is_strict() || inp.fuel || inp.hot_swap { return false }
+    if inp.table.apple_objc || inp.remarks || inp.fuel || inp.hot_swap { return false }
     std_archive_config_ok(
         kind, inp.table.rt_mode, const_trap_none, inp.locate,
         inp.sanitizer, inp.cold_oracle, rt_prefix, spec,
@@ -548,7 +548,12 @@ priv fn std_archive_try_apply_with_sources(
         aref, purpose, kind, inp.table.rt_mode, const_trap_none,
         inp.locate, inp.sanitizer, inp.cold_oracle, cc,
     )?
-    let key = std_archive_key(aref.row_key, inp.table.emitter, spec)
+    let eff_emitter = if inp.fp_strict.is_strict() {
+        compiler.unit_emitter_id_fp_strict(inp.table.emitter, inp.fp_strict)
+    } else {
+        inp.table.emitter
+    }
+    let key = std_archive_key(aref.row_key, eff_emitter, spec)
     let sa_fd: std.os.DirFd = open_std_archive_root_at_sysroot(aref.sysroot, aref.row_key) ?? return Option.None
     defer std.os.DirFd.close_quiet(move sa_fd)
     let key_fd: std.os.DirFd = std_archive_open_entry_at(sa_fd, spec.target, key) ?? return Option.None

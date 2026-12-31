@@ -408,6 +408,6 @@ fi
 
 echo '==> std-store'
 db_std=$(stage_db_dir std)
-(cd "$std_ws" && BLOOD_STD_STORE=0 "$built_bin" --db "$(to_native_path "$db_std")" build --std-store "$(to_native_path "$out/std-store")")
+(cd "$std_ws" && BLOOD_STD_STORE=0 VENOM_STD_ARCHIVE_FP_STRICT="${VENOM_STD_ARCHIVE_FP_STRICT:-1}" "$built_bin" --db "$(to_native_path "$db_std")" build --std-store "$(to_native_path "$out/std-store")")
 mv -f "$built_bin" "$out/bin/venom$exe"
 echo "ok: $out/bin/venom$exe ($("$out/bin/venom$exe" --version)) and $out/std-store"

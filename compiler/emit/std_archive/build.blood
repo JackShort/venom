@@ -497,6 +497,7 @@ priv fn std_archive_emit_fn_shards(
         ?? fail EmitFault.BodyGap { item: "std-archive", reason: "missing pending shards" }
     emit_release_prep_inputs(mut inp)
     let leaves: Option<ReleaseLeafPlan> = Option.Some(move rlp)
+    let fp_strict = inp.fp_strict
     let built_list: Vec<DirectBuiltShard> = if layout.fn_idxs.len() == 0u64 {
         Vec.new<DirectBuiltShard>()
     } else {
@@ -506,6 +507,7 @@ priv fn std_archive_emit_fn_shards(
             // Archived std shards always emit optimized; only -Os/-Oz disables clmul cloning.
             if libllvm_level_is_size(direct_emit_opt_level(inp.cc)) { .Size } else { .Speed },
             workers,
+            fp_strict,
         )?
     }
     let ordered = Map.with_capacity<ShardBucket, DirectBuiltShard>(built_list.len())
@@ -759,7 +761,9 @@ pub fn prepare_std_archive_ir(
     sources: Map<blood.link.UnitId, compiler.UnitSource>,
     nominal_labels: Map<blood.link.LayoutId, str>,
     workers: u64,
+    fp_strict: compiler.FpStrictMode = compiler.FpStrictMode.Off,
 ) -> StdArchivePrepared fails { EmitFault } {
+    let eff_emitter = compiler.unit_emitter_id_fp_strict(emitter, fp_strict)
     let triple = prog.target.clone()
     let target = compiler.target_from_triple(triple) ?? fail EmitFault.InvalidTarget { target: triple.clone() }
     if !std_archive_supported_target(target) {
@@ -783,8 +787,9 @@ pub fn prepare_std_archive_ir(
     let blame_ir = emit_library_metadata_mode(triple, target, blames, true, false)
     let w = if workers == 0u64 { 1u64 } else { workers }
     let (plan, inp, _, _) = emit_build_direct_input_prepared(
-        move prog, orig_n, .Release, "", cc, "", emitter, w, .None, nominal_labels,
+        move prog, orig_n, .Release, "", cc, "", eff_emitter, w, .None, nominal_labels,
     )?
+    inp.fp_strict = fp_strict
     if inp.table.apple_objc {
         fail EmitFault.BodyGap { item: "std-archive", reason: "apple_objc bundle cannot be archived" }
     }
@@ -829,13 +834,13 @@ pub fn prepare_std_archive_ir(
     let StdArchiveEmittedFns { nodes, pending_consts, modules, pool, member_glue_buckets } =
         std_archive_emit_fn_shards(move plan, mut inp, mut layout, w)?
     let StdArchiveConstBuckets { fn_deps: const_fn_deps, id_to_bucket: const_id_to_bucket, sym_to_bucket: const_sym_to_bucket } =
-        std_archive_emit_const_buckets(mut pending_consts, layout.raw_sym_member, triple, emitter, mut modules)?
+        std_archive_emit_const_buckets(mut pending_consts, layout.raw_sym_member, triple, eff_emitter, mut modules)?
     let glue_fn_deps = std_archive_emit_glue_buckets(
-        mut pool, layout.raw_sym_member, const_sym_to_bucket, const_fn_deps, triple, emitter, mut modules,
+        mut pool, layout.raw_sym_member, const_sym_to_bucket, const_fn_deps, triple, eff_emitter, mut modules,
     )?
     if blames.len() > 0u64 {
         let blame_hex = emit_bytes_hex(blame_ir)
-        let blame_key = compiler.unit_blob_key("b2.unit-blame-weak.v1", emitter, blame_hex)
+        let blame_key = compiler.unit_blob_key("b2.unit-blame-weak.v1", eff_emitter, blame_hex)
         modules.push(("blame.o", EmittedUnit { name: "blame", ir: blame_ir, key: blame_key, bytes_hex: blame_hex, shared: [] }))
     }
     if !dropped_syms.is_empty() {
@@ -849,7 +854,7 @@ pub fn prepare_std_archive_ir(
         target_triple: triple,
         target,
         purpose,
-        emitter: emitter.clone(),
+        emitter: eff_emitter,
         shared_rt,
         units: move layout.units_out,
         members: members_out,

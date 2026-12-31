@@ -95,6 +95,27 @@ test "pe_ext_audit_fp_strict_ir accepts clean strict IR and ignores %nsz, fastcc
     """
     let vs = pe_ext_audit_fp_strict_ir("shard_0", clean_ir)
     assert vs.len() == 0u64
+
+    // Zero heap allocations on clean strict IR across headers, calls, FP ops, and attributes.
+    let allocs_before = std.perf.heap_allocs()
+    let vs2 = pe_ext_audit_fp_strict_ir("shard_0", clean_ir)
+    assert vs2.len() == 0u64
+    assert std.perf.heap_allocs() == allocs_before
+
+    // Comment after call / attributes is ignored; quoted SSA name with ';' before ' = ' is audited.
+    let edge_ir = """
+        define hidden double @edge(double %a, double %b) #0 {
+        entry:
+          call void @helper() ; @llvm.fma.f64 fast
+          %"x;y" = fmul contract double %a, %b
+          ret double %"x;y"
+        }
+        attributes #0 = { nounwind "unsafe-fp-math"="false" "denormal-fp-math"="ieee,ieee" "approx-func-fp-math"="true" } ; "fp-contract"="fast"
+    """
+    let vs_edge = pe_ext_audit_fp_strict_ir("edge", edge_ir)
+    assert vs_edge.len() == 2u64
+    assert vs_edge[0].reason == "fast-math flag 'contract' on 'fmul'"
+    assert vs_edge[1].reason.contains("approx-func-fp-math")
 }
 
 test "pe_ext_audit_fp_strict_ir rejects fast-math flags, llvm.fma/fmuladd, and missing strict attributes" {
