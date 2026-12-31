@@ -178,6 +178,12 @@ priv struct LeafSelect {
     priv rt_leaf_ids: Vec<blood.link.UnitId>
     priv rt_leaf_set: Set<blood.link.UnitId>
     priv policy: LeafPolicy = .Program
+    /// Effective Tier 0+1 fast-pool leaf count cap for `.Program` builds (`.StdArchive` and
+    /// `.QuickStdArchive` always use `DIRECT_SHARD_FAST_COMPACT_MAX_LEAVES`).
+    priv fast_max_leaves: u64 = DIRECT_SHARD_FAST_MAX_LEAVES
+    /// Effective w-op budget for transitive soft-`@inline` wrapper closure (`.Program` only;
+    /// `0` skips `emit_direct_close_inline_callees` below `-O2` and under `-Os`/`-Oz`).
+    priv inline_closure_max_wops: u64 = DIRECT_SHARD_INLINE_CLOSURE_MAX_WOPS
     /// Each `all` index's owning bucket (`SHARD_BUCKET_NONE` when foreign or unplaced); empty when
     /// a caller does not supply shard ownership.
     priv bucket_of_at: Vec<u16> = []
@@ -564,18 +570,23 @@ priv fn emit_direct_bucket_leaf_ids(
     let fast_cands = emit_direct_drop_split_loop_fast(
         move fast_cands, tail.view_of(), sel, lab, unit_by_id, own_set, held, loop_called,
     )
-    let fast_cap = if fast_cands.len() < DIRECT_SHARD_FAST_MAX_LEAVES {
+    let fast_max = if sel.policy is .Program {
+        sel.fast_max_leaves
+    } else {
+        DIRECT_SHARD_FAST_COMPACT_MAX_LEAVES
+    }
+    let fast_cap = if fast_cands.len() < fast_max {
         fast_cands.len()
     } else {
-        DIRECT_SHARD_FAST_MAX_LEAVES
+        fast_max
     }
     let out: Vec<blood.link.UnitId> = Vec.with_capacity(fast_cap + tail.len())
     emit_direct_admit_fast_reachable(
         sel, own_set, reached, move fast_cands, tail.view_of(),
-        DIRECT_SHARD_FAST_MAX_LEAVES, mut out,
+        fast_max, mut out,
     )
     for id in move tail { out.push(id) }
-    if !(sel.policy is .QuickStdArchive) {
+    if (sel.policy is .Program) && sel.inline_closure_max_wops > 0u64 {
         emit_direct_close_inline_callees(
             sel, own_set, admitted_always, reached, all, unit_by_id, lab, mut out,
         )
@@ -618,7 +629,7 @@ priv fn emit_direct_close_inline_callees(
         }
     }
     if frontier.len() == 0u64 { return }
-    let budget = LeafPoolBudget { max_wops: DIRECT_SHARD_INLINE_CLOSURE_MAX_WOPS }
+    let budget = LeafPoolBudget { max_wops: sel.inline_closure_max_wops }
     while frontier.len() > 0u64 {
         let level_cands: Vec<(u64, u64)> = []
         let level_dep = Map.new<blood.link.UnitId, u64>()

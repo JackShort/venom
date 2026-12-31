@@ -220,7 +220,11 @@ priv fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> (IrFnDef
     let sret_gate: PartialSretGate = if (steps is StepCount.Off) && !fuel_on { .Enabled } else { .Off }
     let homes = home_function(m, mut e.memo, c, ops, sret_gate)
     let has_partial_sret = !homes.partial_sret.ret_blocks.is_empty()
-    let inplace_enums = plan_inplace_enums(c, m, mut e.memo, ops, mut homes, steps, fuel_on)
+    let inplace_enums = if c.optimized {
+        plan_inplace_enums(c, m, mut e.memo, ops, mut homes, steps, fuel_on)
+    } else {
+        []
+    }
     let slots = fn_allocas_with_inplace(mut e.out, run.state, m, mut e.memo, f, c.abi, ops, homes, mut inplace_enums)?
     run.state.frame = value_frame(f, slots, ops, c.strings)
     bind_static_scalars(mut run.state, c, m, e.memo, ops)
@@ -297,7 +301,7 @@ priv fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> (IrFnDef
             c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds,
         )
     }
-    let allow_fast_loop = !tre.active && !(run.linkage is IrLinkage.AvailableExternally) && (steps is StepCount.Off)
+    let allow_fast_loop = c.optimized && c.fast_loops && !tre.active && !(run.linkage is IrLinkage.AvailableExternally) && (steps is StepCount.Off)
     let allow_fast_alias = allow_fast_loop && allow_noalias_decl && (sib_mode is .Enabled)
     let cow_hoists: Vec<CowHoist> = if fuel_on {
         []

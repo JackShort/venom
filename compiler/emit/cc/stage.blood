@@ -350,22 +350,27 @@ priv fn emit_opt_level_flag(f: str) -> Option<i32> {
     else { .None }
 }
 
-/// Effective optimization level of `flags`, walking with [[compiler.step_cc_flag]] so operand-taking
-/// flags (such as `-mllvm -O2`, `-I -O2`, or `-Xclang -Os`) are never mistaken for driver flags.
-/// Shared by [[emit_llvm_options_at]] and [[emit_obj_key]].
-priv fn emit_flags_opt_level(flags: [str]) -> i32 {
-    let level = 0i32
+/// Explicit optimization level parsed from `flags`, or `.None` when no `-O*` driver flag appears.
+priv fn emit_flags_opt_level_opt(flags: [str]) -> Option<i32> {
+    let level: Option<i32> = .None
     let i = 0u64
     while i < flags.len() {
         match compiler.step_cc_flag(flags, i) {
             .Driver { flag, next } => {
-                if emit_opt_level_flag(flag) is .Some(lv) { level = lv }
+                if emit_opt_level_flag(flag) is .Some(lv) { level = .Some(lv) }
                 i = next
             }
             .FeatureList { next, .. } | .Skip { next } => { i = next }
         }
     }
     level
+}
+
+/// Effective optimization level of `flags`, walking with [[compiler.step_cc_flag]] so operand-taking
+/// flags (such as `-mllvm -O2`, `-I -O2`, or `-Xclang -Os`) are never mistaken for driver flags.
+/// Shared by [[emit_llvm_options_at]] and [[emit_obj_key]].
+priv fn emit_flags_opt_level(flags: [str]) -> i32 {
+    emit_flags_opt_level_opt(flags) ?? 0i32
 }
 
 priv fn emit_llvm_options(cc: CcIdentity) -> ObjOptions {

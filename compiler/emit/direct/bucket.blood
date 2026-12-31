@@ -25,6 +25,8 @@ pub struct DirectBucketJob {
     fuel: bool = false
     hot_swap: bool = false
     optimized: bool = true
+    opt_size: bool = false
+    fast_loops: bool = true
     /// Whether `PCLMULQDQ` twin specialization runs on this bucket (`.Disabled` for `-Os`/`-Oz`).
     pub clmul_mode: ClmulOptimizationMode = .Enabled
     /// Whether attached leaves emit `available_externally` bodies or only feed `@export` checks.
@@ -387,6 +389,8 @@ priv fn emit_direct_run_bucket_core(
     let fuel = job.fuel
     let hot_swap = job.hot_swap
     let optimized = job.optimized
+    let opt_size = job.opt_size
+    let fast_loops = job.fast_loops
     let clmul_opt: ClmulOptimizationMode = if optimized && !fuel && !hot_swap { job.clmul_mode } else { .Disabled }
     let leaf_emit = job.leaf_emit
     let emit_leaves = leaf_emit is .Emit
@@ -542,6 +546,12 @@ priv fn emit_direct_run_bucket_core(
                 }
                 if !optimized {
                     uin.optimized = false
+                }
+                if opt_size {
+                    uin.opt_size = true
+                }
+                if !fast_loops {
+                    uin.fast_loops = false
                 }
                 if unit_sources.remove(idx) is Option.Some(src) {
                     uin.source = Option.Some(src)

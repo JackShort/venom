@@ -320,10 +320,12 @@ test "clmul shard planner handles inline_never, always_inline, opt_mode, and twi
     let base_l = CcIdentity { backend: .LibLlvm, ..base_c.clone() }
     for b in [base_c, base_l] {
         assert direct_emit_opt_mode(CcIdentity { flags: ["-O0"], ..b.clone() }) is .Unoptimized
+        assert direct_emit_opt_mode(CcIdentity { flags: ["-O1"], ..b.clone() }) is .O1
         assert direct_emit_opt_mode(CcIdentity { flags: ["-O2"], ..b.clone() }) is .Speed
         assert direct_emit_opt_mode(CcIdentity { flags: ["-O3"], ..b.clone() }) is .Speed
         assert direct_emit_opt_mode(CcIdentity { flags: ["-Os"], ..b.clone() }) is .Size
         assert direct_emit_opt_mode(CcIdentity { flags: ["-Oz"], ..b.clone() }) is .Size
+        assert direct_emit_is_optimized(CcIdentity { flags: ["-O1"], ..b.clone() })
         assert direct_emit_is_optimized(CcIdentity { flags: ["-Os"], ..b.clone() })
         assert direct_emit_is_optimized(CcIdentity { flags: ["-Oz"], ..b.clone() })
     }

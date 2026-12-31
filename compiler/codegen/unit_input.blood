@@ -235,8 +235,15 @@ pub struct UnitInput {
     /// Blood FQN recorded in the hot-swap descriptor table when `hot_swap` is enabled.
     pub hot_swap_name: str = "",
     /// Whether the backend compiles this unit with optimization enabled; reflected in
-    /// DWARF (`DICompileUnit.isOptimized` and `DISPFlagOptimized`).
+    /// DWARF (`DICompileUnit.isOptimized` and `DISPFlagOptimized`) and gates optimization-only
+    /// lowering analyses such as `plan_inplace_enums`.
     optimized: bool = true,
+    /// Whether this unit is compiled for size (`-Os`/`-Oz`), suppressing code-duplicating
+    /// loop versioning while keeping `optimized = true` for DWARF and non-duplicating passes.
+    pub opt_size: bool = false,
+    /// Whether loop-body fast-path versioning (`cow_hoist` `allow_fast_loop`) is enabled
+    /// (true at `-O2`/`-O3`, false at `-O0`/`-O1`/`-Os`/`-Oz`).
+    pub fast_loops: bool = true,
     /// Whether `structs` and `enums` carry verified structural `LayoutHash` digests matching
     /// `compute_nominal_layouts` (set only by `blood.link.direct_unit_input_with_leaf_pool`).
     pub nominal_hashes_verified: bool = false,

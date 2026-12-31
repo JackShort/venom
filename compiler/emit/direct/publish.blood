@@ -80,10 +80,13 @@ priv fn emit_direct_fn_spec_units_clone(
     out
 }
 
-/// Effective optimization tier carried into direct shard lowering: `Size` (`-Os`/`-Oz`)
-/// preserves DWARF `isOptimized` while suppressing code-duplicating `PCLMULQDQ` twin cloning.
+/// Effective optimization tier carried into direct shard lowering:
+/// - `Unoptimized` (`-O0`): skips optimization-only lowering passes (`plan_inplace_enums`, fast-loop versioning, clmul twins).
+/// - `O1` (`-O1`): keeps `optimized = true` and `clmul` twins while skipping loop-body duplication (`fast_loops = false`).
+/// - `Size` (`-Os`/`-Oz`): preserves DWARF `isOptimized` while suppressing code-duplicating `PCLMULQDQ` twins and fast-loop versioning.
+/// - `Speed` (`-O2`/`-O3`): enables all speed optimizations including fast-loop versioning.
 @derive(Copy)
-priv enum DirectOptimizationMode { Unoptimized, Size, Speed }
+priv enum DirectOptimizationMode { Unoptimized, O1, Size, Speed }
 
 /// Effective numeric optimization level for `cc`, reusing
 /// [[emit_llvm_options]] / [[emit_flags_opt_level]].
@@ -92,10 +95,11 @@ priv fn direct_emit_opt_level(cc: CcIdentity) -> i32 {
     else { emit_flags_opt_level(cc.flags.view_of()) }
 }
 
-/// Classifies `cc` into unoptimized (`-O0`), size (`-Os`/`-Oz`), or speed (`-O1`..`-O3`).
+/// Classifies `cc` into unoptimized (`-O0`), `-O1`, size (`-Os`/`-Oz`), or speed (`-O2`/`-O3`).
 priv fn direct_emit_opt_mode(cc: CcIdentity) -> DirectOptimizationMode {
     let level = direct_emit_opt_level(cc)
     if level <= 0 { .Unoptimized }
+    else if level == 1 { .O1 }
     else if libllvm_level_is_size(level) { .Size }
     else { .Speed }
 }
@@ -103,8 +107,9 @@ priv fn direct_emit_opt_mode(cc: CcIdentity) -> DirectOptimizationMode {
 priv fn direct_emit_opt_mode_of_level(level: blood.drive_core.OptLevel) -> DirectOptimizationMode {
     match level {
         .O0 => .Unoptimized
+        .O1 => .O1
         .Os | .Oz => .Size
-        .O1 | .O2 | .O3 => .Speed
+        .O2 | .O3 => .Speed
     }
 }
 

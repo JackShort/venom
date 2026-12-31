@@ -2794,9 +2794,9 @@ test "emit_direct_bucket_leaf_ids honors inclusive soft @inline and hinted-array
     assert !picked.contains(arr_big_id)
 }
 
-/// The Tier 0+1 fast pool stops at `DIRECT_SHARD_FAST_MAX_LEAVES` (256).
+/// The Tier 0+1 fast pool stops at `DIRECT_SHARD_FAST_MAX_LEAVES` (48 at -O3; 40 on StdArchive / -O2).
 test "emit_direct_bucket_leaf_ids caps the fast pool at DIRECT_SHARD_FAST_MAX_LEAVES" {
-    assert DIRECT_SHARD_FAST_MAX_LEAVES == 256u64
+    assert DIRECT_SHARD_FAST_MAX_LEAVES == 48u64 && DIRECT_SHARD_FAST_COMPACT_MAX_LEAVES == 40u64
     let total = DIRECT_SHARD_FAST_MAX_LEAVES + 5u64
     let c_id = ed_sel_id("bench.demo.fc_caller")
     let leaf_ids: Vec<blood.link.UnitId> = [ed_sel_id("std.vec.fc_leaf_$i") for i in 0u64..total]
@@ -6174,7 +6174,7 @@ test "release direct emit optimizes nested-Vec fast-loop, cross-shard enum take,
         let dir = ed_scratch("v10-opt-e2e")?
         defer { let _ = try std.os.remove_all(dir) }
         let cc_path = blood.drive_core.cc_program()
-        let cc = CcIdentity { version: "0", target: target.clone(), flags: [] }
+        let cc = CcIdentity { version: "0", target: target.clone(), flags: ["-O3"] }
         let emitter = compiler.unit_emitter_id(compiler.DefHash { a: 781u64, b: 0u64, c: 0u64, d: 0u64 }, "")?
         let (plan, inp, _, _) = emit_build_direct_input(closed.clone(), blood.drive_core.EmitPurpose.Release, cc_path, cc.clone(), "$dir/objs", emitter.clone(), 1u64, Option<str>.None)?
         assert inp.enum_take_hints is Option.Some
@@ -6198,5 +6198,18 @@ test "release direct emit optimizes nested-Vec fast-loop, cross-shard enum take,
         assert all_ir.contains("cow_fv_enter_")
         assert all_ir.contains("%ip_pay_0 = getelementptr inbounds i8, ptr %arg_0, i64 4")
         assert all_ir.contains("%ip_opt_0 = getelementptr i8")
+
+        // Verify opt-level gating: -O0 skips both inplace_enum and fast-loop versioning; -O1 and -Oz skip fast-loop cloning.
+        for low_flag in ["-O0", "-O1", "-Oz"] {
+            let cc_low = CcIdentity { version: "0", target: target.clone(), flags: [low_flag.clone()] }
+            let (p_low, i_low, _, _) = emit_build_direct_input(closed.clone(), blood.drive_core.EmitPurpose.Release, cc_path, cc_low, "$dir/objs-low-$low_flag", emitter.clone(), 1u64, Option<str>.None)?
+            let ep_low = emit_direct_cold_shards(p_low, mut i_low, false)?
+            let low_ir: str = ""
+            for sh in ep_low.units { low_ir.push(sh.ir) }
+            assert !low_ir.contains("cow_fv_enter_")
+            if low_flag == "-O0" {
+                assert !low_ir.contains("%ip_pay_0 = getelementptr")
+            }
+        }
     }
 }

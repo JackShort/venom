@@ -644,8 +644,9 @@ test "StdArchive leaf policy keeps non-tiny always-inline to max depth and prune
     assert arch.contains(large5_id)
     assert arch.contains(always6_id)
     assert !arch.contains(always7_id)
-    assert arch.contains(hint4_id)
-    assert arch.len() == 8
+    // StdArchive skips `emit_direct_close_inline_callees` to prevent std-store IR bloat.
+    assert !arch.contains(hint4_id)
+    assert arch.len() == 7
 
     // Strictly-`@inline(always)` chain: `Program` stops at `DIRECT_SHARD_AI_CHAIN_MAX_DEPTH` (5),
     // while `StdArchive` admits depth `max_d` (6) through the marked pool and drops `max_d + 1`.
@@ -761,6 +762,25 @@ test "emit_direct_bucket_leaf_ids transitively mirrors @inline callees of admitt
     assert picked.contains(hop3_id)
     assert picked.contains(hop4_id)
     assert !picked.contains(hop5_id)
+
+    // Skipping inline closure (`inline_closure_max_wops == 0`, used at -O0/-O1/-Os/-Oz) leaves hop2..hop4 out.
+    let sel_no_ic = LeafSelect { inline_closure_max_wops: 0u64, ..sel.clone() }
+    let picked_no_ic = emit_direct_bucket_leaf_ids(
+        [0], all.view_of(), leaf_test_unit_index(all.view_of()), sel_no_ic,
+        leaf_test_labels(all.len()), Map.new<str, blood.link.UnitId>(), .None,
+    )?
+    assert picked_no_ic.contains(wrap_id)
+    assert !picked_no_ic.contains(hop2_id)
+
+    // StdArchive uses the compact 40-leaf fast pool and skips transitive inline closure.
+    let sel_arch = LeafSelect { policy: .StdArchive, ..sel }
+    let picked_arch = emit_direct_bucket_leaf_ids(
+        [0], all.view_of(), leaf_test_unit_index(all.view_of()), sel_arch,
+        leaf_test_labels(all.len()), Map.new<str, blood.link.UnitId>(), .None,
+    )?
+    assert picked_arch.contains(wrap_id)
+    assert !picked_arch.contains(hop2_id)
+    assert picked_arch.len() == DIRECT_SHARD_FAST_COMPACT_MAX_LEAVES + 1u64
 }
 
 priv fn leaf_test_make_select(

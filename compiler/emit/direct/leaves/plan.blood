@@ -580,9 +580,31 @@ priv fn emit_direct_select_release_leaves(
         }
     }
     let acyclic = emit_direct_acyclic_from_calls(elig_ids, elig_calls, unit_by_id, elig_of_at, w_n)
+    let opt_level: i32 = match emit_flags_opt_level_opt(inp.cc.flags.view_of()) {
+        .Some(lv) => lv
+        .None => if inp.purpose is blood.drive_core.EmitPurpose.Release { 3i32 } else { 0i32 }
+    }
+    let fast_max_leaves: u64 = if !(inp.leaf_policy is .Program) {
+        DIRECT_SHARD_FAST_COMPACT_MAX_LEAVES
+    } else if opt_level == 3i32 {
+        DIRECT_SHARD_FAST_MAX_LEAVES
+    } else {
+        DIRECT_SHARD_FAST_COMPACT_MAX_LEAVES
+    }
+    let inline_closure_max_wops: u64 = if !(inp.leaf_policy is .Program) {
+        0u64
+    } else if opt_level == 3i32 {
+        DIRECT_SHARD_INLINE_CLOSURE_MAX_WOPS
+    } else if opt_level == 2i32 {
+        DIRECT_SHARD_INLINE_CLOSURE_O2_MAX_WOPS
+    } else {
+        0u64
+    }
     let sel = LeafSelect {
         acyclic, meta: elig_meta, calls: elig_calls, all_wops, rt_leaf_ids, rt_leaf_set,
         policy: inp.leaf_policy,
+        fast_max_leaves,
+        inline_closure_max_wops,
         bucket_of_at: move bucket_of_at,
     }
     // The planner's index is borrowed, never cloned; only a hand-built input builds its own.

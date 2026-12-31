@@ -493,7 +493,9 @@ priv fn emit_direct_wave_spec_bucket(
     let job = DirectBucketJob {
         bucket, spec_digest: spec.spec_digest, units, leaf_units: [], leaf_idxs: [], private_units,
         locate, sanitizer, fp_strict, fuel, hot_swap, optimized: !(eff_opt_mode is .Unoptimized),
-        clmul_mode: if eff_opt_mode is .Speed { .Enabled } else { .Disabled },
+        opt_size: eff_opt_mode is .Size,
+        fast_loops: eff_opt_mode is .Speed,
+        clmul_mode: if eff_opt_mode is .Speed | .O1 { .Enabled } else { .Disabled },
         leaf_emit, buf_facts_global, ext_clean, ext_never_static, const_mirrors, ext_enum_takes,
     }
     emit_direct_run_bucket_core(ctx, move job, mut skip_leaf_ids, leaves.pool, raw_idxs, move decs)?
