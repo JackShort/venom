@@ -465,25 +465,29 @@ test "CallbackDetached enforces zero captures, stateless shareable layers, and f
     assert blood.structural_trait_sig(storable_trait)
     let plain_trait = blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] }, node: .Trait { origin: blood.NominalOrigin { a: 401, b: 3 }, ops: [] } }
     let ext_svc = blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [word] }, node: .Service { origin: ext_org, ops: [hit_op], foreign: true, shareable: false } }
+    let defer_shared = blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] }, node: .Layer { services: [blood.SlotPath { slots: [0] }], self_ty: .None, params: [], needs: [], cleanups: [.Always { made: 0u32, call: 0u32 }] } }
+    let errdefer_shared = blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] }, node: .Layer { services: [blood.SlotPath { slots: [0] }], self_ty: .None, params: [], needs: [], cleanups: [.OnFail { made: 0u32, call: 0u32 }] } }
 
     // Slot i == row i (slot 7 is helper_fn, matching sct_run_via_cb_helper).
     let env = blood.Sigs {
-        slot: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32],
-        defs: Vec.filled(18, blood.zero_hash()),
+        slot: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32, 19u32],
+        defs: Vec.filled(20, blood.zero_hash()),
         sigs: [
             unshared_svc, shared_svc, tasks_svc, pure_unshared, pure_shared, state_shared,
             wrap_shared, helper_fn, owner_fn, mixed_layer, empty_layer, bad_svc_layer,
             tasks_layer, via_shared, local_helper, storable_trait, plain_trait, ext_svc,
+            defer_shared, errdefer_shared,
         ],
         edges: [
             [], [], [], [.Some(0u32)], [.Some(1u32)], [.Some(1u32)],
             [.Some(1u32)], [], [], [.Some(0u32), .Some(1u32)], [], [.None],
             [.Some(2u32), .Some(1u32)], [.Some(1u32)], [], [], [], [],
+            [.Some(1u32)], [.Some(1u32)],
         ],
     }
     let det_sig = sct_facts_sig(false, [blood.SlotBound { slot: 0u32, kind: .CallbackDetached }])
     let clean_fn = sct_facts_sig(false, [])
-    let slot_sigs: Vec<Option<blood.FactsSig>> = Vec.filled(18, .None)
+    let slot_sigs: Vec<Option<blood.FactsSig>> = Vec.filled(20, .None)
     slot_sigs[7] = .Some(det_sig)
     slot_sigs[13] = .Some(clean_fn.clone())
     slot_sigs[14] = .Some(clean_fn)
@@ -508,6 +512,13 @@ test "CallbackDetached enforces zero captures, stateless shareable layers, and f
     assert sct_worker_is(sct_run_via_cb_helper(env, slot_sigs, types, 8u32, op_shared, sct_wired(5, []), [], [], true)?, .DetachedLayerState { field: "count" })
     assert sct_worker_is(sct_run_via_cb_helper(env, slot_sigs, types, 8u32, op_shared, .Impl { slot: blood.SlotPath { slots: [6] }, args: [], inner: [blood.Ordinal.of(1)] }, [], [sct_wired(5, [])], false)?, .DetachedLayerState { field: "count" })
     assert sct_worker_is(sct_run_via_cb_helper(env, slot_sigs, types, 8u32, op_tasks, .Impl { slot: blood.SlotPath { slots: [12] }, args: [], inner: [blood.Ordinal.of(1)] }, [], [sct_wired(5, [])], false)?, .DetachedLayerState { field: "count" })
+
+    // Stateless shareable layers carrying `defer` or `errdefer` are also scoped to `provide` and rejected.
+    for cl_slot in [18u16, 19u16] {
+        assert sct_worker_is(sct_run_via_cb_helper(env, slot_sigs, types, 8u32, op_shared, sct_wired(cl_slot, []), [], [], false)?, .DetachedLayerState { field: "" })
+        assert sct_worker_is(sct_run_via_cb_helper(env, slot_sigs, types, 8u32, op_shared, sct_wired(cl_slot, []), [], [], true)?, .DetachedLayerState { field: "" })
+        assert sct_worker_is(sct_run_via_cb_helper(env, slot_sigs, types, 8u32, op_shared, .Impl { slot: blood.SlotPath { slots: [6] }, args: [], inner: [blood.Ordinal.of(1)] }, [], [sct_wired(cl_slot, [])], false)?, .DetachedLayerState { field: "" })
+    }
 
     // Unmarked service, multi-service layer (including via a shareable callee), empty/unresolved services,
     // unresolved Evidence.Impl, unexpected SigNode (Fn, non-foreign Service, non-structural Trait), and unshared extern.
@@ -647,19 +658,14 @@ test "ServiceStateless strength survives mixed weak/strong bounds in both orders
     }
     let go_clean = sct_facts_sig(false, [])
 
-    // 1. Recursive sg_evidence_service_bound keeps ServiceStateless in every parent/child order.
+    // 1. sg_op_slot_bounds keeps CallbackDetached (callable slots only); nested ServiceStateless
+    // is enforced per need slice in both parent/child orders by cx_check_impl_evidence_bounds.
     let ev_tree: Vec<blood.Evidence> = [
         sct_wired(4, []),
         .Impl { slot: blood.SlotPath { slots: [5] }, args: [], inner: [blood.Ordinal.of(0)] },
     ]
     let weak = raw_facts_sig([blood.SlotBound { slot: 0u32, kind: .ServiceShareable }])
     let strong = raw_facts_sig([blood.SlotBound { slot: 0u32, kind: .ServiceStateless }])
-    let s_pw_cs: Vec<Option<blood.FactsSig>> = [.None, .None, .None, .None, .Some(strong.clone()), .Some(weak.clone()), .None, .None]
-    let s_ps_cw: Vec<Option<blood.FactsSig>> = [.None, .None, .None, .None, .Some(weak.clone()), .Some(strong.clone()), .None, .None]
-    assert sg_evidence_service_bound(ev_tree, env, s_pw_cs, 0u32, blood.Ordinal.of(1), 0u32)? == .Some(.ServiceStateless)
-    assert sg_evidence_service_bound(ev_tree, env, s_ps_cw, 0u32, blood.Ordinal.of(1), 0u32)? == .Some(.ServiceStateless)
-
-    // sg_op_slot_bounds propagates ServiceStateless and CallbackDetached (callable slots only).
     let cb_t = blood.TyNode.Closure { params: [], ret: sct_ty(1), forwards_fails: false }
     let g_op_b = sct_cfg([w64.clone(), .Unit, cb_t], [0, 2], [], 0)
     g_op_b.evidence = ev_tree.clone()
@@ -668,17 +674,45 @@ test "ServiceStateless strength survives mixed weak/strong bounds in both orders
         params: [blood.SigParam { binder: .View, ty: sct_ty(0) }, blood.SigParam { binder: .View, ty: sct_ty(2) }],
         ret: sct_ty(0), fails: [], symbol: .None,
     }
-    let s_op = s_pw_cs.clone()
-    s_op[5] = .Some(raw_facts_sig([
-        blood.SlotBound { slot: 0u32, kind: .ServiceShareable },
-        blood.SlotBound { slot: 0u32, kind: .CallbackDetached },
-        blood.SlotBound { slot: 1u32, kind: .CallbackDetached },
-    ]))
-    let got_op_b = sg_op_slot_bounds(g_op_b, env, s_op, m_cb, [sct_temp(0), sct_temp(1)], [blood.Ordinal.of(1)], 0u32)?
-    assert got_op_b == [
-        blood.SlotBound { slot: 0u32, kind: .ServiceStateless },
-        blood.SlotBound { slot: 1u32, kind: .CallbackDetached },
+    let s_op: Vec<Option<blood.FactsSig>> = [
+        .None, .None, .None, .None, .Some(strong.clone()),
+        .Some(raw_facts_sig([
+            blood.SlotBound { slot: 0u32, kind: .ServiceShareable },
+            blood.SlotBound { slot: 0u32, kind: .CallbackDetached },
+            blood.SlotBound { slot: 1u32, kind: .CallbackDetached },
+        ])),
+        .None, .None,
     ]
+    let got_op_b = sg_op_slot_bounds(g_op_b, env, s_op, m_cb, [sct_temp(0), sct_temp(1)], [blood.Ordinal.of(1)], 0u32)?
+    assert got_op_b == [blood.SlotBound { slot: 1u32, kind: .CallbackDetached }]
+
+    let env_nest = env.clone()
+    let mid_b = blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] }, node: .Layer { services: [blood.SlotPath { slots: [0] }], self_ty: .None, params: [], needs: [] } }
+    env_nest.slot.push(8u32); env_nest.defs.push(blood.zero_hash()); env_nest.sigs.push(mid_b); env_nest.edges.push([.Some(1u32)])
+    let g_nest = sct_cfg([w64.clone()], [0], [.Call { dst: blood.Ordinal.of(0), callee: .Op { slot: 1u16, op: 0u32 }, args: [], type_args: [], evidence: [blood.Ordinal.of(2)], conventions: [] }], 0)
+    g_nest.evidence = [
+        sct_wired(4, []),
+        .Impl { slot: blood.SlotPath { slots: [8] }, args: [], inner: [blood.Ordinal.of(0)] },
+        .Impl { slot: blood.SlotPath { slots: [5] }, args: [], inner: [blood.Ordinal.of(1)] },
+    ]
+    let s_pw_cs: Vec<Option<blood.FactsSig>> = [.None, .None, .None, .None, .None, .Some(weak.clone()), .None, .None, .Some(strong.clone())]
+    let s_ps_cw: Vec<Option<blood.FactsSig>> = [.None, .None, .None, .None, .None, .Some(strong.clone()), .None, .None, .Some(weak.clone())]
+    let s_pw_cw: Vec<Option<blood.FactsSig>> = [.None, .None, .None, .None, .None, .Some(weak.clone()), .None, .None, .Some(weak.clone())]
+    assert sct_worker_is(judge_thread_crossing(g_nest, env_nest, s_pw_cs)?, .DetachedLayerState { field: "n" })
+    assert sct_worker_is(judge_thread_crossing(g_nest, env_nest, s_ps_cw)?, .DetachedLayerState { field: "n" })
+    assert judge_thread_crossing(g_nest, env_nest, s_pw_cw)?.diags.len() == 0
+
+    // Unrelated stateful sibling slot stays allowed when ServiceStateless names only slot 1.
+    let g_sib = sct_cfg([w64.clone()], [0], [.Call { dst: blood.Ordinal.of(0), callee: .Op { slot: 1u16, op: 0u32 }, args: [], type_args: [], evidence: [blood.Ordinal.of(2)], conventions: [] }], 0)
+    g_sib.evidence = [
+        sct_wired(4, []),
+        sct_wired(5, []),
+        .Impl { slot: blood.SlotPath { slots: [8] }, args: [], inner: [blood.Ordinal.of(0), blood.Ordinal.of(1)] },
+    ]
+    let s_sib_ok: Vec<Option<blood.FactsSig>> = [.None, .None, .None, .None, .None, .None, .None, .None, .Some(raw_facts_sig([blood.SlotBound { slot: 1u32, kind: .ServiceStateless }]))]
+    let s_sib_bad: Vec<Option<blood.FactsSig>> = [.None, .None, .None, .None, .None, .None, .None, .None, .Some(strong.clone())]
+    assert judge_thread_crossing(g_sib, env_nest, s_sib_ok)?.diags.len() == 0
+    assert sct_worker_is(judge_thread_crossing(g_sib, env_nest, s_sib_bad)?, .DetachedLayerState { field: "n" })
 
     // 2. ImplNeeds dedupe: weak-only passes stateful u64 layer; mixed weak/strong in both orders rejects and forwards strongest.
     let g_imp = sct_cfg([w64.clone()], [0], [.Call { dst: blood.Ordinal.of(0), callee: .Slot { slot: 6u16 }, args: [], type_args: [], evidence: [blood.Ordinal.of(2)], conventions: [] }], 0)

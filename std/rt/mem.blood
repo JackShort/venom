@@ -203,7 +203,7 @@ pub const ROOT_PROF_EMITTED: u64 = 176u64;
 pub const ROOT_PROF_SITES: u64 = 184u64;
 /// Line 3: `CStr.from_str`'s page-guarded reservation (`std/rt/cstr.blood`; unused high `u32`
 /// holds [[ROOT_COMPILER_WARN_ONCE]]), `blood run`'s pending `SIGTERM` latch
-/// ([[ROOT_RUN_SIG_PENDING]]), and [[ROOT_LIBLLVM_STATE_LO]].
+/// ([[ROOT_RUN_SIG_PENDING]]), [[ROOT_LIBLLVM_STATE_LO]], and [[ROOT_PROCESS_OWNED]].
 pub const ROOT_CSTR_STATE: u64 = 192u64;
 /// Shared once-per-warning-kind-per-process compiler warning bitmask (`u32`, high half of
 /// [[ROOT_CSTR_STATE]]): bit 0 cache-directory fallback, bit 1 invalid cache env-var fallback
@@ -220,6 +220,10 @@ priv const ROOT_RUN_SIG_PENDING: u64 = 232
 /// [[ROOT_RUN_SIG_PENDING]], written once before [[ROOT_LIBLLVM_TARGETS]] bit 30 is set,
 /// `compiler/emit/libllvm.blood`).
 pub const ROOT_LIBLLVM_STATE_LO: u64 = 236u64;
+/// Whether this image owns the process (`u32`, `1` set by `@__blood_rt_init` in an executable or
+/// host, `0` in an embedded `staticlib`/`cdylib` and until init): host allocator tuning leaves
+/// the process's thresholds untouched while `0` (`std/rt/buf.blood`).
+pub const ROOT_PROCESS_OWNED: u64 = 240u64;
 /// Line 4: `std.hot`'s generational handle table and its `dladdr` probe (`std/hot.blood`). Its
 /// unused high `u32` (`+4`) holds [[ROOT_LINUX_PIDFD_STATE]] so `RtRoot` stays 1024 B.
 pub const ROOT_HOT_TBL_STATE: u64 = 256u64;
@@ -229,12 +233,17 @@ priv const ROOT_LINUX_PIDFD_STATE: u64 = 260
 pub const ROOT_HOT_TBL_BASE: u64 = 264u64;
 pub const ROOT_HOT_TBL_BUMP: u64 = 272u64;
 pub const ROOT_HOT_TBL_FREE: u64 = 280u64;
-/// Venom `SimPool` persistent spin-then-park control page pointer (`u64`, `0` until first native
-/// parallel dispatch, `std/rt/sim_pool.blood`).
-pub const ROOT_SIM_POOL_PAGE: u64 = 288u64;
+/// Monotonic, non-recycling counter of the last `std.hot` thread-lifetime ID minted
+/// (`std/hot/rt.blood`). Advanced only by checked CAS up to `HOT_TID_MAX` (`u64::MAX - 1`),
+/// never via wrapping `fetch_add`, and shared across `--export-rt` hosts and `--dylib`s.
+priv const ROOT_HOT_TID_NEXT: u64 = 288;
 pub const ROOT_HOT_DLADDR_FP: u64 = 296u64;
-/// Venom `SimPool` process-wide configured thread count override (`u64`, `0` = auto, `1..=16`).
-pub const ROOT_SIM_POOL_THREADS: u64 = 240u64;
+/// Venom `SimPool` process-wide configured thread count override (`u32`, `0` = auto, `1..=16`,
+/// high half of [[ROOT_PROCESS_OWNED]] so `RtRoot` stays 1024 B).
+pub const ROOT_SIM_POOL_THREADS: u64 = 244u64;
+/// Venom `SimPool` persistent spin-then-park control page pointer (`u64`, `0` until first native
+/// parallel dispatch, `std/rt/sim_pool.blood`, in the 8-byte slot `248..256` of Line 3).
+pub const ROOT_SIM_POOL_PAGE: u64 = 248u64;
 /// Lazily resolved `ntdll.dll` `NtQueryInformationFile` entry point (`std/os/win_fd_table.blood`,
 /// `std/sys/pal/win/fs/io.blood`), initialized once under `ROOT_WIN_NT_STATE` (`0` if absent).
 priv const ROOT_WIN_NT_QUERY_INFO_FILE: u64 = 304
@@ -378,7 +387,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the 512-byte `RtTls` (words 31..53; words 54..63 are free):
+/// Reserved slots in the 512-byte `RtTls` (words 31..54; words 55..63 are free):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
@@ -395,13 +404,14 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// - word 44 (`352`): [[TLS_STEPS_RESERVE]]
 /// - word 45 (`360`): [[TLS_CONTRACT_STEPS]]
 /// - word 46 (`368`): `TLS_NET_WAKE`
-/// - word 47 (`376u64`): [[TLS_FUEL_REMAINING]]
-/// - word 48 (`384u64`): [[TLS_FUEL_CONSUMED]]
-/// - word 49 (`392u64`): [[TLS_FUEL_ACTIVE]]
-/// - word 50 (`400u64`): [[TLS_FUEL_JMP]]
-/// - word 51 (`408u64`): [[TLS_SIM_IN_SCOPE]]
-/// - word 52 (`416u64`): [[TLS_SIM_THREADS]]
-/// - word 53 (`424u64`): [[TLS_SIM_WORKER_ID]]
+/// - word 47 (`376`): [[TLS_HOT_TID]]
+/// - word 48 (`384u64`): [[TLS_FUEL_REMAINING]]
+/// - word 49 (`392u64`): [[TLS_FUEL_CONSUMED]]
+/// - word 50 (`400u64`): [[TLS_FUEL_ACTIVE]]
+/// - word 51 (`408u64`): [[TLS_FUEL_JMP]]
+/// - word 52 (`416u64`): [[TLS_SIM_IN_SCOPE]]
+/// - word 53 (`424u64`): [[TLS_SIM_THREADS]]
+/// - word 54 (`432u64`): [[TLS_SIM_WORKER_ID]]
 pub const TLS_LOCKDEP: u64 = 240u64;
 /// Address of this thread's [[DetTlsSlot]] while it runs as a deterministic worker (word 32,
 /// `std/rt/det/runtime.blood`), else `0`. Read it through [[det_sched_slot]].
@@ -465,24 +475,29 @@ pub const TLS_CONTRACT_STEPS: u64 = 360
 /// (on POSIX, covering `main` return and exiting C-started threads via the thread-exit hook) in
 /// [[buf_flush]]; unmanaged Windows threads skip caching so `closesocket` never runs in `FlsAlloc`.
 priv const TLS_NET_WAKE: u64 = 368
-/// Venom `--fuel` deterministic step-metering remaining budget in [[RtTls]] (word 47).
-pub const TLS_FUEL_REMAINING: u64 = 376u64;
-/// Venom `--fuel` deterministic step-metering total consumed steps in [[RtTls]] (word 48).
-pub const TLS_FUEL_CONSUMED: u64 = 384u64;
-/// Venom `--fuel` deterministic step-metering active flag in [[RtTls]] (word 49): `0` off, `1` on.
-pub const TLS_FUEL_ACTIVE: u64 = 392u64;
-/// Venom `--fuel` active `setjmp` buffer address for `std.fuel.run_metered` in [[RtTls]] (word 50),
+/// Lazily minted, non-recycling `std.hot` thread-lifetime ID in `1..=u64::MAX - 1` (word 47; `0`
+/// until first minted, never `0xFFFF_FFFF_FFFF_FFFF`). Zero-initialized in every new OS thread's
+/// `.tbss` block (and reset when a BIR VM fiber slot is reused), so a recycled TLS address never
+/// inherits a retired thread's slot ownership. Read by `@__blood_hot_unwind` on trap unwind.
+pub const TLS_HOT_TID: u64 = 376
+/// Venom `--fuel` deterministic step-metering remaining budget in [[RtTls]] (word 48).
+pub const TLS_FUEL_REMAINING: u64 = 384u64;
+/// Venom `--fuel` deterministic step-metering total consumed steps in [[RtTls]] (word 49).
+pub const TLS_FUEL_CONSUMED: u64 = 392u64;
+/// Venom `--fuel` deterministic step-metering active flag in [[RtTls]] (word 50): `0` off, `1` on.
+pub const TLS_FUEL_ACTIVE: u64 = 400u64;
+/// Venom `--fuel` active `setjmp` buffer address for `std.fuel.run_metered` in [[RtTls]] (word 51),
 /// `0` outside `run_metered` or on WebAssembly.
-pub const TLS_FUEL_JMP: u64 = 400u64;
-/// Venom `SimPool` re-entrancy guard in [[RtTls]] (word 51): `1` while executing inside a
+pub const TLS_FUEL_JMP: u64 = 408u64;
+/// Venom `SimPool` re-entrancy guard in [[RtTls]] (word 52): `1` while executing inside a
 /// `SimPool` scope or on a `SimPool` worker thread, else `0`.
-pub const TLS_SIM_IN_SCOPE: u64 = 408u64;
-/// Venom `SimPool` scoped thread-count override set by `SimPool.with_threads` (word 52): `0` when
+pub const TLS_SIM_IN_SCOPE: u64 = 416u64;
+/// Venom `SimPool` scoped thread-count override set by `SimPool.with_threads` (word 53): `0` when
 /// unset, else `1..=16`.
-pub const TLS_SIM_THREADS: u64 = 416u64;
+pub const TLS_SIM_THREADS: u64 = 424u64;
 /// Venom `SimPool` worker index (`0` on the calling thread, `1..15` on persistent pool workers,
-/// word 53).
-pub const TLS_SIM_WORKER_ID: u64 = 424u64;
+/// word 54).
+pub const TLS_SIM_WORKER_ID: u64 = 432u64;
 /// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
 pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;
 /// The id bits of [[TLS_JOB_ID]] (bits 0..62), and so the largest job id.

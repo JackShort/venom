@@ -1,10 +1,10 @@
 /// Venom `--fuel` per-thread deterministic step-metering runtime primitives (`std.rt`).
 ///
 /// Fuel state lives in four reserved 64-bit slots of the 512-byte [[RtTls]] block:
-/// - [[TLS_FUEL_REMAINING]] (word 47, offset 376): remaining step budget
-/// - [[TLS_FUEL_CONSUMED]] (word 48, offset 384): cumulative steps charged since [[fuel_set]]
-/// - [[TLS_FUEL_ACTIVE]] (word 49, offset 392): `0` inactive, `1` active
-/// - [[TLS_FUEL_JMP]] (word 50, offset 400): native `setjmp` recovery buffer pointer for
+/// - [[TLS_FUEL_REMAINING]] (word 48, offset 384): remaining step budget
+/// - [[TLS_FUEL_CONSUMED]] (word 49, offset 392): cumulative steps charged since [[fuel_set]]
+/// - [[TLS_FUEL_ACTIVE]] (word 50, offset 400): `0` inactive, `1` active
+/// - [[TLS_FUEL_JMP]] (word 51, offset 408): native `setjmp` recovery buffer pointer for
 ///   [[fuel_try]] (`0` outside `run_metered` and on WebAssembly)
 ///
 /// On native targets `@__blood_rt_tls` is OS thread-local storage (isolated per thread, safe with

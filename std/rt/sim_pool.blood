@@ -104,7 +104,7 @@ pub fn sim_pool_in_scope() -> bool {
 pub fn sim_pool_set_threads(count: u64) {
     if std.os.target() is .Wasm { return }
     let clamped = if count > SIM_POOL_MAX_THREADS { SIM_POOL_MAX_THREADS } else { count }
-    std.rt.atomic_store_at<u64>(root_at(ROOT_SIM_POOL_THREADS), clamped, .Relaxed)
+    std.rt.atomic_store_at<u32>(root_at(ROOT_SIM_POOL_THREADS), clamped.to_u32(), .Relaxed)
 }
 
 /// Returns the scoped thread-count override currently active on this thread (`0` if unset).
@@ -132,7 +132,7 @@ pub fn sim_pool_configured_threads() -> u64 {
     if scoped != 0u64 {
         return if scoped > SIM_POOL_MAX_THREADS { SIM_POOL_MAX_THREADS } else { scoped }
     }
-    let global_ov = std.rt.atomic_load_at<u64>(root_at(ROOT_SIM_POOL_THREADS), .Relaxed)
+    let global_ov = std.rt.atomic_load_at<u32>(root_at(ROOT_SIM_POOL_THREADS), .Relaxed).to_u64()
     if global_ov != 0u64 {
         return if global_ov > SIM_POOL_MAX_THREADS { SIM_POOL_MAX_THREADS } else { global_ov }
     }

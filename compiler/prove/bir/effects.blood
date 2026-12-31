@@ -974,8 +974,9 @@ priv fn CaptureFlow.run(
 /// one up later ([[vb_req_sealed_env]]), so keeping them clear is sound while no other place
 /// brings the two together (no relay through a carrier, non-local store, indirect write,
 /// `@interior_mut` slot or register, raw-alias hazard, or closure slice alias).
-/// Requires a structural CFG with CSR tables: only `build_bir_cfg_structural_cbs` seeds
-/// `@interior_mut` slot and register flags and validates operand bounds up front.
+/// Requires a structural CFG with CSR tables: `build_bir_cfg_structural_cbs` (and
+/// `build_bir_cfg_for_infer` from its captured `InferHints`) seed `@interior_mut` slot and
+/// register flags and validate operand bounds up front.
 priv fn CaptureFlow.solve_param_seed(
     types: Vec<compiler.BirTypeNode>,
     f: compiler.BirFunction,
