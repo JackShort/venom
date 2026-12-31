@@ -508,16 +508,22 @@ priv fn win_direct_release(knobs: LinkKnobs) -> Option<Vec<str>> {
     link_win_lld_argv(rel, LinkInputs {}, "r.rsp", "r.tmp", sys_dirs)
 }
 
-/// Thin or full LTO and either PGO mode are `clang.exe` driver switches (the LTO backend, the
-/// profile runtime), so the direct `lld-link` recipe refuses them and the link falls back to the
-/// driver. The knobs ride the plan, so an inherited `BLOOD_LTO` or `BLOOD_PGO_*` never turns a
-/// plain plan's direct link off, and `BLOOD_EMIT_RELOCS` never reaches a COFF link.
-test "direct lld-link falls back to clang.exe under thin or full LTO and any PGO mode" {
+/// Thin and full LTO translate directly into `lld-link.exe` (dropping driver-only `-flto=*` while
+/// forwarding `/opt:lldlto=`, `/lldltocache:`, `/lldltocachepolicy:`, `/opt:lldltojobs=`, and
+/// `/mllvm:` flags). PGO remains a `clang.exe` driver switch (profile runtime), so the direct
+/// recipe refuses PGO and falls back to the driver.
+test "direct lld-link translates thin and full LTO directly and falls back to clang.exe under PGO" {
     let Option.Some(plain) = win_direct_release(LinkKnobs {}) else { assert false; return }
     assert plain.contains("/OPT:REF") && plain.contains("/OPT:SAFEICF")
-    for a in plain { assert !a.contains("lldltocache") && !a.contains("emit-relocs") }
-    assert win_direct_release(LinkKnobs { lto: LtoMode.Thin }) is Option.None
-    assert win_direct_release(LinkKnobs { lto: LtoMode.Full }) is Option.None
+    for a in plain { assert !a.contains("lldltocache") && !a.contains("emit-relocs") && !a.contains("lldlto=") }
+    let Option.Some(thin) = win_direct_release(LinkKnobs { lto: LtoMode.Thin, thinlto_jobs: Option.Some(8u64) }) else { assert false; return }
+    assert thin.contains("/opt:lldlto=3")
+    assert thin.contains("/lldltocache:objs\\thinlto\\abc")
+    assert thin.contains("/opt:lldltojobs=8")
+    for a in thin { assert !a.starts_with("-flto") }
+    let Option.Some(full) = win_direct_release(LinkKnobs { lto: LtoMode.Full }) else { assert false; return }
+    assert full.contains("/opt:lldlto=3")
+    for a in full { assert !a.contains("lldltocache") && !a.starts_with("-flto") }
     assert win_direct_release(LinkKnobs { pgo: PgoMode.Generate { dir: "" } }) is Option.None
     assert win_direct_release(LinkKnobs { pgo: PgoMode.Use { profdata: "C:\\p\\m.profdata" } }) is Option.None
     let Option.Some(relocs) = win_direct_release(LinkKnobs { emit_relocs: true }) else { assert false; return }

@@ -672,7 +672,10 @@ priv fn translate_win_clang_argv_to_lld(clang_argv: Vec<str>, own_rsp: str, targ
             i = i + 1u64
             continue
         }
-        if a == "-fms-runtime-lib=dll" || a == "-fuse-ld=lld" {
+        if a == "-fms-runtime-lib=dll" || a == "-fuse-ld=lld" || a == "-flto=thin" || a == "-flto=full" {
+            // `lld-link.exe` detects LLVM bitcode inputs natively and receives all LTO backend
+            // flags (`/opt:lldlto=`, `/lldltocache:`, `/lldltocachepolicy:`, `/opt:lldltojobs=`,
+            // `/mllvm:-mcpu=`, `/mllvm:-mattr=`) via `-Xlinker` / `-Wl,` below.
             i = i + 1u64
             continue
         }
