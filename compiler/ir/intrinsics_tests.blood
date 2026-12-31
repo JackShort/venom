@@ -341,16 +341,16 @@ test "exhaustive 193-row parity between ROWS and fast metadata / row_at lookups"
         assert !simd_bitcast_shape_ok(sb, sw, db, dw)
     }
     let sq = row_at(.SimdSqrt)
-    assert sq.id == .SimdSqrt && sq.id.index() == 186 && sq.total && sq.deterministic && sq.caps == 0 && sq.args.len() == 1 && sq.ret is .Simd
+    assert sq.id == .SimdSqrt && sq.id.index() == 187 && sq.total && sq.deterministic && sq.caps == 0 && sq.args.len() == 1 && sq.ret is .Simd
     assert id_of("simd_sqrt") is .Some(.SimdSqrt)
     let ab = row_at(.SimdAbs)
-    assert ab.id == .SimdAbs && ab.id.index() == 187 && ab.total && ab.deterministic && ab.caps == 0 && ab.args.len() == 1 && ab.ret is .Simd
+    assert ab.id == .SimdAbs && ab.id.index() == 188 && ab.total && ab.deterministic && ab.caps == 0 && ab.args.len() == 1 && ab.ret is .Simd
     assert id_of("simd_abs") is .Some(.SimdAbs)
     for (id, nm, idx, bits) in [
-        (IntrinsicId.F32Round, "f32_round", 188u64, 32u64),
-        (IntrinsicId.F64Round, "f64_round", 189u64, 64u64),
-        (IntrinsicId.F32RoundEven, "f32_round_even", 190u64, 32u64),
-        (IntrinsicId.F64RoundEven, "f64_round_even", 191u64, 64u64),
+        (IntrinsicId.F32Round, "f32_round", 189u64, 32u64),
+        (IntrinsicId.F64Round, "f64_round", 190u64, 64u64),
+        (IntrinsicId.F32RoundEven, "f32_round_even", 191u64, 32u64),
+        (IntrinsicId.F64RoundEven, "f64_round_even", 192u64, 64u64),
     ] {
         let r = row_at(id)
         assert r.id == id && r.id.index() == idx && r.total && r.deterministic && r.caps == 0u32 && r.args.len() == 1
