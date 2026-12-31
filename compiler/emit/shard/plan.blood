@@ -45,6 +45,13 @@ pub const EMIT_FN_RELEASE_SINGLE_MAX_WOPS: u64 = 6000
 /// (`0..k` primaries, `k..2k` second pieces, `2k..4k` third and fourth pieces), and `k = 128` clamps
 /// to `EMIT_FN_BUCKET_ID_LIMIT = 256` (`2 * k`, `u8` ids `0..=255`).
 pub const EMIT_FN_SPLIT_ID_FACTOR: u32 = 4
+/// Primary `FnShard` and per-key cut-piece cap for Release units at `-O0` or `-O1` without LTO
+/// ([[emit_fn_is_fine]]). Such a build is a local edit loop, and one edit waits for its whole shard
+/// on one core. On a 170k-function program this cap took that wait from 2.2 s to 0.5 s for 3% more
+/// cold compile time; `512` cost 5% and saved under 0.1 s more per edit.
+pub const EMIT_FN_FINE_SHARD_COUNT: u32 = 256
+/// Exclusive `Body` index bound of one fine Release group, inside the 12-bit `Body` index range.
+pub const EMIT_FN_FINE_BUCKET_ID_LIMIT: u32 = 512
 /// Exclusive `u8` index bound (`0..=255`) for Test, Release splits, `StdMono`, and `StdArchive`.
 pub const EMIT_FN_BUCKET_ID_LIMIT: u32 = 256
 /// Fixed primary `ShardClass.StdArchive` bucket count for monomorphic `std` units
@@ -206,6 +213,8 @@ priv fn emit_fn_shards_partition_group(
     bucket_base: u8,
     opt_override: Option<blood.drive_core.OptLevel>,
     lazy_deps: LazyUnitDeps,
+    body_base: u32 = 0u32,
+    fine: bool = false,
 ) -> (Vec<CachedFnRow>, Vec<ShardSpec>) {
     let per = emit_units_per_shard(purpose)
     let use_rel = purpose is blood.drive_core.EmitPurpose.Release && hints is Option.Some
@@ -345,8 +354,8 @@ priv fn emit_fn_shards_partition_group(
             )
         }
     }
-    let k_raw: u32 = if n_body == 0u64 { 0u32 } else if use_rel { emit_release_shard_count(n_body, body_wops) } else { emit_fn_shard_count(n_body, purpose) }
-    let k: u32 = match max_buckets { .Some(mb) if k_raw > mb => mb, _ => k_raw }
+    let k_raw: u32 = if n_body == 0u64 { 0u32 } else if use_rel { emit_release_shard_count(n_body, body_wops, if fine { EMIT_FN_FINE_SHARD_COUNT } else { EMIT_FN_SHARD_COUNT }) } else { emit_fn_shard_count(n_body, purpose) }
+    let k: u32 = match max_buckets { .Some(mb) if !fine && k_raw > mb => mb, _ => k_raw }
     let hub_scale: u32 = EMIT_FN_HUB_SHARD_COUNT / EMIT_FN_BUCKET_ID_LIMIT
     let hub_cap: u32 = match max_buckets {
         .Some(mb) => { let raw = mb * hub_scale; if EMIT_FN_HUB_SHARD_COUNT > raw { raw } else { EMIT_FN_HUB_SHARD_COUNT } }
@@ -394,8 +403,8 @@ priv fn emit_fn_shards_partition_group(
     let pieces_by_key: Vec<u32> = Vec.filled(nck, 1u32); let prim_by_key: Vec<u32> = Vec.filled(nck, 0u32)
     let cold_prim_by_key: Vec<u32> = if k_cold > 0u32 { Vec.filled(nk, 0u32) } else { [] }
     let std_prim_by_key: Vec<u32> = if !use_lto_classes && has_std { Vec.filled(nk, 0u32) } else { [] }; let any_split = false
-    let piece_cap_raw = emit_fn_shard_cap(purpose)
-    let piece_cap = match max_buckets { .Some(mb) if piece_cap_raw > mb => mb, _ => piece_cap_raw }
+    let piece_cap_raw = if fine { EMIT_FN_FINE_SHARD_COUNT } else { emit_fn_shard_cap(purpose) }
+    let piece_cap = match max_buckets { .Some(mb) if !fine && piece_cap_raw > mb => mb, _ => piece_cap_raw }
     if k > 1u32 || has_std || use_lto_classes {
         for ck in 0..nck {
             if per_key[ck] == 0u64 { continue }
@@ -486,19 +495,21 @@ priv fn emit_fn_shards_partition_group(
     // Release partitioning stays unchanged; ThinLTO Release allows `0..256`.
     let body_cap_raw = if !use_rel {
         emit_fn_shard_cap(purpose)
+    } else if fine {
+        EMIT_FN_FINE_BUCKET_ID_LIMIT
     } else if !use_lto_classes && has_std {
         EMIT_FN_BUCKET_ID_LIMIT - EMIT_FN_STD_SHARD_COUNT
     } else {
         EMIT_FN_BUCKET_ID_LIMIT
     }
-    let body_cap = match max_buckets { .Some(mb) if body_cap_raw > mb => mb, _ => body_cap_raw }
+    let body_cap = match max_buckets { .Some(mb) if !fine && body_cap_raw > mb => mb, _ => body_cap_raw }
     let local_max_b: u32 = if n_body == 0u64 {
         0u32
     } else {
-        let raw = emit_fn_bucket_ids(k, use_rel)
+        let raw = emit_fn_bucket_ids(k, use_rel, if fine { EMIT_FN_FINE_BUCKET_ID_LIMIT } else { EMIT_FN_BUCKET_ID_LIMIT })
         if raw > body_cap { body_cap } else { raw }
     }
-    let slots: Vec<Vec<u8>> = if n_body == 0u64 || !use_rel {
+    let slots: Vec<Vec<u16>> = if n_body == 0u64 || !use_rel {
         []
     } else {
         emit_fn_split_slots_in(k, bucket_w, bucket_wo, true, local_max_b)
@@ -550,10 +561,10 @@ priv fn emit_fn_shards_partition_group(
                         let key = "split:${pb}/${units[split_rep[i]].fname}"
                         choices[compiler.shard_index(key, choices.len().to_u32()).to_u64()]
                     }
-                    chosen.to_u16()
+                    chosen
                 }
                 let sl = idx.to_u64()
-                buckets.push(emit_body_bucket((base_u32 + idx.to_u32()).to_u16()))
+                buckets.push(emit_body_bucket((body_base + idx.to_u32()).to_u16()))
                 unit_slot.push(sl.to_u32())
                 counts[sl] += 1u64
             }
@@ -567,7 +578,7 @@ priv fn emit_fn_shards_partition_group(
         if counts[bi] > 0u64 {
             slot_of[bi] = ne_ids.len().to_u32()
             let bid = if bi < hub_off {
-                emit_body_bucket((base_u32 + bi.to_u32()).to_u16())
+                emit_body_bucket((body_base + bi.to_u32()).to_u16())
             } else if bi < mono_off {
                 emit_hub_bucket((hub_base_u32 + (bi - hub_off).to_u32()).to_u16())
             } else if bi < std_off {
@@ -654,7 +665,7 @@ priv fn emit_fn_shards_from_units_prepared(
     }
     let srt = dep.shared_rt
     if pkg_opt.len() == 0u64 || units.len == 0u64 {
-        let (all_rows, fn_shards) = emit_fn_shards_partition_group(dep, units, stamps.view_of(), insts, purpose, hints, workers, keep_rows, lto_classes, Option<u32>.None, 0u8, Option.None, lazy_deps)
+        let (all_rows, fn_shards) = emit_fn_shards_partition_group(dep, units, stamps.view_of(), insts, purpose, hints, workers, keep_rows, lto_classes, Option<u32>.None, 0u8, Option.None, lazy_deps, 0u32, emit_fn_is_fine(purpose, lto_classes, Option.None, global_opt))
         return (srt, all_rows, fn_shards, dep, save_stamps)
     }
     let slot_opts: [Option<blood.drive_core.OptLevel>; 7] = [
@@ -689,13 +700,16 @@ priv fn emit_fn_shards_from_units_prepared(
     }
     if active_slots.len() <= 1u64 {
         let single_ov: Option<blood.drive_core.OptLevel> = if active_slots.len() == 1u64 { slot_opts[active_slots[0]] } else { Option<blood.drive_core.OptLevel>.None }
-        let (all_rows, fn_shards) = emit_fn_shards_partition_group(dep, units, stamps.view_of(), insts, purpose, hints, workers, keep_rows, lto_classes, Option<u32>.None, 0u8, single_ov, lazy_deps)
+        let (all_rows, fn_shards) = emit_fn_shards_partition_group(dep, units, stamps.view_of(), insts, purpose, hints, workers, keep_rows, lto_classes, Option<u32>.None, 0u8, single_ov, lazy_deps, 0u32, emit_fn_is_fine(purpose, lto_classes, single_ov, global_opt))
         return (srt, all_rows, fn_shards, dep, save_stamps)
     }
     let stride: u32 = EMIT_FN_BUCKET_ID_LIMIT / active_slots.len().to_u32()
     let fn_shards: Vec<ShardSpec> = []
     let row_slots: Vec<Option<CachedFnRow>> = if keep_rows { Vec.filled(units.len, Option.None) } else { [] }
     let has_lazy_deps = lazy_deps.orig_idx.len() == units.len
+    // `Body` ids are 12 bits wide, so a fine group takes a longer run of them. Without a fine
+    // group every base is `gi * stride`, as for the `u8` classes.
+    let body_base: u32 = 0u32
     for gi in 0..active_slots.len() {
         let sl = active_slots[gi]
         let idxs = slot_idxs[sl]
@@ -717,7 +731,9 @@ priv fn emit_fn_shards_from_units_prepared(
             }
         } else { LazyUnitDeps {} }
         let base_idx: u8 = (gi.to_u32() * stride).to_u8()
-        let (g_rows, g_shards) = emit_fn_shards_partition_group(dep, g_units.view_of(), g_stamps.view_of(), insts, purpose, hints, workers, keep_rows, lto_classes, Option.Some(stride), base_idx, slot_opts[sl], g_lazy)
+        let fine = emit_fn_is_fine(purpose, lto_classes, slot_opts[sl], global_opt)
+        let (g_rows, g_shards) = emit_fn_shards_partition_group(dep, g_units.view_of(), g_stamps.view_of(), insts, purpose, hints, workers, keep_rows, lto_classes, Option.Some(stride), base_idx, slot_opts[sl], g_lazy, body_base, fine)
+        body_base += if fine { EMIT_FN_FINE_BUCKET_ID_LIMIT } else { stride }
         for sh in move g_shards { fn_shards.push(move sh) }
         if keep_rows {
             let ri: u64 = 0u64

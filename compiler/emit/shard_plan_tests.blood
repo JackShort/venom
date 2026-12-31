@@ -20,7 +20,7 @@ priv fn emit_fn_bucket_key_for(label: Option<str>, inst: Option<blood.Hash>, fal
 }
 
 /// Test-only wrapper around [[emit_fn_split_slots_in]] using the default `emit_fn_bucket_ids` cap.
-priv fn emit_fn_split_slots(count: u32, bucket_bytes: Vec<u64>, bucket_weighted_ops: Vec<u64>, split: bool) -> Vec<Vec<u8>> {
+priv fn emit_fn_split_slots(count: u32, bucket_bytes: Vec<u64>, bucket_weighted_ops: Vec<u64>, split: bool) -> Vec<Vec<u16>> {
     emit_fn_split_slots_in(count, bucket_bytes, bucket_weighted_ops, split, emit_fn_bucket_ids(count, split))
 }
 
@@ -868,18 +868,18 @@ test "split slots keep each bucket's primary and allocate distinct unused bucket
     let slots = emit_fn_split_slots(k, bw, wo, true)
     assert slots[0].len() == 0u64 && slots[1].len() == 4u64 && slots[5].len() == EMIT_FN_SPLIT_MAX_PARTS
     assert slots[1][0] == 1u8 && slots[5][0] == 5u8
-    let seen = Set.new<u8>()
+    let seen = Set.new<u16>()
     for ids in slots { for id in ids { assert seen.insert(id) } }
     // Pure inputs, pure answer: the same weight plan names the same ids.
     let again = emit_fn_split_slots(k, bw, wo, true)
     for pb: u32 in 0..k { assert again[pb].len() == slots[pb].len(); for j in 0..slots[pb].len() { assert again[pb][j] == slots[pb][j] } }
     // No split (Test/Dev, or a single-shard Release) leaves every unit in its primary bucket.
     let plain = emit_fn_split_slots(k, bw, wo, false)
-    for pb: u32 in 0..k { assert plain[pb].len() == 1u64 && plain[pb][0] == pb.to_u8() }
+    for pb: u32 in 0..k { assert plain[pb].len() == 1u64 && plain[pb][0] == pb.to_u16() }
 }
 
 /// What a bucket got: the pieces it plans, capped at what it needs.
-priv fn split_granted(ids: [u8], need: u32) -> u32 {
+priv fn split_granted(ids: [u16], need: u32) -> u32 {
     if ids.len < need.to_u64() { ids.len.to_u32() } else { need }
 }
 
@@ -906,7 +906,7 @@ test "split slots serve the heaviest buckets first and never crumb-split a bucke
     }
     let slots = emit_fn_split_slots(k, bw, wo, true)
     let need: Vec<u32> = [emit_fn_split_parts(bw[pb.to_u64()], wo[pb.to_u64()]) for pb: u32 in 0..k]
-    let seen = Set.new<u8>()
+    let seen = Set.new<u16>()
     for pb: u32 in 0..k {
         let ids = slots[pb.to_u64()]
         if bw[pb.to_u64()] == 0u64 {
@@ -914,9 +914,9 @@ test "split slots serve the heaviest buckets first and never crumb-split a bucke
             assert ids.len() == 0u64
         } else if need[pb.to_u64()] == 1u32 {
             // Under one piece's caps: exactly its primary, never an overflow id.
-            assert ids.len() == 1u64 && ids[0] == pb.to_u8()
+            assert ids.len() == 1u64 && ids[0] == pb.to_u16()
         } else {
-            assert ids.len() >= 2u64 && ids[0] == pb.to_u8() && ids.len() <= need[pb.to_u64()].to_u64()
+            assert ids.len() >= 2u64 && ids[0] == pb.to_u16() && ids.len() <= need[pb.to_u64()].to_u64()
         }
         for id in ids { assert seen.insert(id) }
     }
@@ -981,7 +981,7 @@ test "a bucket that grows without needing another piece moves no bucket's split 
     }
     // Every two-piece bucket's second id is its own partner, `pb + k`.
     for pb: u32 in 0..k {
-        if before[pb.to_u64()].len() >= 2u64 { assert before[pb.to_u64()][1] == (pb + k).to_u8() }
+        if before[pb.to_u64()].len() >= 2u64 { assert before[pb.to_u64()][1] == (pb + k).to_u16() }
     }
 }
 
@@ -1002,7 +1002,7 @@ test "four-piece buckets keep every id when one bucket becomes the heaviest" {
     for pb: u32 in 0..k {
         let ids = before[pb.to_u64()]
         assert ids.len() == 4u64
-        for tier: u32 in 0u32..4u32 { assert ids[tier.to_u64()] == (pb + tier * k).to_u8() }
+        for tier: u32 in 0u32..4u32 { assert ids[tier.to_u64()] == (pb + tier * k).to_u16() }
         assert after[pb.to_u64()].len() == ids.len()
         for j in 0..ids.len() { assert after[pb.to_u64()][j] == ids[j] }
     }
@@ -1023,7 +1023,7 @@ test "eight-piece buckets keep every probed id when the weight order changes" {
     let order_after = emit_fn_split_order(k, bw, grown)
     assert order_before[0] == 5u32 && order_after[0] == 0u32
     let after = emit_fn_split_slots(k, bw, grown, true)
-    let seen = Set.new<u8>()
+    let seen = Set.new<u16>()
     for pb: u32 in 0..k {
         let ids = before[pb.to_u64()]
         let want: u64 = if pb < 6u32 { 8u64 } else { 1u64 }
@@ -1092,7 +1092,7 @@ test "a heavy release bucket splits past the 2k partner ids while hot and cold i
     for pb: u32 in 0..k {
         let ids = slots[pb.to_u64()]
         // Every bucket keeps its primary and its fixed partner.
-        assert ids.len() >= 2u64 && ids[0] == pb.to_u8() && ids[1] == (pb + k).to_u8()
+        assert ids.len() >= 2u64 && ids[0] == pb.to_u16() && ids[1] == (pb + k).to_u16()
         if pb.to_u64() != 0u64 && pb.to_u64() != cold_pb { assert ids.len() == 2u64 }
     }
     // Third and later pieces all land past the partners, inside the `u8` id space.
@@ -1100,8 +1100,8 @@ test "a heavy release bucket splits past the 2k partner ids while hot and cold i
     for j in 0..slots[0].len() { if slots[0][j].to_u32() >= k * 2u32 { past = past + 1u64 } }
     assert past == EMIT_FN_SPLIT_MAX_PARTS.to_u64() - 2u64
     // Each id holds one primary's rows, so hot and cold pieces never share an `FnShard`.
-    let hot_ids = Set.new<u8>()
-    let cold_ids = Set.new<u8>()
+    let hot_ids = Set.new<u16>()
+    let cold_ids = Set.new<u16>()
     for pb: u32 in 0..k {
         let ids = slots[pb.to_u64()]
         for j in 0..ids.len() {
@@ -1109,7 +1109,7 @@ test "a heavy release bucket splits past the 2k partner ids while hot and cold i
             if pb < k_hot { assert hot_ids.insert(ids[j]) } else { assert cold_ids.insert(ids[j]) }
         }
     }
-    for b: u32 in 0..max_b { assert !(hot_ids.contains(b.to_u8()) && cold_ids.contains(b.to_u8())) }
+    for b: u32 in 0..max_b { assert !(hot_ids.contains(b.to_u16()) && cold_ids.contains(b.to_u16())) }
     assert hot_ids.len() + cold_ids.len() == k.to_u64() * 2u64 + 14u64 + 6u64
     // Pure inputs, pure answer.
     let again = emit_fn_split_slots(k, bw, wo, true)
@@ -1122,13 +1122,13 @@ test "a heavy release bucket splits past the 2k partner ids while hot and cold i
     let full_bw: Vec<u64> = Vec.filled(full_k.to_u64(), EMIT_FN_SHARD_MAX_BYTES + 1u64)
     let full_wo: Vec<u64> = Vec.filled(full_k.to_u64(), 0u64)
     let full_slots = emit_fn_split_slots(full_k, full_bw, full_wo, true)
-    let full_seen = Set.new<u8>()
+    let full_seen = Set.new<u16>()
     for pb: u32 in 0..full_k {
         let ids = full_slots[pb.to_u64()]
-        assert ids.len() == 2u64 && ids[0] == pb.to_u8() && ids[1] == (pb + full_k).to_u8()
+        assert ids.len() == 2u64 && ids[0] == pb.to_u16() && ids[1] == (pb + full_k).to_u16()
         for id in ids { assert id.to_u32() < 256u32 && full_seen.insert(id) }
     }
-    assert full_seen.len() == 256u64 && full_seen.contains(255u8)
+    assert full_seen.len() == 256u64 && full_seen.contains(255u16)
 }
 
 /// End to end over the planner: 400 Release units (28,000 weighted ops total, `k = 8`, 28 KB
@@ -4388,6 +4388,54 @@ test "LTO shard classes colocate same-key Body sole-caller helpers when a large 
     assert shards.len() > 1u64
     assert rows[0].bucket.class == ShardClass.Body && rows[1].bucket.class == ShardClass.Body
     assert rows[0].bucket == rows[1].bucket
+}
+
+/// A local `--opt 1` build with an `-O3` package: the `-O1` group cuts past the 256 ids that both
+/// groups share otherwise, and the `-O3` group keeps the partition it has beside an `-O2` group.
+test "local -O1 units take the fine Body range and leave the -O3 group's partition alone" {
+    let base = efc_sample_table(blood.drive_core.host_target_triple(), false)?
+    let n: u64 = 4000u64
+    let units: Vec<DirectFnUnit> = []
+    let labels: Vec<(blood.link.UnitId, str)> = []
+    let wops = Map.new<blood.link.UnitId, u64>()
+    for i in 0..n {
+        let name = if i % 5u64 == 0u64 { "world.ns${i % 60u64}.f${i}" } else { "game.ns${i % 300u64}.f${i}" }
+        let id = blood.link.unit_id_name(compiler.public_symbol(name))
+        units.push(DirectFnUnit { id, ..ed_dummy_fn_unit("fn_fine_${i}", 64u64 + (i % 7u64) * 32u64) })
+        labels.push((id, name)); wops.insert(id, 200u64 + (i * 37u64) % 900u64)
+    }
+    let pkg_opt: Vec<blood.drive_core.PkgOptOverride> = [blood.drive_core.PkgOptOverride { pkg: "world", opt: .O3 }]
+    let plan = |level: blood.drive_core.OptLevel, over: Vec<blood.drive_core.PkgOptOverride>| -> (Vec<CachedFnRow>, Vec<ShardSpec>) {
+        let hints = ReleaseShardHints { wops: wops.clone(), calls: Map.new() }
+        let (_, rows, shards, _, _) = emit_fn_shards_from_units_core(
+            EmitFrozenTable { labels: labels.clone(), ..base.clone() }, emit_label_map_from_pairs(labels.view_of()), units.view_of(), Map.new(),
+            .Release, Option.Some(hints), 2u64, true, Option.None, false, false, .Drop, [], over, Option.Some(level),
+        )
+        (rows, shards)
+    }
+    let (fine, fine_shards) = plan(.O1, pkg_opt)
+    let (coarse, coarse_shards) = plan(.O2, pkg_opt)
+    let seen = Set.new<ShardBucket>()
+    for sh in fine_shards {
+        let ShardKind.FnShard { bucket } = sh.kind else { continue }
+        assert seen.insert(bucket)
+    }
+    assert coarse_shards.len() <= EMIT_FN_BUCKET_ID_LIMIT.to_u64() && fine_shards.len() > EMIT_FN_BUCKET_ID_LIMIT.to_u64()
+    let limit = EMIT_FN_FINE_BUCKET_ID_LIMIT.to_u16()
+    for i in 0..n {
+        let (f, c) = (fine[i].bucket.index, coarse[i].bucket.index)
+        if i % 5u64 == 0u64 { assert f >= limit && f - limit == c - 128u16 } else { assert f < limit && c < 128u16 }
+    }
+    // One level for the whole program takes the same fine range from id 0.
+    let (alone, alone_shards) = plan(.O1, [])
+    assert alone_shards.len() > EMIT_FN_BUCKET_ID_LIMIT.to_u64()
+    for row in alone { assert row.bucket.index < limit }
+    // Dev and Test plan by unit count, and ThinLTO and the higher levels keep larger modules.
+    assert emit_fn_is_fine(.Release, false, Option.Some(.O0), Option.Some(.O3))
+    assert !emit_fn_is_fine(.Release, false, Option.Some(.O3), Option.Some(.O1))
+    assert !emit_fn_is_fine(.Release, false, Option.None, Option.None)
+    assert !emit_fn_is_fine(.Release, true, Option.None, Option.Some(.O1))
+    assert !emit_fn_is_fine(.Dev, false, Option.None, Option.Some(.O0))
 }
 
 test "B7 --pkg-opt partitions overridden packages into disjoint shards with opt_override and unit cc/level" {

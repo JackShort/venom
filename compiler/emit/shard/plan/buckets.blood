@@ -12,6 +12,19 @@ priv fn emit_fn_shard_cap(purpose: blood.drive_core.EmitPurpose) -> u32 {
     }
 }
 
+/// Whether Release units take the fine partition: `-O0` and `-O1` without LTO, the levels of a local
+/// edit loop. `own` is the group's `--pkg-opt` level and `global` the build's `--opt`. A higher level
+/// keeps larger modules, as its code runs faster when caller and callee share one.
+priv fn emit_fn_is_fine(
+    purpose: blood.drive_core.EmitPurpose,
+    lto_classes: bool,
+    own: Option<blood.drive_core.OptLevel>,
+    global: Option<blood.drive_core.OptLevel>,
+) -> bool {
+    let level = own ?? (global ?? return false)
+    purpose is .Release && !lto_classes && level is .O0 | .O1
+}
+
 /// `FnShard` count for `n` units. Test and Release emit one module up to `purpose`'s
 /// single-shard max, then start at 4; Dev always starts at 32 (even for one unit). From that
 /// floor `k` doubles while `n > k * emit_units_per_shard(purpose)`, capped at
@@ -42,12 +55,12 @@ priv fn emit_fn_shard_count(n: u64, purpose: blood.drive_core.EmitPurpose) -> u3
 /// from the next, so only an edit that lands a program within one function's weight of a
 /// `k * 4,000` line flips it, and every program past `64 * 4,000` weighted ops (the self-build is
 /// several times that) sits on the `128` cap, where no edit can move `k` at all.
-priv fn emit_release_shard_count(n: u64, total_wops: u64) -> u32 {
+priv fn emit_release_shard_count(n: u64, total_wops: u64, cap: u32 = EMIT_FN_SHARD_COUNT) -> u32 {
     if n <= EMIT_FN_RELEASE_SINGLE_MAX_UNITS && total_wops <= EMIT_FN_RELEASE_SINGLE_MAX_WOPS {
         return 1u32
     }
     let k: u32 = 8u32
-    while k < EMIT_FN_SHARD_COUNT && total_wops > k.to_u64() * EMIT_FN_RELEASE_WOPS_PER_SHARD { k = k * 2u32 }
+    while k < cap && total_wops > k.to_u64() * EMIT_FN_RELEASE_WOPS_PER_SHARD { k = k * 2u32 }
     k
 }
 
@@ -758,17 +771,17 @@ priv fn emit_fn_split_parts(bytes: u64, wops: u64) -> u32 {
 ///
 /// Tiers stay fair, heaviest bucket first inside a tier: every bucket over a cap takes its next
 /// piece before any bucket takes the one after, and a bucket that fits one piece never takes an
-/// id. Weight only picks who is granted a contested tier when the u8 id space runs dry, and
+/// id. Weight only picks who is granted a contested tier when the id space runs dry, and
 /// whether a bucket splits depends on its weight alone, so one edited unit still lands in the
 /// same piece and the same receipt on every host. Only Release splits.
-priv fn emit_fn_split_slots_in(k: u32, bucket_w: Vec<u64>, bucket_wo: Vec<u64>, split: bool, max_b: u32) -> Vec<Vec<u8>> {
-    let slots: Vec<Vec<u8>> = Vec.with_capacity(k.to_u64())
+priv fn emit_fn_split_slots_in(k: u32, bucket_w: Vec<u64>, bucket_wo: Vec<u64>, split: bool, max_b: u32) -> Vec<Vec<u16>> {
+    let slots: Vec<Vec<u16>> = Vec.with_capacity(k.to_u64())
     let used: std.BitSet = if split { std.BitSet.with_capacity(max_b.to_u64()) } else { std.BitSet.new() }
     if split { for pb: u32 in 0..k { if bucket_w[pb.to_u64()] > 0u64 { let _ = used.set(pb.to_u64()) } } }
-    let extra: Vec<Vec<u8>> = Vec.with_capacity(k.to_u64())
+    let extra: Vec<Vec<u16>> = Vec.with_capacity(k.to_u64())
     let need: Vec<u32> = Vec.with_capacity(k.to_u64())
     for pb: u32 in 0..k {
-        extra.push(Vec.new<u8>())
+        extra.push(Vec.new<u16>())
         need.push(if split && bucket_w[pb.to_u64()] > 0u64 { emit_fn_split_parts(bucket_w[pb.to_u64()], bucket_wo[pb.to_u64()]) } else { 1u32 })
     }
     // Fixed tiers: piece `tier` of `pb` is `pb + tier * k` while the whole `tier * k..(tier + 1) * k`
@@ -780,7 +793,7 @@ priv fn emit_fn_split_slots_in(k: u32, bucket_w: Vec<u64>, bucket_wo: Vec<u64>, 
             if need[pb.to_u64()] <= tier { continue }
             let partner = pb.to_u64() + tier.to_u64() * k.to_u64()
             let _ = used.set(partner)
-            extra[pb.to_u64()].push(partner.to_u8())
+            extra[pb.to_u64()].push(partner.to_u16())
         }
     }
     let free: u64 = max_b.to_u64() - used.count_ones()
@@ -806,13 +819,13 @@ priv fn emit_fn_split_slots_in(k: u32, bucket_w: Vec<u64>, bucket_wo: Vec<u64>, 
             let at = emit_fn_split_probe(pb, tier, used, max_b)
             let _ = used.set(at)
             free = free - 1u64
-            extra[pb.to_u64()].push(at.to_u8())
+            extra[pb.to_u64()].push(at.to_u16())
         }
     }
     for pb: u32 in 0..k {
         // An empty bucket keeps no id once splitting: its primary is free for another bucket's
         // piece, and a row list nobody reads must never double-book it.
-        let ids: Vec<u8> = if split && bucket_w[pb.to_u64()] == 0u64 { [] } else { [pb.to_u8()] }
+        let ids: Vec<u16> = if split && bucket_w[pb.to_u64()] == 0u64 { [] } else { [pb.to_u16()] }
         for id in extra[pb.to_u64()] { ids.push(id) }
         slots.push(ids)
     }
@@ -821,12 +834,12 @@ priv fn emit_fn_split_slots_in(k: u32, bucket_w: Vec<u64>, bucket_wo: Vec<u64>, 
 
 /// Bucket ids a plan of `k` primaries names. A single shard names one, and a plan that never
 /// splits (Test, Dev, hint-less Release) keeps every unit in its primary `0..k`. A splitting
-/// Release plan names `k * EMIT_FN_SPLIT_ID_FACTOR` ids, at most the `u8` id space. The count
+/// Release plan names `k * EMIT_FN_SPLIT_ID_FACTOR` ids, at most `limit` (the `u8` id space unless fine). The count
 /// follows `k` alone, so no weight change resizes the id space a split probe hashes into.
-priv fn emit_fn_bucket_ids(k: u32, split: bool) -> u32 {
+priv fn emit_fn_bucket_ids(k: u32, split: bool, limit: u32 = EMIT_FN_BUCKET_ID_LIMIT) -> u32 {
     if k == 1u32 || !split { return k }
     let want = k * EMIT_FN_SPLIT_ID_FACTOR
-    if want > EMIT_FN_BUCKET_ID_LIMIT { EMIT_FN_BUCKET_ID_LIMIT } else { want }
+    if want > limit { limit } else { want }
 }
 
 /// The first free id at or after bucket `pb`'s hashed start for its `tier`-th extra piece,
