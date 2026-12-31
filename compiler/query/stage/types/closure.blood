@@ -698,6 +698,13 @@ priv struct QtClosure {
     priv locals_let: Map<str, u64> = Map.new()
     priv open_let: Set<u64> = Set.new<u64>()
     priv scoped_locals: QtScopedLocals = QtScopedLocals {}
+    /// 3-bit mask of candidate 2/3/4-component swizzle spellings seen in the body's AST
+    /// (bits 0..2 for lengths 2..4); 0 when the body has no swizzle-shaped field access.
+    priv swizzle_lens: u8 = 0u8
+    /// True once `qt_sweep` observes a swizzleable `f32` `std.math` struct (`Vec2`/`Vec3`/`Vec3A`/`Vec4`/`Color`).
+    priv has_f32_math_vec: bool = false
+    /// True once `qt_sweep` observes a swizzleable `f64` `std.math` struct (`DVec2`/`DVec3`/`DVec4`).
+    priv has_f64_math_vec: bool = false
 }
 
 priv fn qt_head_key_at<R: FrontReads>(mut ctx: R, mut w: QtClosure, idx: u64) -> blood_core.ContentDigest {
@@ -920,6 +927,19 @@ priv fn qt_sweep<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, 
     while cursor < v.edges.len() {
         let sig = v.env.sig_view(cursor)
         collect_sig_heads(sig, mut w.heads)
+        if w.swizzle_lens != 0u8 && (!w.has_f32_math_vec || !w.has_f64_math_vec) {
+            if sig.node is .Struct { origin, .. } {
+                if compiler.pe_ext_math_kind(origin.a, origin.b) is .Some(mk)
+                    && compiler.pe_ext_math_vec_arity(mk) != 0u8
+                {
+                    if compiler.pe_ext_math_scalar_bits(mk) == 64u8 {
+                        w.has_f64_math_vec = true
+                    } else {
+                        w.has_f32_math_vec = true
+                    }
+                }
+            }
+        }
         // Structural marker traits never accept explicit impls and resolve without `select_impl`.
         if sig.node is .Trait { origin, .. } && blood.marker_trait_origin(origin) is .None && qt_lineage(v.env.lineages[cursor]) is .Some(_) {
             let _ = w.traits.insert(origin)

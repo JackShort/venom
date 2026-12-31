@@ -118,10 +118,21 @@ test "std.math WGSL/Godot vector swizzles on Vec2, Vec3, Vec3A, Vec4, DVec3, and
     assert c.bgr == Vec3.new(0.75f32, 0.5f32, 0.25f32)
     assert c.rgba == Vec4.new(0.25f32, 0.5f32, 0.75f32, 1.0f32)
     assert c.ra == Vec2.new(0.25f32, 1.0f32)
+    assert c.arg == Vec3.new(1.0f32, 0.25f32, 0.5f32)
+    assert c.bg == Vec2.new(0.75f32, 0.5f32)
+    assert c.rb == Vec2.new(0.25f32, 0.75f32)
 
     let d3 = DVec3.new(10.0, 20.0, 30.0)
     assert d3.xz == DVec2.new(10.0, 30.0)
     assert d3.zyx == DVec3.new(30.0, 20.0, 10.0)
+    assert d3.xyzz == DVec4.new(10.0, 20.0, 30.0, 30.0)
+}
+
+priv struct SwizzleAliasNonMath { arg: u64, rb: u64, bg: u64, xy: u64 }
+
+test "non-math structs with swizzle-shaped field names (.arg, .rb, .bg, .xy) check cleanly" {
+    let s = SwizzleAliasNonMath { arg: 1u64, rb: 2u64, bg: 3u64, xy: 4u64 }
+    assert s.arg + s.rb + s.bg + s.xy == 10u64
 }
 
 test "std.math helpers: dot, cross, normalize, lerp, slerp, perspective_rh, look_at_rh" {

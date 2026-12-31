@@ -1045,3 +1045,115 @@ test "qt_slot_lineages_of records sorted deduped referenced slots and splits wit
     assert max4 < blood.drive_core.extra_slot_key(0)
     assert blood.drive_core.extra_slot_key(65535) < min3
 }
+
+priv fn qt_swizzle_test_home(lo: u64, label: str) -> QtHome {
+    QtHome {
+        id: blood_core.DefId { hi: 88, lo },
+        name: blood.store_v2.named("app", "app", label),
+        visibility: .Public,
+        meta: .None,
+        trust: .User,
+        expanded: false,
+        row: 0,
+        body_kind: .None,
+    }
+}
+
+test "qt_closure_loop skips std.math swizzle loads for non-math structs and demands only matching family/arities" {
+    let (fence, probe) = spine_probe()
+    let want_vec2 = blood.store_v2.candidate(blood.store_v2.named("std", "std.math", "Vec2"))
+    let want_vec3 = blood.store_v2.candidate(blood.store_v2.named("std", "std.math", "Vec3"))
+    let want_vec4 = blood.store_v2.candidate(blood.store_v2.named("std", "std.math", "Vec4"))
+    let want_dvec2 = blood.store_v2.candidate(blood.store_v2.named("std", "std.math", "DVec2"))
+    let want_dvec3 = blood.store_v2.candidate(blood.store_v2.named("std", "std.math", "DVec3"))
+    let want_dvec4 = blood.store_v2.candidate(blood.store_v2.named("std", "std.math", "DVec4"))
+
+    // 1. Non-math struct in SigsView with `.arg`/`.rb`/`.bg` field accesses: loads ZERO std.math.* rows.
+    let non_math_def = blood.codec.empty_def()
+    non_math_def.exprs.push(std.meta.ExprNode.Field { base: std.meta.Expr { id: 0 }, field: "arg" })
+    non_math_def.exprs.push(std.meta.ExprNode.Field { base: std.meta.Expr { id: 0 }, field: "rb" })
+    non_math_def.exprs.push(std.meta.ExprNode.Field { base: std.meta.Expr { id: 0 }, field: "bg" })
+    let flags_nm = front_expr_flags(non_math_def)
+    assert flags_nm.has_swizzle && flags_nm.swizzle_lens == 3u8
+    let r_nm = WaveRecorder { at: fence.head, product: probe.product }
+    let s_nm = blood_core.DefId { hi: 88, lo: 10 }
+    sp_put_struct(mut r_nm, s_nm, blood.store_v2.named("app", "app", "NonMath"), blood.NominalOrigin { a: 111u64, b: 222u64 })
+    let v_nm = SigsView { dispatch_names: false }
+    let _ = SigsView.row(mut v_nm, mut r_nm, s_nm)?
+    let w_nm = QtClosure { swizzle_lens: flags_nm.swizzle_lens }
+    let sr_nm = QtStdRows {}
+    let held_nm: Vec<blood.DotCandidate> = []
+    let rel_nm: Vec<blood.DotCandidate> = []
+    qt_closure_loop(mut r_nm, mut v_nm, qt_swizzle_test_home(1, "f"), blood.Draft { def: non_math_def, open: [] }, flags_nm, mut held_nm, mut rel_nm, mut w_nm, mut sr_nm)?
+    assert !w_nm.has_f32_math_vec && !w_nm.has_f64_math_vec
+    assert r_nm.demands.len() == 0u64
+    assert sr_nm.math_vec2 is .Unread && sr_nm.math_vec3 is .Unread && sr_nm.math_vec4 is .Unread
+    assert sr_nm.math_dvec2 is .Unread && sr_nm.math_dvec3 is .Unread && sr_nm.math_dvec4 is .Unread
+
+    // 2. f32 std.math.Vec3 in SigsView with len-2 swizzle (`.xy`): demands ONLY std.math.Vec2.
+    let f32_def = blood.codec.empty_def()
+    f32_def.exprs.push(std.meta.ExprNode.Field { base: std.meta.Expr { id: 0 }, field: "xy" })
+    let flags_f32 = front_expr_flags(f32_def)
+    assert flags_f32.swizzle_lens == 1u8
+    let r_f32 = WaveRecorder { at: fence.head, product: probe.product }
+    let s_v3 = blood_core.DefId { hi: 88, lo: 11 }
+    let (v3a, v3b) = compiler.pe_ext_math_origin(.Vec3)
+    sp_put_struct(mut r_f32, s_v3, blood.store_v2.named("std", "std.math", "Vec3"), blood.NominalOrigin { a: v3a, b: v3b })
+    let v_f32 = SigsView { dispatch_names: false }
+    let _ = SigsView.row(mut v_f32, mut r_f32, s_v3)?
+    let w_f32 = QtClosure { swizzle_lens: flags_f32.swizzle_lens }
+    let sr_f32 = QtStdRows {}
+    let held_f32: Vec<blood.DotCandidate> = []
+    let rel_f32: Vec<blood.DotCandidate> = []
+    assert (try qt_closure_loop(mut r_f32, mut v_f32, qt_swizzle_test_home(2, "g"), blood.Draft { def: f32_def, open: [] }, flags_f32, mut held_f32, mut rel_f32, mut w_f32, mut sr_f32)) is .Err(.Unavailable)
+    assert w_f32.has_f32_math_vec && !w_f32.has_f64_math_vec
+    assert r_f32.demands.contains(.Input(want_vec2))
+    assert !r_f32.demands.contains(.Input(want_vec3))
+    assert !r_f32.demands.contains(.Input(want_vec4))
+    assert !r_f32.demands.contains(.Input(want_dvec2))
+
+    // 3. f64 std.math.DVec3 in SigsView with len-2 + len-4 swizzles: demands ONLY DVec2 and DVec4.
+    let f64_def = blood.codec.empty_def()
+    f64_def.exprs.push(std.meta.ExprNode.Field { base: std.meta.Expr { id: 0 }, field: "xz" })
+    f64_def.exprs.push(std.meta.ExprNode.Field { base: std.meta.Expr { id: 0 }, field: "xyzz" })
+    let flags_f64 = front_expr_flags(f64_def)
+    assert flags_f64.swizzle_lens == 5u8
+    let r_f64 = WaveRecorder { at: fence.head, product: probe.product }
+    let s_d3 = blood_core.DefId { hi: 88, lo: 12 }
+    let (d3a, d3b) = compiler.pe_ext_math_origin(.DVec3)
+    sp_put_struct(mut r_f64, s_d3, blood.store_v2.named("std", "std.math", "DVec3"), blood.NominalOrigin { a: d3a, b: d3b })
+    let v_f64 = SigsView { dispatch_names: false }
+    let _ = SigsView.row(mut v_f64, mut r_f64, s_d3)?
+    let w_f64 = QtClosure { swizzle_lens: flags_f64.swizzle_lens }
+    let sr_f64 = QtStdRows {}
+    let held_f64: Vec<blood.DotCandidate> = []
+    let rel_f64: Vec<blood.DotCandidate> = []
+    assert (try qt_closure_loop(mut r_f64, mut v_f64, qt_swizzle_test_home(3, "h"), blood.Draft { def: f64_def, open: [] }, flags_f64, mut held_f64, mut rel_f64, mut w_f64, mut sr_f64)) is .Err(.Unavailable)
+    assert !w_f64.has_f32_math_vec && w_f64.has_f64_math_vec
+    assert r_f64.demands.contains(.Input(want_dvec2))
+    assert r_f64.demands.contains(.Input(want_dvec4))
+    assert !r_f64.demands.contains(.Input(want_dvec3))
+    assert !r_f64.demands.contains(.Input(want_vec2))
+
+    // 4. std.math.Color (f32 4-lane) with `.arg` (len 3): demands ONLY std.math.Vec3.
+    let col_def = blood.codec.empty_def()
+    col_def.exprs.push(std.meta.ExprNode.Field { base: std.meta.Expr { id: 0 }, field: "arg" })
+    let flags_col = front_expr_flags(col_def)
+    assert flags_col.swizzle_lens == 2u8
+    let r_col = WaveRecorder { at: fence.head, product: probe.product }
+    let s_col = blood_core.DefId { hi: 88, lo: 13 }
+    let (ca, cb) = compiler.pe_ext_math_origin(.Color)
+    sp_put_struct(mut r_col, s_col, blood.store_v2.named("std", "std.math", "Color"), blood.NominalOrigin { a: ca, b: cb })
+    let v_col = SigsView { dispatch_names: false }
+    let _ = SigsView.row(mut v_col, mut r_col, s_col)?
+    let w_col = QtClosure { swizzle_lens: flags_col.swizzle_lens }
+    let sr_col = QtStdRows {}
+    let held_col: Vec<blood.DotCandidate> = []
+    let rel_col: Vec<blood.DotCandidate> = []
+    assert (try qt_closure_loop(mut r_col, mut v_col, qt_swizzle_test_home(4, "c"), blood.Draft { def: col_def, open: [] }, flags_col, mut held_col, mut rel_col, mut w_col, mut sr_col)) is .Err(.Unavailable)
+    assert w_col.has_f32_math_vec && !w_col.has_f64_math_vec
+    assert r_col.demands.contains(.Input(want_vec3))
+    assert !r_col.demands.contains(.Input(want_vec2))
+    assert !r_col.demands.contains(.Input(want_vec4))
+    assert !r_col.demands.contains(.Input(want_dvec3))
+}
