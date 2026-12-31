@@ -1304,7 +1304,7 @@ priv fn cow_call_preserves_key(
                 if cow_place_has_deref(place) || place.root.to_u64() >= f.slots.len() { return false }
                 if !(convention is .Read) && !cow_place_preserves_key(f, m, abi, frame, exposed, place, key, lead_table) { return false }
                 seen.clear()
-                if ty_read_may_write(m, abi, place_type(f, place), mut seen) { return false }
+                if ty_read_may_write(m, abi, place_ty(f, place), mut seen) { return false }
             }
         }
     }
@@ -3192,7 +3192,7 @@ priv fn cow_emit_lead_check_and_base(
         }
         BirTypeNode.Buf { elem } => {
             let base = if pd == 0u64 { cow_plain_base(fe, c, root)? } else { outer_ptr }
-            let (dp, olen, _): (str, str, str) = buf_handle_load_ranged(mut out, fe, "cob$ln", base, "", false)
+            let (dp, olen, _): (str, str, str) = buf_handle_load_ranged(mut out, fe, "cob$ln", base, .None, false)
             inst_ir3(mut out, fe, "  %cp_oob_~0 = icmp uge i64 ~1, ~2", ir_id("", ln), idx_ssa, olen)
             out.push("  br i1 %cp_oob_"); out.push_u64(ln); out.push(", label %"); out.push(oob_label); out.push(", label %"); out.push(ok_lbl); out.push(w_cold); push_inst_end(mut out, fe)
             push_ir_label(mut out, ok_lbl)
