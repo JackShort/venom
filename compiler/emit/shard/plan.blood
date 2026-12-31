@@ -199,6 +199,21 @@ priv fn emit_intern_unit_bucket_keys(
     own_id
 }
 
+/// The units that share one optimization level, and the bucket ids that are theirs. The defaults are
+/// for a plan without overrides, whose only group has every id.
+@derive(Copy)
+priv struct ShardGroup {
+    /// How many buckets of a class the group may have, when others need ids too.
+    max_buckets: Option<u32> = Option.None
+    /// The first id in the `u8` classes.
+    bucket_base: u8 = 0u8
+    /// The first id in the 12-bit `Body` class.
+    body_base: u32 = 0u32
+    opt_override: Option<blood.drive_core.OptLevel> = Option.None
+    /// Whether the group takes the smaller chunks, `EMIT_FN_FINE_SHARD_COUNT`.
+    fine: bool = false
+}
+
 priv fn emit_fn_shards_partition_group(
     dep: ShardDepIndex,
     units: [DirectFnUnit],
@@ -209,12 +224,8 @@ priv fn emit_fn_shards_partition_group(
     workers: u64,
     keep_rows: bool,
     lto_classes: bool,
-    max_buckets: Option<u32>,
-    bucket_base: u8,
-    opt_override: Option<blood.drive_core.OptLevel>,
+    group: ShardGroup,
     lazy_deps: LazyUnitDeps,
-    body_base: u32 = 0u32,
-    fine: bool = false,
 ) -> (Vec<CachedFnRow>, Vec<ShardSpec>) {
     let per = emit_units_per_shard(purpose)
     let use_rel = purpose is blood.drive_core.EmitPurpose.Release && hints is Option.Some
@@ -354,15 +365,15 @@ priv fn emit_fn_shards_partition_group(
             )
         }
     }
-    let k_raw: u32 = if n_body == 0u64 { 0u32 } else if use_rel { emit_release_shard_count(n_body, body_wops, if fine { EMIT_FN_FINE_SHARD_COUNT } else { EMIT_FN_SHARD_COUNT }) } else { emit_fn_shard_count(n_body, purpose) }
-    let k: u32 = match max_buckets { .Some(mb) if !fine && k_raw > mb => mb, _ => k_raw }
+    let k_raw: u32 = if n_body == 0u64 { 0u32 } else if use_rel { emit_release_shard_count(n_body, body_wops, if group.fine { EMIT_FN_FINE_SHARD_COUNT } else { EMIT_FN_SHARD_COUNT }) } else { emit_fn_shard_count(n_body, purpose) }
+    let k: u32 = match group.max_buckets { .Some(mb) if !group.fine && k_raw > mb => mb, _ => k_raw }
     let hub_scale: u32 = EMIT_FN_HUB_SHARD_COUNT / EMIT_FN_BUCKET_ID_LIMIT
-    let hub_cap: u32 = match max_buckets {
+    let hub_cap: u32 = match group.max_buckets {
         .Some(mb) => { let raw = mb * hub_scale; if EMIT_FN_HUB_SHARD_COUNT > raw { raw } else { EMIT_FN_HUB_SHARD_COUNT } }
         .None => EMIT_FN_HUB_SHARD_COUNT
     }
-    let std_mono_cap: u32 = match max_buckets { .Some(mb) if EMIT_FN_STD_MONO_SHARD_COUNT > mb => mb, _ => EMIT_FN_STD_MONO_SHARD_COUNT }
-    let std_cap: u32 = match max_buckets { .Some(mb) if EMIT_FN_STD_SHARD_COUNT > mb => mb, _ => EMIT_FN_STD_SHARD_COUNT }
+    let std_mono_cap: u32 = match group.max_buckets { .Some(mb) if EMIT_FN_STD_MONO_SHARD_COUNT > mb => mb, _ => EMIT_FN_STD_MONO_SHARD_COUNT }
+    let std_cap: u32 = match group.max_buckets { .Some(mb) if EMIT_FN_STD_SHARD_COUNT > mb => mb, _ => EMIT_FN_STD_SHARD_COUNT }
     let is_cold: std.BitSet = if use_rel && k >= 8u32 {
         let named = if has_cold_named {
             cold_named
@@ -403,8 +414,8 @@ priv fn emit_fn_shards_partition_group(
     let pieces_by_key: Vec<u32> = Vec.filled(nck, 1u32); let prim_by_key: Vec<u32> = Vec.filled(nck, 0u32)
     let cold_prim_by_key: Vec<u32> = if k_cold > 0u32 { Vec.filled(nk, 0u32) } else { [] }
     let std_prim_by_key: Vec<u32> = if !use_lto_classes && has_std { Vec.filled(nk, 0u32) } else { [] }; let any_split = false
-    let piece_cap_raw = if fine { EMIT_FN_FINE_SHARD_COUNT } else { emit_fn_shard_cap(purpose) }
-    let piece_cap = match max_buckets { .Some(mb) if !fine && piece_cap_raw > mb => mb, _ => piece_cap_raw }
+    let piece_cap_raw = if group.fine { EMIT_FN_FINE_SHARD_COUNT } else { emit_fn_shard_cap(purpose) }
+    let piece_cap = match group.max_buckets { .Some(mb) if !group.fine && piece_cap_raw > mb => mb, _ => piece_cap_raw }
     if k > 1u32 || has_std || use_lto_classes {
         for ck in 0..nck {
             if per_key[ck] == 0u64 { continue }
@@ -495,18 +506,18 @@ priv fn emit_fn_shards_partition_group(
     // Release partitioning stays unchanged; ThinLTO Release allows `0..256`.
     let body_cap_raw = if !use_rel {
         emit_fn_shard_cap(purpose)
-    } else if fine {
+    } else if group.fine {
         EMIT_FN_FINE_BUCKET_ID_LIMIT
     } else if !use_lto_classes && has_std {
         EMIT_FN_BUCKET_ID_LIMIT - EMIT_FN_STD_SHARD_COUNT
     } else {
         EMIT_FN_BUCKET_ID_LIMIT
     }
-    let body_cap = match max_buckets { .Some(mb) if !fine && body_cap_raw > mb => mb, _ => body_cap_raw }
+    let body_cap = match group.max_buckets { .Some(mb) if !group.fine && body_cap_raw > mb => mb, _ => body_cap_raw }
     let local_max_b: u32 = if n_body == 0u64 {
         0u32
     } else {
-        let raw = emit_fn_bucket_ids(k, use_rel, if fine { EMIT_FN_FINE_BUCKET_ID_LIMIT } else { EMIT_FN_BUCKET_ID_LIMIT })
+        let raw = emit_fn_bucket_ids(k, use_rel, if group.fine { EMIT_FN_FINE_BUCKET_ID_LIMIT } else { EMIT_FN_BUCKET_ID_LIMIT })
         if raw > body_cap { body_cap } else { raw }
     }
     let slots: Vec<Vec<u16>> = if n_body == 0u64 || !use_rel {
@@ -523,7 +534,7 @@ priv fn emit_fn_shards_partition_group(
     let std_off: u64 = mono_off + mono_bu
     let max_bu: u64 = std_off + std_bu
     let n_units: u64 = units.len
-    let base_u32: u32 = bucket_base.to_u32()
+    let base_u32: u32 = group.bucket_base.to_u32()
     let hub_base_u32: u32 = base_u32 * hub_scale
     let buckets: Vec<ShardBucket> = Vec.with_capacity(n_units)
     let unit_slot: Vec<u32> = Vec.with_capacity(n_units)
@@ -564,7 +575,7 @@ priv fn emit_fn_shards_partition_group(
                     chosen
                 }
                 let sl = idx.to_u64()
-                buckets.push(emit_body_bucket((body_base + idx.to_u32()).to_u16()))
+                buckets.push(emit_body_bucket((group.body_base + idx.to_u32()).to_u16()))
                 unit_slot.push(sl.to_u32())
                 counts[sl] += 1u64
             }
@@ -578,7 +589,7 @@ priv fn emit_fn_shards_partition_group(
         if counts[bi] > 0u64 {
             slot_of[bi] = ne_ids.len().to_u32()
             let bid = if bi < hub_off {
-                emit_body_bucket((body_base + bi.to_u32()).to_u16())
+                emit_body_bucket((group.body_base + bi.to_u32()).to_u16())
             } else if bi < mono_off {
                 emit_hub_bucket((hub_base_u32 + (bi - hub_off).to_u32()).to_u16())
             } else if bi < std_off {
@@ -597,8 +608,8 @@ priv fn emit_fn_shards_partition_group(
     let fn_shards: Vec<ShardSpec> = Vec.with_capacity(ne_ids.len()); let fi: u64 = 0u64
     for (sdig, members) in move digs {
         if fi >= ne_ids.len() { break }
-        let dig = emit_shard_digest_with_opt_override(sdig, opt_override)
-        fn_shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: ne_ids[fi] }, spec_digest: dig, members, opt_override })
+        let dig = emit_shard_digest_with_opt_override(sdig, group.opt_override)
+        fn_shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: ne_ids[fi] }, spec_digest: dig, members, opt_override: group.opt_override })
         fi += 1u64
     }
     let all_rows: Vec<CachedFnRow> = if keep_rows {
@@ -665,7 +676,7 @@ priv fn emit_fn_shards_from_units_prepared(
     }
     let srt = dep.shared_rt
     if pkg_opt.len() == 0u64 || units.len == 0u64 {
-        let (all_rows, fn_shards) = emit_fn_shards_partition_group(dep, units, stamps.view_of(), insts, purpose, hints, workers, keep_rows, lto_classes, Option<u32>.None, 0u8, Option.None, lazy_deps, 0u32, emit_fn_is_fine(purpose, lto_classes, Option.None, global_opt))
+        let (all_rows, fn_shards) = emit_fn_shards_partition_group(dep, units, stamps.view_of(), insts, purpose, hints, workers, keep_rows, lto_classes, ShardGroup { fine: emit_fn_is_fine(purpose, lto_classes, Option.None, global_opt) }, lazy_deps)
         return (srt, all_rows, fn_shards, dep, save_stamps)
     }
     let slot_opts: [Option<blood.drive_core.OptLevel>; 7] = [
@@ -700,7 +711,7 @@ priv fn emit_fn_shards_from_units_prepared(
     }
     if active_slots.len() <= 1u64 {
         let single_ov: Option<blood.drive_core.OptLevel> = if active_slots.len() == 1u64 { slot_opts[active_slots[0]] } else { Option<blood.drive_core.OptLevel>.None }
-        let (all_rows, fn_shards) = emit_fn_shards_partition_group(dep, units, stamps.view_of(), insts, purpose, hints, workers, keep_rows, lto_classes, Option<u32>.None, 0u8, single_ov, lazy_deps, 0u32, emit_fn_is_fine(purpose, lto_classes, single_ov, global_opt))
+        let (all_rows, fn_shards) = emit_fn_shards_partition_group(dep, units, stamps.view_of(), insts, purpose, hints, workers, keep_rows, lto_classes, ShardGroup { opt_override: single_ov, fine: emit_fn_is_fine(purpose, lto_classes, single_ov, global_opt) }, lazy_deps)
         return (srt, all_rows, fn_shards, dep, save_stamps)
     }
     let stride: u32 = EMIT_FN_BUCKET_ID_LIMIT / active_slots.len().to_u32()
@@ -732,7 +743,7 @@ priv fn emit_fn_shards_from_units_prepared(
         } else { LazyUnitDeps {} }
         let base_idx: u8 = (gi.to_u32() * stride).to_u8()
         let fine = emit_fn_is_fine(purpose, lto_classes, slot_opts[sl], global_opt)
-        let (g_rows, g_shards) = emit_fn_shards_partition_group(dep, g_units.view_of(), g_stamps.view_of(), insts, purpose, hints, workers, keep_rows, lto_classes, Option.Some(stride), base_idx, slot_opts[sl], g_lazy, body_base, fine)
+        let (g_rows, g_shards) = emit_fn_shards_partition_group(dep, g_units.view_of(), g_stamps.view_of(), insts, purpose, hints, workers, keep_rows, lto_classes, ShardGroup { max_buckets: Option.Some(stride), bucket_base: base_idx, body_base, opt_override: slot_opts[sl], fine }, g_lazy)
         body_base += if fine { EMIT_FN_FINE_BUCKET_ID_LIMIT } else { stride }
         for sh in move g_shards { fn_shards.push(move sh) }
         if keep_rows {
