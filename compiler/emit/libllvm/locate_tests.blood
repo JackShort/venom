@@ -63,3 +63,20 @@ test "tools/install/install.ps1 stays aligned with MIN_LLVM_MAJOR for LLVM-C.dll
         assert script.contains("Install LLVM $MIN_LLVM_MAJOR+ for optional in-process LLVM-C.dll:")
     }
 }
+
+test "LIBLLVM_MAC_PATHS probes Homebrew keg-only llvm@22 right after llvm@23" {
+    let idx_23_last: Option<u64> = .None
+    let idx_22_arm: Option<u64> = .None
+    let idx_22_intel: Option<u64> = .None
+    for i in 0u64..LIBLLVM_MAC_PATHS.len() {
+        let p = LIBLLVM_MAC_PATHS[i]
+        if p.contains("23") { idx_23_last = .Some(i) }
+        if p == "/opt/homebrew/opt/llvm@22/lib/libLLVM.dylib" { idx_22_arm = .Some(i) }
+        if p == "/usr/local/opt/llvm@22/lib/libLLVM.dylib" { idx_22_intel = .Some(i) }
+    }
+    let .Some(i23) = idx_23_last else { assert false; return }
+    let .Some(i22_arm) = idx_22_arm else { assert false; return }
+    let .Some(i22_intel) = idx_22_intel else { assert false; return }
+    assert i22_arm == i23 + 1u64
+    assert i22_intel == i22_arm + 1u64
+}
