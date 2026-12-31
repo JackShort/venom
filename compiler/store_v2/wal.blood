@@ -395,6 +395,28 @@ priv fn read_head(raw: [u8]) -> Anchor fails { DiskFault } {
     a
 }
 
+/// Retired `HEAD` envelope domain tags from older Blood/Venom `store_v2` releases (e.g. Blood
+/// 0.0.27 / Venom v16 `"k2.wal.head.v4"` before named heads bumped to `"blood.store_v2.wal-head.v5"`).
+priv const LEGACY_HEAD_DOMAINS: [str; 4] = [
+    "k2.wal.head.v4",
+    "k2.wal.head.v3",
+    "k2.wal.head.v2",
+    "k2.wal.head.v1",
+]
+
+/// Whether `raw` is a cryptographically valid BLAKE3 envelope signed with a retired `store_v2`
+/// `HEAD` domain tag (rather than a current `HEAD_DOMAIN` envelope or corrupted/truncated bytes).
+/// Low-level `read_head` and `recover_tip` still fail closed with `DiskFault.Corrupt`; callers
+/// managing explicit `--db` directories use this to distinguish an older-version store upgrade
+/// from genuine byte corruption.
+pub fn is_legacy_head_bytes(raw: [u8]) -> bool {
+    if (try read_head(raw)).is_ok() { return false }
+    for tag in LEGACY_HEAD_DOMAINS {
+        if (try payload(tag, raw)).is_ok() { return true }
+    }
+    false
+}
+
 /// Whether `p` names distinct revisions present in `store.versions`.
 priv fn reachable(store: Store, p: blood_core.Parents) -> bool {
     match p {

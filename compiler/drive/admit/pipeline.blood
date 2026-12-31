@@ -19,6 +19,128 @@ priv const STALE_BACKING_MESSAGE: str =
     "this store is pinned to another or unavailable std-store; run `blood check` to refresh it"
 priv const STALE_BUILD_BACKING_MESSAGE: str =
     "this build store is pinned to another or unavailable std-store; rerun `blood build` with BLOOD_VERIFY and BLOOD_STD_SNAPSHOT unset to refresh it"
+priv const STORE_VINTAGE_LEAF: str = "store-vintage"
+priv const STORE_VINTAGE_RESET_LEAVES: [str; 6] = [
+    "k2", "k2-cache", "k2-staged-checkout", "k2-staged-checkout.lock", "k2-tests", "staged-heads",
+]
+
+priv fn store_vintage_marker() -> str {
+    "format=${blood_core.CACHE_FORMAT} wal=${blood.store_v2.WAL_FORMAT} vintage=${blood.Hash.hex(blood.drive_core.store_vintage())}\n"
+}
+
+priv fn store_vintage_short() -> str {
+    "f${blood_core.CACHE_FORMAT}/#${blood.drive_core.short_hash(blood.drive_core.store_vintage())}"
+}
+
+/// Extract the parent `--db` directory from a canonical `k2_store_dir(db)` (`"<db>/k2"` or
+/// `"<db>\\k2"`), or `.None` for synthetic non-`/k2` store paths.
+priv fn store_db_parent_of(store_dir: str) -> Option<str> {
+    let n = store_dir.len()
+    if n <= 3u64 { return .None }
+    let sep = store_dir.byte(n - 3u64)
+    if (sep == '/' || sep == '\\') && store_dir.byte(n - 2u64) == 'k' && store_dir.byte(n - 1u64) == '2' {
+        .Some(store_dir[0u64..n - 3u64].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn store_vintage_mismatch_message(store_dir: str, prior_desc: str) -> str {
+    "store version mismatch at $store_dir: written by $prior_desc, current is ${store_vintage_short()}; rerun without --read-only-store to refresh it"
+}
+
+priv fn store_vintage_desc(raw: Vec<u8>) -> str {
+    let text = std.text.from_utf8(raw) ?? "an incompatible store version"
+    let clean = qv2_sanitize_ctrl(text.trim())
+    if clean == "" { "an incompatible store version" } else if clean.len() > 96u64 { clean[0u64..96u64].clone() } else { clean }
+}
+
+priv fn store_vintage_reset_db(db_dir: str) -> Result<(), AdmitOpenError> needs { std.sys.Fs } {
+    for leaf in STORE_VINTAGE_RESET_LEAVES {
+        let p = "$db_dir/$leaf"
+        match (try std.sys.Fs.lstat(p)) {
+            .Err(err) => {
+                if err.kind is .NotFound | .NotDir { continue }
+                return .Err(.OpenFailed { message: blood.drive_core.io_error_text(err, p) })
+            }
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    return .Err(.OpenFailed { message: "refusing to reset symlinked cache entry at $p" })
+                }
+                if (try std.sys.Fs.remove_tree(p)) is .Err(err) {
+                    return .Err(.OpenFailed { message: blood.drive_core.io_error_text(err, p) })
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn store_vintage_write_marker(db_dir: str) needs { std.sys.Fs } {
+    let marker = "$db_dir/$STORE_VINTAGE_LEAF"
+    match (try std.sys.Fs.lstat(marker)) {
+        .Ok(st) => if !(st.kind is .File) { return }
+        .Err(err) => if !(err.kind is .NotFound) { return }
+    }
+    let _ = try std.sys.Fs.write(marker, std.bytes.of_str(store_vintage_marker()))
+}
+
+/// Check an explicit `--db` store's format/vintage compatibility before opening `k2/`.
+/// - Same `store-vintage` marker (or healthy pre-marker current `HEAD`): returns `.Ok(.None)`.
+/// - Mismatched `store-vintage` marker OR cryptographically verified legacy `HEAD` (e.g. Blood
+///   0.0.27 / Venom v16 `"k2.wal.head.v4"`):
+///   - When `read_only`: deletes NOTHING and fails closed with a clear version-mismatch message.
+///   - When writable: wipes disposable K2 store/staging leaves (`k2/`, `k2-cache/`,
+///     `k2-staged-checkout`, `k2-tests/`, `staged-heads/`), stamps the current `store-vintage`
+///     marker, and returns `.Ok(.Some(note))` for stderr diagnostics.
+/// - Genuine byte corruption (non-legacy invalid `HEAD` with matching or absent marker): never
+///   wipes; returns `.Ok(.None)` so normal `store_v2` recovery fails closed with `DiskFault.Corrupt`.
+priv fn admit_prepare_db_vintage(
+    store_dir: str,
+    read_only: bool,
+) -> Result<Option<str>, AdmitOpenError> needs { std.sys.Fs } {
+    let .Some(db_dir) = store_db_parent_of(store_dir) else {
+        if read_only && blood.store_v2.disk_is_legacy_head(store_dir) {
+            return .Err(.OpenFailed {
+                message: store_vintage_mismatch_message(store_dir, "an older store format"),
+            })
+        }
+        return .Ok(.None)
+    }
+    let marker_path = "$db_dir/$STORE_VINTAGE_LEAF"
+    match (try std.sys.Fs.lstat(marker_path)) {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                return .Err(.OpenFailed { message: "invalid store-vintage marker at $marker_path" })
+            }
+            let raw = match (try std.sys.Fs.read_regular_bounded(marker_path, 256u64)) {
+                .Ok(b) => b
+                .Err(err) => return .Err(.OpenFailed { message: blood.drive_core.io_error_text(err, marker_path) })
+            }
+            let want = std.bytes.of_str(store_vintage_marker())
+            if raw == want { return .Ok(.None) }
+            let prior = store_vintage_desc(raw.into_vec())
+            if read_only {
+                return .Err(.OpenFailed { message: store_vintage_mismatch_message(store_dir, prior) })
+            }
+            if store_vintage_reset_db(db_dir) is .Err(err) { return .Err(err) }
+            store_vintage_write_marker(db_dir)
+            .Ok(.Some("note: resetting cache at $db_dir written by a different store version ($prior; current is ${store_vintage_short()})"))
+        }
+        .Err(err) if err.kind is .NotFound | .NotDir => {
+            if !blood.store_v2.disk_is_legacy_head(store_dir) { return .Ok(.None) }
+            if read_only {
+                return .Err(.OpenFailed {
+                    message: store_vintage_mismatch_message(store_dir, "an older store format"),
+                })
+            }
+            if store_vintage_reset_db(db_dir) is .Err(e) { return .Err(e) }
+            store_vintage_write_marker(db_dir)
+            .Ok(.Some("note: resetting cache at $db_dir written by an older store format (current is ${store_vintage_short()})"))
+        }
+        .Err(err) => .Err(.OpenFailed { message: blood.drive_core.io_error_text(err, marker_path) })
+    }
+}
 
 /// Reason a K2 store could not be opened for admission.
 enum AdmitOpenError {
@@ -161,6 +283,15 @@ priv fn admit_read_head(store_dir: str) -> Result<blood_core.PublishFence, Admit
         std.sys.IoError { kind, path } => .Err(.OpenFailed {
             message: blood.drive_core.io_error_text(std.sys.io(kind, path), "$store_dir/HEAD"),
         })
+        blood.store_v2.DiskFault.Corrupt => {
+            if blood.store_v2.disk_is_legacy_head(store_dir) {
+                .Err(.OpenFailed {
+                    message: store_vintage_mismatch_message(store_dir, "an older store format"),
+                })
+            } else {
+                .Err(.OpenFailed { message: "store recovery failed: DiskFault.Corrupt" })
+            }
+        }
         fault => .Err(.OpenFailed { message: "store recovery failed: $fault" })
     }
 }
@@ -195,6 +326,9 @@ priv fn admit_open_frozen(
     backing: blood.store_v2.StdBacking,
     head: blood.store_v2.HeadId = .Default,
 ) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.sys.Fs } {
+    if admit_prepare_db_vintage(store_dir, true) is .Err(err) {
+        return .Err(admit_open_error_owned(err))
+    }
     match move admit_has_head(store_dir) {
         .Ok(true) => ()
         .Ok(false) => return .Err(.MissingHead)
@@ -232,6 +366,9 @@ priv fn admit_open_store_at(
     if policy.is_frozen() {
         return admit_open_frozen(store_dir, writer, branch, backing, head_id)
     }
+    if admit_prepare_db_vintage(store_dir, false) is .Err(err) {
+        return .Err(admit_open_error_owned(err))
+    }
     let has_head = match move admit_has_head(store_dir) {
         .Ok(v) => v
         .Err(err) => return .Err(admit_open_error_owned(err))
@@ -255,6 +392,9 @@ priv fn admit_open_store_at(
     let applied = admit_apply_stale_policy(policy, mut owner, writer, branch, owner_label, stale)
     if applied is .Err(err) {
         return .Err(admit_open_error_owned(err))
+    }
+    if store_db_parent_of(store_dir) is .Some(db_dir) {
+        store_vintage_write_marker(db_dir)
     }
     .Ok(move owner)
 }

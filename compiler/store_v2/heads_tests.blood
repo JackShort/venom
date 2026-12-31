@@ -846,6 +846,13 @@ test "legacy WAL_FORMAT, BASE_FORMAT, and HEAD_DOMAIN are rejected as Corrupt" {
     assert ht_read_head_corrupt(head_bytes(Anchor { format: old_base + 1, ..good }).view_of())
     let old_domain_head = envelope("k2.wal.head.v4", blood_core.packed(good))
     assert ht_read_head_corrupt(old_domain_head.view_of())
+    assert is_legacy_head_bytes(old_domain_head.view_of())
+    assert !is_legacy_head_bytes(head_bytes(good).view_of())
+    let flipped = old_domain_head.clone()
+    let last = flipped.len() - 1u64
+    flipped[last] = flipped[last] ^ 1u8
+    assert !is_legacy_head_bytes(flipped.view_of())
+    assert !is_legacy_head_bytes(b"corrupt")
 
     let old_frame = Frame {
         format: old_wal, serial: 1, previous: blood_core.ContentDigest.zero(),

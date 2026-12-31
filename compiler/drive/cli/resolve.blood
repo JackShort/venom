@@ -990,6 +990,24 @@ priv fn cli_resolve_invocation_db_with(
                 .Ok(db) => db
                 .Err(refusal) => return .Err(refusal)
             }
+            let vintage_read_only = access is .ReadOnly
+            let vintage_check = provide { std.sys.SystemFs } {
+                admit_prepare_db_vintage(k2_store_dir(resolved_db), vintage_read_only)
+            }
+            match move vintage_check {
+                .Ok(.Some(note)) => {
+                    if !(inv.format is .Json) { std.os.write_stderr("$note\n") }
+                }
+                .Ok(.None) => ()
+                .Err(err) => {
+                    let message = admit_open_error_text(err, k2_store_dir(resolved_db))
+                    let rendered = match inv.format {
+                        blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => blood.diag.Rendered { text: "error: $message\n", code: 2u8 }
+                        blood.diag.RenderFormat.Json => blood.diag.Rendered.json(NoProjectJson { ok: false, error: "store_version_mismatch", message }, 2)
+                    }
+                    return .Err(rendered)
+                }
+            }
             if query_v2_marker_root(mut disk, resolved_db, inv.branch, project_root) is .Some(recorded)
                 && !(boundary_root is .Some(br) && br == recorded)
                 && !(extra_project_root is .Some(ep) && ep == recorded) {

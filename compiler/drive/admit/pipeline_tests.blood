@@ -523,3 +523,114 @@ test "admit_reset_stale_backing marks readiness Verified only after probing" {
         assert admit_require_backing_ready(owner) is .Err(.OpenFailed { .. })
     }
 }
+
+test "admit_prepare_db_vintage upgrades legacy v16 HEAD and mismatched store-vintage while keeping read-only untouched and genuine corruption DiskFault.Corrupt" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-admit-vintage")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let writer = blood.query.K2_WRITER
+        let empty_backing = blood.store_v2.StdBacking.empty()
+
+        // 1. Pre-marker legacy v16 HEAD (`k2.wal.head.v4` BLAKE3 envelope):
+        //    - `--read-only-store` (`admit_open_frozen`) refuses with store version mismatch and leaves files intact.
+        //    - Writable `admit_open_store` wipes stale K2 leaves, stamps `store-vintage`, and succeeds cleanly.
+        let leg_db = "$dir/legacy-db"
+        let leg_store = k2_store_dir(leg_db)
+        std.sys.Fs.make_dir_all(leg_store)?
+        std.sys.Fs.make_dir_all("$leg_db/k2-cache")?
+        std.sys.Fs.make_dir_all("$leg_db/k2-tests")?
+        std.sys.Fs.make_dir_all("$leg_db/staged-heads")?
+        let legacy_head = blood.store_v2.envelope("k2.wal.head.v4", b"v16-anchor-payload")
+        std.sys.Fs.write("$leg_store/HEAD", legacy_head.clone())?
+        std.sys.Fs.write("$leg_db/k2-cache/stale.pack", std.bytes.of_str("old"))?
+        std.sys.Fs.write("$leg_db/k2-staged-checkout", std.bytes.of_str("old"))?
+        std.sys.Fs.write("$leg_db/k2-tests/stale.bin", std.bytes.of_str("old"))?
+        std.sys.Fs.write("$leg_db/staged-heads/stale", std.bytes.of_str("old"))?
+        assert blood.store_v2.disk_is_legacy_head(leg_store)
+
+        match admit_open_frozen(leg_store, writer, "main", empty_backing) {
+            .Err(.OpenFailed { message }) => assert message.contains("store version mismatch") && !message.contains("DiskFault.Corrupt")
+            _ => assert false
+        }
+        assert std.sys.Fs.exists("$leg_store/HEAD")?
+        assert std.sys.Fs.exists("$leg_db/k2-cache/stale.pack")?
+        assert !(std.sys.Fs.exists("$leg_db/$STORE_VINTAGE_LEAF") ?? true)
+
+        let .Ok(note_leg) = admit_prepare_db_vintage(leg_store, false) else { assert false; return }
+        assert note_leg is .Some(msg) && msg.contains("older store format")
+        assert !(std.sys.Fs.exists("$leg_db/k2-cache/stale.pack") ?? true)
+        assert !(std.sys.Fs.exists("$leg_db/k2-staged-checkout") ?? true)
+        assert !(std.sys.Fs.exists("$leg_db/k2-tests/stale.bin") ?? true)
+        assert !(std.sys.Fs.exists("$leg_db/staged-heads/stale") ?? true)
+        assert std.sys.Fs.exists("$leg_db/$STORE_VINTAGE_LEAF")?
+
+        let .Ok(fresh_owner) = admit_open_store(
+            mut disk, blood.drive.admit.AdmitPolicy.stage(.Incremental), .Some(leg_db.clone()),
+            leg_store, writer, "main", .CreateIfMissing, "test", empty_backing,
+        ) else { assert false; return }
+        assert fresh_owner.owner().generation.value == 0u64
+
+        // 2. Mismatched `store-vintage` marker: read-only refuses without deleting; writable resets and updates marker.
+        let mis_db = "$dir/mismatch-db"
+        let mis_store = k2_store_dir(mis_db)
+        std.sys.Fs.make_dir_all(mis_db)?
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize(mis_store, writer, "main", mut cuts)?
+        std.sys.Fs.make_dir_all("$mis_db/k2-cache")?
+        std.sys.Fs.write("$mis_db/k2-cache/old.idx", std.bytes.of_str("old"))?
+        std.sys.Fs.write("$mis_db/$STORE_VINTAGE_LEAF", std.bytes.of_str("format=51 wal=1261590276 vintage=3f21228b\n"))?
+
+        match admit_open_frozen(mis_store, writer, "main", empty_backing) {
+            .Err(.OpenFailed { message }) => assert message.contains("store version mismatch") && message.contains("format=51")
+            _ => assert false
+        }
+        assert std.sys.Fs.exists("$mis_db/k2-cache/old.idx")?
+
+        let .Ok(rebuilt) = admit_open_store(
+            mut disk, blood.drive.admit.AdmitPolicy.stage(.Incremental), .Some(mis_db.clone()),
+            mis_store, writer, "main", .CreateIfMissing, "test", empty_backing,
+        ) else { assert false; return }
+        assert rebuilt.owner().generation.value == 0u64
+        assert !(std.sys.Fs.exists("$mis_db/k2-cache/old.idx") ?? true)
+        assert std.sys.Fs.read_regular_bounded("$mis_db/$STORE_VINTAGE_LEAF", 256u64)? == std.bytes.of_str(store_vintage_marker())
+
+        // 3. Genuine byte corruption (damaged HEAD with matching vintage or no marker) stays DiskFault.Corrupt.
+        let cor_db = "$dir/corrupt-db"
+        let cor_store = k2_store_dir(cor_db)
+        std.sys.Fs.make_dir_all(cor_db)?
+        blood.store_v2.initialize(cor_store, writer, "main", mut cuts)?
+        let flipped = legacy_head.clone()
+        let last = flipped.len() - 1u64
+        flipped[last] = flipped[last] ^ 0xffu8
+        std.sys.Fs.write("$cor_store/HEAD", flipped)?
+        assert !blood.store_v2.disk_is_legacy_head(cor_store)
+        match admit_open_store(
+            mut disk, blood.drive.admit.AdmitPolicy.stage(.Incremental), .Some(cor_db.clone()),
+            cor_store, writer, "main", .CreateIfMissing, "test", empty_backing,
+        ) {
+            .Err(.OpenFailed { message }) => assert message.contains("DiskFault.Corrupt")
+            _ => assert false
+        }
+        assert std.sys.Fs.exists("$cor_store/HEAD")?
+
+        // 4. Healthy pre-marker v17 store (valid current HEAD, no marker yet) opens WITHOUT resetting and stamps marker.
+        let v17_db = "$dir/v17-db"
+        let v17_store = k2_store_dir(v17_db)
+        std.sys.Fs.make_dir_all(v17_db)?
+        blood.store_v2.initialize(v17_store, writer, "main", mut cuts)?
+        let pre_owner = blood.store_v2.recover_tip(v17_store)?
+        let path = blood_core.WorkspacePath.parse("keep.txt") ?? fail NotFound {}
+        let spec = blood_core.AssetSpec { path, kind: .Binary, mode: .Regular, stability: .Sealed }
+        let .Ok(_) = pre_owner.prepare(pre_owner.current(), [.PutAsset { spec, bytes: Vec.filled(2, 0x42u8) }])? else { fail NotFound {} }
+        pre_owner.publish(mut cuts)?
+        assert !(std.sys.Fs.exists("$v17_db/$STORE_VINTAGE_LEAF") ?? true)
+
+        let .Ok(kept) = admit_open_store(
+            mut disk, blood.drive.admit.AdmitPolicy.stage(.Incremental), .Some(v17_db.clone()),
+            v17_store, writer, "main", .CreateIfMissing, "test", empty_backing,
+        ) else { assert false; return }
+        assert kept.owner().generation.value == 1u64
+        assert std.sys.Fs.read_regular_bounded("$v17_db/$STORE_VINTAGE_LEAF", 256u64)? == std.bytes.of_str(store_vintage_marker())
+    }
+}
