@@ -17,6 +17,10 @@
 #   Builds throwaway stage1 at --opt 1 (override with VENOM_STAGE1_OPT), then builds full
 #   Release (-O3) stage2 and seals `std-store` with stage2.
 #
+# Last step (not on Windows or in CI): builds the compiler once more with ThinLTO and a profile of its own
+#   work, as upstream's releases are built. That takes about a fifth off `check` and `lint`, and several
+#   minutes once per version. VENOM_PGO=0 leaves it out, VENOM_PGO=1 asks for it in CI too.
+#
 # Writes <out-dir>/bin/venom(.exe) and <out-dir>/std-store.
 set -eu
 die() { printf 'bootstrap-venom.sh: %s\n' "$*" >&2; exit 1; }
@@ -30,7 +34,7 @@ while [ $# -gt 0 ]; do
     --two-stage) two_stage=1 ;;
     --no-cache) use_cache=0 ;;
     -h|--help)
-      sed -n '2,20p' "$0"
+      sed -n '2,24p' "$0"
       exit 0
       ;;
     -*)
@@ -384,6 +388,51 @@ build_two_stages() {
   std_ws="$ws2"
 }
 
+# Finds the llvm-profdata that fits the LLVM we compile with. Puts that LLVM's clang first on PATH, as its
+# profile runtime has to write what this llvm-profdata reads.
+find_profdata() {
+  [ "$is_win" -eq 0 ] || return 1
+  if [ -n "${BLOOD_LIBLLVM:-}" ]; then
+    llvm_bin="$(dirname -- "$BLOOD_LIBLLVM")/../bin"
+    if [ -x "$llvm_bin/clang" ] && [ -x "$llvm_bin/llvm-profdata" ]; then
+      PATH="$(CDPATH='' cd -P -- "$llvm_bin" && pwd):$PATH"
+      export PATH
+    fi
+  fi
+  profdata=$(command -v llvm-profdata || xcrun --find llvm-profdata 2>/dev/null) && [ -x "$profdata" ]
+}
+
+# Builds the compiler of workspace $2 again with the compiler $1: with ThinLTO, and with a profile of how it
+# checks itself. A profile that has a build in it too gives no faster compiler. Sets built_bin, or returns 1
+# and leaves it alone. The profile stays in the bootstrap cache, so the same sources give the same compiler,
+# and objects made by it stay valid.
+build_with_profile() {
+  plain=$1
+  ws=$2
+  find_profdata || { echo 'bootstrap-venom.sh: found no llvm-profdata, so the compiler is built without a profile' >&2; return 1; }
+  pgo=${persist_root:-$work}/pgo
+  db_pgo=$(stage_db_dir pgo)
+  raw_pgo=$(stage_raw_bin pgo)
+  key=$(cd "$ws" && find . -type f | LC_ALL=C sort | xargs cat | cksum) || return 1
+  if [ ! -s "$pgo/venom.profdata" ] || [ "$(cat "$pgo/key" 2>/dev/null)" != "$key" ]; then
+    rm -rf "$pgo" || return 1
+    mkdir -p "$pgo/raw" && mkdir -m 700 "$pgo/cache" || return 1
+    echo '==> profile: a compiler that counts what it does'
+    (cd "$ws" && BLOOD_STD_STORE=0 BLOOD_LTO=thin BLOOD_PGO_GENERATE="$pgo/raw" "$plain" --db "$db_pgo" build blood.drive.main -o "$pgo/venom-count") || return 1
+    echo '==> profile: it checks itself'
+    (cd "$ws" && BLOOD_STD_STORE=0 BLOOD_JOBS=4 BLOOD_THREADS=4 BLOOD_CACHE_DIR="$pgo/cache" \
+      LLVM_PROFILE_FILE="$pgo/raw/venom-%p-%m.profraw" "$pgo/venom-count" --db "$pgo/db" check .) || return 1
+    "$profdata" merge -o "$pgo/new.profdata" "$pgo/raw"/*.profraw || return 1
+    mv -f "$pgo/new.profdata" "$pgo/venom.profdata" && printf '%s\n' "$key" > "$pgo/key" || return 1
+    rm -rf "$pgo/raw" "$pgo/cache" "$pgo/db" "$pgo/venom-count"
+  fi
+  echo '==> compiler with ThinLTO and the profile'
+  (cd "$ws" && BLOOD_STD_STORE=0 BLOOD_LTO=thin BLOOD_PGO_USE="$pgo/venom.profdata" "$plain" --db "$db_pgo" build blood.drive.main -o "$raw_pgo") || return 1
+  cp -f "$raw_pgo" "$work/venom-pgo$exe" && chmod +x "$work/venom-pgo$exe" || return 1
+  "$work/venom-pgo$exe" --version >/dev/null 2>&1 || return 1
+  built_bin="$work/venom-pgo$exe"
+}
+
 built_bin=""
 std_ws=""
 
@@ -423,6 +472,14 @@ if [ -z "$built_bin" ]; then
     die "the seed is '$("$seed" --version)', but .github/release/seed.json pins $want"
 
   build_two_stages "$seed" || die 'the 2-stage bootstrap failed'
+fi
+
+pgo_wanted=${VENOM_PGO:-}
+if [ -z "$pgo_wanted" ]; then
+  if [ "$is_win" -eq 1 ] || [ -n "${CI:-}" ]; then pgo_wanted=0; else pgo_wanted=1; fi
+fi
+if [ "$pgo_wanted" = 1 ]; then
+  build_with_profile "$built_bin" "$std_ws" || echo 'bootstrap-venom.sh: keeping the compiler without a profile' >&2
 fi
 
 echo '==> std-store'

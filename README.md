@@ -34,6 +34,8 @@ export PATH="$prefix/bin:$PATH"
 export BLOOD_STD_STORE="$prefix/std-store"
 ```
 
+The build takes several minutes. At the end it builds the compiler once more with a profile of its own work, which makes `venom check` and `venom lint` about a fifth faster. Set `VENOM_PGO=0` to leave that out. It needs `llvm-profdata`, and without it you get the compiler as it is.
+
 ## Try a simulation step
 
 ```sh

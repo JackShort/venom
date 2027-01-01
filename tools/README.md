@@ -33,7 +33,7 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 ## Bootstrap, release & verification scripts
 
 - `k2-stage2.sh`, `stage-bootstrap-ws.sh` — stage-2 self-hosting verification and bootstrap staging
-- `bootstrap-venom.sh` — builds Venom and its `std-store` from a checkout, starting from the pinned Blood release
+- `bootstrap-venom.sh` — builds Venom and its `std-store` from a checkout, starting from the pinned Blood release, and ends with a build by profile (`VENOM_PGO=0` leaves that out)
 - `build-linux-compiler-release.sh`, `build-linux-tarballs.sh`, `build-macos-tarball.sh`, `prepare-almalinux8-sysroot.sh`, `linux-glibc228-compat.c` — compiler and tool release builds
 - `release-tarball-lib.sh`, `release-readme.sh` - tarball packaging and generated READMEs (tests live in `apps/bdev/release_readme_tests.blood`; archive verification lives in `blood-dev release-check`)
 - `win-release-readme.md`, `win-release-smoke.sh`, `win-release-targets.tsv` — Windows release packaging and smoke tests
