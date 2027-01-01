@@ -374,6 +374,33 @@ test "pat view binds: a view a call returns of a binding borrows the matched pla
     if errs != 0u64 { fail PvMismatch { msg: "call results" } }
 }
 
+@derive(Copy)
+priv struct PvCell { tag: [u8], n: u64 }
+priv enum PvSlot { Full { cell: PvCell }, Empty { a: u64, b: u64, c: u64 } }
+priv fn pv_lend_cell(c: PvCell) -> view PvCell { c }
+
+/// The same when it runs: a later turn of the loop must not write over what an earlier one lent.
+test "pat view binds: a view a call returns of a binding still looks at its element in later turns" {
+    let two: [u8; 2] = [1u8, 2u8]
+    let one: [u8; 1] = [3u8]
+    let slots: Vec<PvSlot> = [
+        PvSlot.Full { cell: PvCell { tag: two[0..2], n: 11u64 } },
+        PvSlot.Full { cell: PvCell { tag: one[0..1], n: 22u64 } },
+    ]
+    let none = PvCell { tag: one[0..0], n: 0u64 }
+    let first: view PvCell = none
+    let found: view PvCell = none
+    for i in 0u64..slots.len() {
+        match slots[i] {
+            .Full { cell } => if i == 0u64 { first = pv_lend_cell(cell) }
+            .Empty => ()
+        }
+        if slots[i] is .Full { cell } && i == 0u64 { found = pv_lend_cell(cell) }
+    }
+    assert first.n == 11u64 && first.tag.len() == 2u64
+    assert found.n == 11u64 && found.tag.len() == 2u64
+}
+
 /// `line.shown` of a local `line: view Line` is a place of what `line` looks at.
 test "pat view binds: a match behind a view borrows what the view does" {
     let see = "fn see(w: Wrap) -> view Rec from { w } { w.inner }\nstruct Line { rec: Rec, shown: std.Option<Wrap> }\nstruct Book { lines: std.Vec<Line> }\nfn line(b: Book, i: u64) -> view Line from { b } { b.lines[i] }\n"

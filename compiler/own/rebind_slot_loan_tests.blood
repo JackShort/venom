@@ -217,14 +217,6 @@ test "rebind slot loan: overwriting a borrowed-mode aggregate rejects live inlin
             """,
         ),
         (
-            "loop pattern binder call-returned view",
-            """
-            fn f(es: Vec<E>, fb: view P) -> u64 { let r: view P = fb; let i = 0u64;
-            while i < 2u64 { match es[i] { E.A { p } => {
-            if i == 0u64 { r = lend_p(p) } }, E.B => () }; i = i + 1u64 }; r.n }
-            """,
-        ),
-        (
             "loop if-is binder escaped into mut out",
             """
             fn f(es: Vec<E>, fb: view P) -> u64 { let out = OutP { v: fb }; let i = 0u64;
@@ -315,6 +307,15 @@ test "rebind slot loan: inline array slice from a match binder cannot escape its
 
 test "rebind slot loan: referent reborrows and whole-slot non-str reads stay accepted" {
     let cases: Vec<(str, str)> = [
+        // `p` becomes a view of `es[i]` itself (`pat_view_calls.blood`), so no slot is overwritten.
+        (
+            "loop pattern binder call-returned view",
+            """
+            fn f(es: Vec<E>, fb: view P) -> u64 { let r: view P = fb; let i = 0u64;
+            while i < 2u64 { match es[i] { E.A { p } => {
+            if i == 0u64 { r = lend_p(p) } }, E.B => () }; i = i + 1u64 }; r.n }
+            """,
+        ),
         (
             "reborrow through view field of lent holder",
             """
