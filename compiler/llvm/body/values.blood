@@ -431,30 +431,7 @@ pub fn push_make_enum(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
             let layout = e.layout
             let voff = require_variant_payload_offset(m, mut memo.abi, key, vi)?
             let dst_cell = reg_cell(fe, dst)
-            if kind is EnumAbiKind.LargeAggregate { size, align }
-                && tagged_word_triple(m, mut memo.abi, key, size, align)
-            {
-                match tagged_triple_init(m, mut memo.abi, m.enums[row], vi, voff) {
-                    .Word0 | .Word0KeepPayload =>
-                        push_ir_store(mut out, fe, "i64", "0", dst_cell, 8)
-                    .FullZero =>
-                        push_ir_store(mut out, fe, WORD_TRIPLE_TY, "zeroinitializer", dst_cell, 8)
-                }
-            } else if kind is EnumAbiKind.WordPair { .. } {
-                push_tagged_reg_zero(mut out, fe, m, mut memo.abi, key, kind, dst_cell)
-            } else if kind is EnumAbiKind.LargeAggregate { size, align }
-                && m.enums[row].repr is BirRepr.Tag
-                && size > 0
-            {
-                // `BirRepr.Tag` enums may sit inside a `@repr(C, union)`; clear tag-to-payload,
-                // inter-field, and inactive-variant bytes (`BirRepr.Default` stays untouched).
-                push_ir_memset_zero(mut out, fe, dst_cell, align, size)
-            }
-            // The tag is the `%E_` typedef's member 0, at byte 0 of the value.
-            push_ir_store(
-                mut out, fe, llvm_scalar(layout.tag), ir_id("", vi.to_u64()),
-                dst_cell, layout.tag_size,
-            )
+            push_tagged_start(mut out, fe, m, mut memo.abi, key, kind, layout, vi, dst_cell, .Register)?
             let vrepr = variant_layout_repr(m, m.enums[row], vi)
             // H6 excludes WordPair, BirRepr.Tag LargeAggregate, and non-Word0KeepPayload
             // tagged_word_triple variants, so reg_is_dest_field never overlaps bytes zeroed above.
@@ -478,26 +455,59 @@ pub fn push_make_enum(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
     }
 }
 
-/// Zero the full cell of a [[tagged_word_single]] (`1..=8` B), `WordPair` (16 B), or
-/// [[tagged_word_triple]] (24 B) tagged enum without emitting `llvm.memset`. Shared by
-/// `MakeEnum`, `BufPushWithinCap`, and `c_ok_record` so register-passed tagged enums keep one
-/// zeroing rule (including implicit padding bytes between tag and payload) and sub-8-byte
-/// [[tagged_word_single]] cells never write past `size`.
-priv fn push_tagged_reg_zero(
+/// Start variant `vi` of the tagged enum `key` at `ptr`: clear what its fields may leave unwritten,
+/// then write its tag. `MakeEnum` and [[emit_inplace_store_empty]] share it, so a unit variant has the
+/// same bytes whichever of them wrote it. `storage` is as in [[push_tagged_zero]].
+pub fn push_tagged_start(
+    mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo, key: u32,
+    kind: EnumAbiKind, layout: EnumLayout, vi: u32, ptr: str, storage: ValueStorage,
+) fails { BodyGap } {
+    let row = body_enum_row(memo, key)?
+    if kind is EnumAbiKind.LargeAggregate { size, align }
+        && tagged_word_triple(m, mut memo, key, size, align)
+    {
+        let voff = require_variant_payload_offset(m, mut memo, key, vi)?
+        match tagged_triple_init(m, mut memo, m.enums[row], vi, voff) {
+            .Word0 | .Word0KeepPayload => push_ir_store(mut out, fe, "i64", "0", ptr, 8)
+            .FullZero => push_ir_store(mut out, fe, WORD_TRIPLE_TY, "zeroinitializer", ptr, 8)
+        }
+    } else if kind is EnumAbiKind.WordPair { .. } {
+        push_tagged_zero(mut out, fe, m, mut memo, key, kind, ptr, storage)
+    } else if kind is EnumAbiKind.LargeAggregate { size, align }
+        && m.enums[row].repr is BirRepr.Tag
+        && size > 0
+    {
+        // `BirRepr.Tag` enums may sit inside a `@repr(C, union)`; clear tag-to-payload,
+        // inter-field, and inactive-variant bytes (`BirRepr.Default` stays untouched).
+        push_ir_memset_zero(mut out, fe, ptr, align, size)
+    }
+    // The tag is the `%E_` typedef's member 0, at byte 0 of the value.
+    push_ir_store(mut out, fe, llvm_scalar(layout.tag), ir_id("", vi.to_u64()), ptr, layout.tag_size)
+}
+
+/// Zero a [[tagged_word_single]] (`1..=8` B), `WordPair` (up to 16 B), or [[tagged_word_triple]]
+/// (24 B) tagged enum at `ptr` without emitting `llvm.memset`. Shared by `MakeEnum`,
+/// `BufPushWithinCap`, `c_ok_record`, and [[emit_inplace_store_empty]] so register-passed tagged
+/// enums keep one zeroing rule (including implicit padding bytes between tag and payload).
+/// `storage` says what `ptr` is: a `WordPair`'s `Register` cell is the whole 16-byte
+/// [[WORD_PAIR_TY]] carrier ([[reg_alloca_ty_align]]), while a `Slot` or any other place in memory
+/// is only `size` bytes at its own `align`, and a wider store would clear its neighbour.
+priv fn push_tagged_zero(
     mut out: str, fe: FnEmitter, m: BirModule, mut memo: AbiMemo,
-    def: u32, kind: EnumAbiKind, ptr: str,
+    def: u32, kind: EnumAbiKind, ptr: str, storage: ValueStorage,
 ) {
     if kind is EnumAbiKind.WordPair { size, align } {
-        if tagged_word_single(m, mut memo, def, size, align) {
-            match size {
-                1u64 => push_ir_store(mut out, fe, "i8", "0", ptr, align)
-                2u64 => push_ir_store(mut out, fe, "i16", "0", ptr, align)
-                4u64 => push_ir_store(mut out, fe, "i32", "0", ptr, align)
-                8u64 => push_ir_store(mut out, fe, "i64", "0", ptr, align)
-                _ => push_ir_store(mut out, fe, "[$size x i8]", "zeroinitializer", ptr, align)
-            }
-        } else {
+        if storage is ValueStorage.Register && !tagged_word_single(m, mut memo, def, size, align) {
             push_ir_store(mut out, fe, WORD_PAIR_TY, "zeroinitializer", ptr, 8)
+            return
+        }
+        match size {
+            1u64 => push_ir_store(mut out, fe, "i8", "0", ptr, align)
+            2u64 => push_ir_store(mut out, fe, "i16", "0", ptr, align)
+            4u64 => push_ir_store(mut out, fe, "i32", "0", ptr, align)
+            8u64 => push_ir_store(mut out, fe, "i64", "0", ptr, align)
+            16u64 => push_ir_store(mut out, fe, WORD_PAIR_TY, "zeroinitializer", ptr, align)
+            _ => push_ir_store(mut out, fe, "[$size x i8]", "zeroinitializer", ptr, align)
         }
     } else if kind is EnumAbiKind.LargeAggregate { size, align }
         && tagged_word_triple(m, mut memo, def, size, align)

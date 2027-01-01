@@ -1,0 +1,314 @@
+/// End-to-end coverage for a value taken out of an option, moved back on one way out and moved
+/// somewhere else, or dropped, on another. A release build opens such an option in place and writes
+/// its empty value only where the payload stays out, so each shape looks at every place the value may
+/// be in and at what lies behind the option. The payloads are small ones, whose option is narrower in
+/// memory than in a register, and larger ones: checked in the VM, in dev and release programs, and in
+/// dev and release wasm32 cdylibs.
+namespace blood.drive
+
+/// `wrong()` is `0`, or `32 * payload + shape + 1` for the first shape whose answer is wrong.
+priv const MOVED_BACK_FIXTURE: str = """
+namespace moved_back
+
+/// The option the value is taken from, with bytes of another field right behind it, and where it may go.
+struct Held<T> { now: Option<T>, edge: [u8; 8], old: Option<T>, all: Vec<T>, n: u32 }
+enum Seat<T> { Free, Taken { who: T } }
+struct Row<T> { a: Seat<T>, b: Seat<T>, edge: [u8; 8] }
+
+const EDGE: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+
+fn held<T: std.Clone>(v: T) -> Held<T> { Held<T> { now: .Some(v.clone()), edge: EDGE, old: .None, all: [], n: 0u32 } }
+
+fn mark<T: std.Eq>(x: T, v: T, w: T) -> u32 { if x == v { 1u32 } else if x == w { 2u32 } else { 9u32 } }
+
+/// Which of `v` (1) and `w` (2) is in `now`, `old` (tens) and `all` (hundreds).
+fn where_is<T: std.Eq + std.Storable>(f: Held<T>, v: T, w: T) -> u32 {
+    let out = if f.edge == EDGE { 0u32 } else { 90000u32 }
+    if f.now is .Some(x) { out += mark<T>(x, v, w) }
+    if f.old is .Some(x) { out += mark<T>(x, v, w) * 10u32 }
+    for x in f.all { out += mark<T>(x, v, w) * 100u32 }
+    out
+}
+
+/// A field, with a return where the value goes back.
+fn by_if<T: std.Clone + std.Storable>(mut f: Held<T>, way: u32, w: T) {
+    if f.now.take() is .Some(last) {
+        if way == 0u32 { f.now = .Some(move last); return }
+        if way == 1u32 { f.old = .Some(move last) }
+    }
+    f.now = .Some(w.clone())
+}
+/// The conditions read the value and the place it goes to.
+fn by_read<T: std.Clone + std.Eq + std.Storable>(mut f: Held<T>, same: T, w: T) {
+    if f.now.take() is .Some(last) {
+        if last == same || (f.n == 7u32 && !(last == w)) { f.now = .Some(move last); return }
+        if f.n == 0u32 || f.old is .None { f.old = .Some(move last) }
+    }
+    f.now = .Some(w.clone())
+}
+fn by_match<T: std.Clone + std.Storable>(mut f: Held<T>, way: u32, w: T) -> u32 {
+    match f.now.take() {
+        .Some(last) => {
+            if way == 0u32 { f.now = .Some(move last); return 5u32 }
+            if way == 1u32 { f.old = .Some(move last) }
+            f.n += 1u32
+        }
+        .None => { f.n += 2u32 }
+    }
+    f.now = .Some(w.clone())
+    f.n
+}
+fn by_arms<T: std.Storable>(mut f: Held<T>, way: u32) {
+    match f.now.take() {
+        .Some(last) => match way {
+            0u32 => { f.now = .Some(move last) }
+            1u32 => { f.old = .Some(move last) }
+            2u32 => { f.all.push(move last) }
+            _ => ()
+        }
+        .None => ()
+    }
+}
+fn by_let<T: std.Storable>(mut f: Held<T>, way: u32) {
+    let .Some(last) = f.now.take() else { return }
+    f.n += 1u32
+    if way == 0u32 { f.now = .Some(move last); return }
+    if way == 1u32 { f.old = .Some(move last); return }
+    if way == 2u32 { f.all.push(move last) }
+}
+fn by_replace<T: std.Clone + std.Storable>(mut f: Held<T>, way: u32, w: T) {
+    if std.mem.replace(mut f.now, .None) is .Some(last) {
+        if way == 0u32 { f.now = .Some(move last); return }
+        if way == 1u32 { f.old = .Some(move last) }
+    }
+    f.now = .Some(w.clone())
+}
+fn by_mem_take<T: std.Clone + std.Storable>(mut f: Held<T>, way: u32, w: T) {
+    if std.mem.take(mut f.now) is .Some(last) {
+        if way == 0u32 { f.now = .Some(move last); return }
+        if way == 1u32 { f.old = .Some(move last) }
+    }
+    f.now = .Some(w.clone())
+}
+/// `continue`, `break` and the end of the body each leave the value elsewhere.
+fn by_loop<T: std.Clone + std.Storable>(mut f: Held<T>, stop: u32, w: T) {
+    for i in 0u32..6u32 {
+        let .Some(last) = f.now.take() else { f.now = .Some(w.clone()); continue }
+        if i % 3u32 == 0u32 { f.now = .Some(move last); continue }
+        if i == stop { f.old = .Some(move last); break }
+        f.all.push(move last)
+    }
+}
+fn by_while<T: std.Storable>(mut f: Held<T>, rounds: u32) -> u32 {
+    let i = 0u32
+    while f.now.take() is .Some(last) {
+        i += 1u32
+        if i < rounds { f.now = .Some(move last); continue }
+        if i == rounds { f.old = .Some(move last) }
+    }
+    i
+}
+fn by_chain<T: std.Clone + std.Storable>(mut f: Held<T>, way: u32, w: T) {
+    if f.n == 0u32 && f.now.take() is .Some(last) && way < 9u32 {
+        if way == 0u32 { f.now = .Some(move last); return }
+        if way == 1u32 { f.old = .Some(move last) } else if way == 2u32 { f.all.push(move last) }
+    } else if f.old.take() is .Some(last) {
+        if way == 9u32 { f.old = .Some(move last); return }
+        f.all.push(move last)
+    }
+    f.now = .Some(w.clone())
+}
+/// Out of the function, whole or inside another value.
+fn by_return<T: std.Clone + std.Storable>(mut f: Held<T>, way: u32, w: T) -> T {
+    let .Some(last) = f.now.take() else { return w.clone() }
+    if way == 0u32 { f.now = .Some(move last); return w.clone() }
+    last
+}
+fn by_pair<T: std.Storable>(mut f: Held<T>, way: u32) -> Option<(T, u32)> {
+    let .Some(last) = f.now.take() else { return .None }
+    if way == 0u32 { f.now = .Some(move last); return .None }
+    f.n += 1u32
+    .Some((move last, f.n))
+}
+/// A local instead of a field.
+fn by_local<T: std.Clone + std.Storable>(v: T, w: T, way: u32) -> Held<T> {
+    let f = held<T>(w)
+    let mine: Option<T> = .Some(v.clone())
+    let other: Option<T> = .None
+    for i in 0u32..3u32 {
+        if mine.take() is .Some(last) {
+            if i < way { mine = .Some(move last); continue }
+            other = .Some(move last)
+        }
+    }
+    f.now = move mine
+    f.old = move other
+    f
+}
+/// An element of a list, whose neighbour comes right behind it.
+fn by_element<T: std.Storable>(mut row: Vec<Option<T>>, at: u64, to: u64, back: bool) {
+    if row[at].take() is .Some(last) {
+        if back { row[at] = .Some(move last); return }
+        row[to] = .Some(move last)
+    }
+}
+/// Two options open at once.
+fn by_two<T: std.Storable>(mut f: Held<T>, way: u32) {
+    let .Some(a) = f.now.take() else { return }
+    let .Some(b) = f.old.take() else { f.now = .Some(move a); return }
+    if way == 0u32 { f.now = .Some(move a); f.old = .Some(move b); return }
+    if way == 1u32 { f.now = .Some(move b); f.old = .Some(move a); return }
+    f.all.push(move b)
+    f.all.push(move a)
+}
+/// Another enum with an empty variant.
+fn by_seat<T: std.Clone + std.Storable>(mut r: Row<T>, way: u32) {
+    if std.mem.replace(mut r.a, .Free) is .Taken { who } {
+        if way == 0u32 { r.a = .Taken { who: move who }; return }
+        if way == 1u32 { r.b = .Taken { who: move who } }
+    }
+}
+
+/// `0`, or the first shape that went wrong, counted from 1.
+fn answers<T: std.Clone + std.Eq + std.Storable>(v: T, w: T) -> u32 {
+    for way in 0u32..4u32 {
+        let moved: u32 = match way { 0u32 => 1u32, 1u32 => 12u32, _ => 2u32 }
+        let left: u32 = match way { 0u32 => 1u32, 1u32 => 10u32, 2u32 => 100u32, _ => 0u32 }
+        let f = held<T>(v); by_if<T>(mut f, way, w)
+        if where_is<T>(f, v, w) != moved { return 1u32 }
+        f = held<T>(v); by_read<T>(mut f, if way == 0u32 { v } else { w }, w)
+        if where_is<T>(f, v, w) != (if way == 0u32 { 1u32 } else { 12u32 }) { return 2u32 }
+        f = held<T>(v)
+        if by_match<T>(mut f, way, w) != (if way == 0u32 { 5u32 } else { 1u32 }) || where_is<T>(f, v, w) != moved { return 3u32 }
+        f = held<T>(v); by_arms<T>(mut f, way)
+        if where_is<T>(f, v, w) != left { return 4u32 }
+        f = held<T>(v); by_let<T>(mut f, way)
+        if where_is<T>(f, v, w) != left { return 5u32 }
+        f = held<T>(v); by_replace<T>(mut f, way, w)
+        if where_is<T>(f, v, w) != moved { return 6u32 }
+        f = held<T>(v); by_mem_take<T>(mut f, way, w)
+        if where_is<T>(f, v, w) != moved { return 7u32 }
+        f = held<T>(v); by_loop<T>(mut f, if way == 0u32 { 9u32 } else { 1u32 }, w)
+        if where_is<T>(f, v, w) != (if way == 0u32 { 302u32 } else { 10u32 }) { return 8u32 }
+        f = held<T>(v)
+        if by_while<T>(mut f, way) != (if way == 0u32 { 1u32 } else { way }) || where_is<T>(f, v, w) != (if way == 0u32 { 0u32 } else { 10u32 }) { return 9u32 }
+        f = held<T>(v); by_chain<T>(mut f, way, w)
+        if where_is<T>(f, v, w) != (if way == 2u32 { 102u32 } else { moved }) { return 10u32 }
+        f = held<T>(v); f.n = 1u32; f.old = .Some(w.clone()); by_chain<T>(mut f, way + 8u32, w)
+        if where_is<T>(f, v, w) != (if way == 1u32 { 21u32 } else { 202u32 }) { return 11u32 }
+        f = held<T>(v)
+        let got = by_return<T>(mut f, way, w)
+        if mark<T>(got, v, w) != (if way == 0u32 { 2u32 } else { 1u32 }) || where_is<T>(f, v, w) != (if way == 0u32 { 1u32 } else { 0u32 }) { return 12u32 }
+        f = held<T>(v)
+        let pair: u32 = if by_pair<T>(mut f, way) is .Some(p) { mark<T>(p.0, v, w) + p.1 * 10u32 } else { 0u32 }
+        if pair + where_is<T>(f, v, w) * 100u32 != (if way == 0u32 { 100u32 } else { 11u32 }) { return 13u32 }
+        f = by_local<T>(v, w, way)
+        if where_is<T>(f, v, w) != (if way == 3u32 { 1u32 } else { 10u32 }) { return 14u32 }
+        f = held<T>(v); f.old = .Some(w.clone()); by_two<T>(mut f, way)
+        if where_is<T>(f, v, w) != (match way { 0u32 => 21u32, 1u32 => 12u32, _ => 300u32 }) { return 15u32 }
+        f = held<T>(v); by_two<T>(mut f, way)
+        if where_is<T>(f, v, w) != 1u32 { return 16u32 }
+        let row: Vec<Option<T>> = [.Some(v.clone()), .Some(w.clone()), .None, .Some(w.clone())]
+        by_element<T>(mut row, 0u64, 2u64, way == 0u32)
+        let seen = 0u32
+        for x in row { seen = seen * 10u32 + (if x is .Some(y) { mark<T>(y, v, w) } else { 0u32 }) }
+        if seen != (if way == 0u32 { 1202u32 } else { 212u32 }) { return 17u32 }
+        let r = Row<T> { a: .Taken { who: v.clone() }, b: .Taken { who: w.clone() }, edge: EDGE }
+        by_seat<T>(mut r, way)
+        let a: u32 = if r.a is .Taken { who } { mark<T>(who, v, w) } else { 0u32 }
+        let b: u32 = if r.b is .Taken { who } { mark<T>(who, v, w) } else { 0u32 }
+        if a * 10u32 + b != (match way { 0u32 => 12u32, 1u32 => 1u32, _ => 2u32 }) || r.edge != EDGE { return 18u32 }
+    }
+    0u32
+}
+
+@derive(Eq)
+struct One { a: u32 }
+@derive(Eq)
+struct Two { a: u32, b: f32 }
+@derive(Eq)
+struct Nine { a: [u8; 9] }
+@derive(Eq)
+struct Big { goal: u32, cost: Vec<u32>, worn: bool }
+struct Kept { c: std.Cow<Big> }
+impl std.Eq for Kept {
+    fn eq(a: Kept, b: Kept) -> bool { a.c.view().goal == b.c.view().goal && a.c.view().cost.len() == 3u64 }
+}
+
+fn big(n: u32) -> Big { Big { goal: n, cost: [n, n + 1u32, n + 2u32], worn: false } }
+fn kept(n: u32) -> Kept { Kept { c: std.Cow.new(big(n)) } }
+
+fn wrong() -> u32 {
+    let first: [u32; 5] = [
+        answers<One>(One { a: 1u32 }, One { a: 2u32 }),
+        answers<Two>(Two { a: 1u32, b: 3.0f32 }, Two { a: 2u32, b: 4.0f32 }),
+        answers<Nine>(Nine { a: [1u8; 9] }, Nine { a: [2u8; 9] }),
+        answers<str>("one", "a text too long to be kept inside its own value"),
+        answers<Kept>(kept(1u32), kept(2u32)),
+    ]
+    for k in 0u64..5u64 { if first[k] != 0u32 { return 32u32 * k.to_u32() + first[k] } }
+    0u32
+}
+
+/// Every copy made on the way is gone again, so the first handles are the only ones. The VM counts no
+/// handles, so only a built program asks.
+fn leaked() -> u32 {
+    let v = kept(1u32)
+    let w = kept(2u32)
+    let bad = answers<Kept>(v, w)
+    if bad != 0u32 || !v.c.is_unique() || !w.c.is_unique() { 255u32 } else { 0u32 }
+}
+
+@export("moved_back_main")
+pub fn moved_back_main() -> u32 { let bad = wrong(); if bad != 0u32 { bad } else { leaked() } }
+
+pub fn main() -> u8 { moved_back_main().to_u8() }
+
+test "each shape leaves the value where it was put" { assert wrong() == 0u32 }
+"""
+
+@timeout(secs: 300)
+test "e2e: a value taken out of an option and moved back on one way out is where each way put it in the VM and in dev and release programs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-moved-back")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+
+        let (root, db, std_lib, std_id) = sc_stage(dir, "moved_back", MOVED_BACK_FIXTURE)?
+        tgt_test_with_std(db, root, "main.blood", .Vm, 1, mut std_lib, std_id)?
+        for dev in [true, false] {
+            let out = "$dir/out/moved-back-$dev"
+            sc_build(mut std_lib, std_id, db, root, .Build { entry: "moved_back.main", out: out.clone(), dev })?
+            let ran = std.sys.Process.run_status(std.sys.command(out))?
+            assert ran.status is .Code { code: 0 }
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "e2e: a value taken out of an option and moved back on one way out is where each way put it in dev and release wasm32 cdylibs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        if !bp_have_wasm_ld() { std.test.skip("requires wasm-ld"); return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-moved-back-wasm")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+
+        let (root, db, std_lib, std_id) = sc_stage(dir, "moved_back", MOVED_BACK_FIXTURE)?
+        let outs: Vec<str> = []
+        for dev in [true, false] {
+            let out = "$dir/moved-back-$dev.wasm"
+            sc_build(mut std_lib, std_id, db, root, .Build { entry: "moved_back", out: out.clone(), target: "wasm32-unknown-unknown", kind: .CDylib, dev })?
+            assert bp_wasm_magic(std.sys.Fs.read(out)?.view_of())
+            outs.push(out)
+        }
+        if bt_js_runtime() is .Some(js) {
+            let script = "const fs = require('node:fs'); for (const path of process.argv.slice(-2)) { const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(path)), {}).exports; if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors(); const wrong = e.moved_back_main(); if (wrong !== 0) process.exit(wrong); }"
+            let ran = std.sys.Process.run_status(std.sys.argv_command([js, "-e", script, outs[0].clone(), outs[1].clone()]))?
+            assert ran.status is .Code { code: 0 }
+        } else { bt_skip_no_js(dir) }
+    }
+}

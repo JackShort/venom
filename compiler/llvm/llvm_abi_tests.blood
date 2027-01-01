@@ -1229,8 +1229,41 @@ test "8-byte default tagged enums cross 64-bit fastcc in one non-noundef word" {
     ] {
         let z: str = ""
         let k = EnumAbiKind.WordPair { size: sz, align: al }
-        push_tagged_reg_zero(mut z, fe, m, mut m64.abi, def, k, "%p")
+        push_tagged_zero(mut z, fe, m, mut m64.abi, def, k, "%p", .Register)
         assert z == want
+    }
+    // In memory the same enum is only `size` bytes, on every target: a 16-byte store would clear
+    // whatever the next field holds.
+    for (sz, al, want) in [
+        (8u64, 4u64, "  store i64 0, ptr %p, align 4\n"),
+        (12u64, 4u64, "  store [12 x i8] zeroinitializer, ptr %p, align 4\n"),
+        (16u64, 4u64, "  store { i64, i64 } zeroinitializer, ptr %p, align 4\n"),
+        (16u64, 8u64, "  store { i64, i64 } zeroinitializer, ptr %p, align 8\n"),
+    ] {
+        let k = EnumAbiKind.WordPair { size: sz, align: al }
+        let in_mem: str = ""
+        push_tagged_zero(mut in_mem, fe, m, mut m32.abi, 2u32, k, "%p", .Slot)
+        assert in_mem == want
+        let in_reg: str = ""
+        push_tagged_zero(mut in_reg, fe, m, mut m32.abi, 2u32, k, "%p", .Register)
+        assert in_reg == "  store { i64, i64 } zeroinitializer, ptr %p, align 8\n"
+    }
+    // So an option opened in place gets its empty value no wider than it is: `Option<[u32; 2]>` on
+    // B64 and `Option<u32>` on B32, both of which stage in the 16-byte carrier.
+    for (target, def, want) in [
+        (LlvmTarget.X86_64Linux, 15u32, "  store [12 x i8] zeroinitializer, ptr %p, align 4\n  store i8 0, ptr %p, align 1\n"),
+        (LlvmTarget.Wasm32Unknown, 2u32, "  store i64 0, ptr %p, align 4\n  store i8 0, ptr %p, align 1\n"),
+    ] {
+        let pm = emit_memo_for(m, target)
+        let plan = InplaceEnumPlan {
+            plan_id: 0u64, place: BirPlace { root: 0u32, projections: [] }, is_dynamic: false, p_byte_off: 0u64,
+            enum_hash: def, enum_ty: 10u32, pay_ty: 2u32, empty_v: 0u32, some_v: 1u32, pay_off: 4u64,
+            kind: .Tagged, niche_size: 0u64, niche_empty_raw: 0u64, bb_take: 0u64, bb_extract: 1u64,
+            take_flat: 0u64, tag_flat: 1u64, r_tag: 0u32, slot_old: .None, slot_pay: 0u32, opt_ptr: "%p",
+        }
+        let empty: str = ""
+        emit_inplace_store_empty(mut empty, fe, m, mut pm, plan)?
+        assert empty == want
     }
     let ld6: str = ""
     push_abi_load(mut ld6, fe, m, mut m64.abi, "%v6", w1, 33u32, "%src", 2u64)
