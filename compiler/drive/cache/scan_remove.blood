@@ -816,14 +816,13 @@ priv fn hc_scan_root(
     mut report: HostCachePruneReport,
     mut items: Vec<HostCacheItem>,
     mut trash: Vec<HcTrashItem>,
-) -> u64 needs { std.os.Libc } fails { HostCacheError } {
+) needs { std.os.Libc } fails { HostCacheError } {
     let entries = try { root.list_dir()? } catch {
         std.os.Errno { code } => {
-            if code == std.os.ENOENT { return 0u64 }
+            if code == std.os.ENOENT { return }
             fail hc_root_errno(spec.path, code)
         }
     }
-    let leased_bytes: u64 = 0u64
     let allow_trash = hc_allow_trash_for_target(std.os.target(), spec, overlaps_pkgs, overlaps_thinlto)
     for e in entries {
         if e.name == "." || e.name == ".." { continue }
@@ -864,16 +863,12 @@ priv fn hc_scan_root(
             (meta.len, hc_last_used_ns(st))
         }
         report.total_before = hc_sat_add_u64(report.total_before, size)
-        if item_needs_objs_lease(spec, kind, e.name) {
-            leased_bytes = hc_sat_add_u64(leased_bytes, size)
-        }
         report.scanned_entries = report.scanned_entries + 1u64
         let eligible = if grace_ns <= 0i64 { true } else { last_ns <= cutoff && last_ns < std.i64.MAX }
         if eligible {
             items.push(HostCacheItem { root_idx: ri, name: e.name.clone(), kind, size, last_ns })
         }
     }
-    leased_bytes
 }
 
 priv fn hc_scan_root_raw(
@@ -889,7 +884,7 @@ priv fn hc_scan_root_raw(
     mut report: HostCachePruneReport,
     mut items: Vec<HostCacheItem>,
     mut trash: Vec<HcTrashItem>,
-) -> u64 needs { std.os.Libc } fails { HostCacheError } {
+) needs { std.os.Libc } fails { HostCacheError } {
     let root = std.os.DirFd.from_raw(raw)
     defer { let _: i32 = std.os.DirFd.into_raw(move root) }
     hc_scan_root(spec, ri, root, overlaps_pkgs, overlaps_thinlto, overlaps_k2, grace_ns, cutoff, ancestor_guard, mut report, mut items, mut trash)?
@@ -908,9 +903,8 @@ priv fn hc_prune_roots_unlocked(
     grace_ns: i64,
     now_ns: i64,
     dry_run: bool,
-    objs_busy_since: Option<i64>,
     mut ws: WsPruneInput,
-) -> PrunePassOutcome needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+) -> HostCachePruneReport needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
     let report = HostCachePruneReport {}
     let items: Vec<HostCacheItem> = []
     let trash: Vec<HcTrashItem> = []
@@ -963,7 +957,6 @@ priv fn hc_prune_roots_unlocked(
         }
     }
     let objs_owner_raw: i32 = HC_FD_NONE
-    let objs_bytes: u64 = 0u64
     for ri in 0u64..n {
         if skipped[ri] { continue }
         let raw = hc_slot_raw_fd(open_fds[ri], ldir_raw)
@@ -971,8 +964,7 @@ priv fn hc_prune_roots_unlocked(
         if eff_specs[ri].objs_lease is .Owner && objs_owner_raw < 0i32 {
             objs_owner_raw = raw
         }
-        let root_objs = hc_scan_root_raw(eff_specs[ri], ri, raw, eff_overlaps_pkgs[ri], eff_overlaps_thinlto[ri], eff_overlaps_k2[ri], grace_ns, cutoff, ancestor_guard, mut report, mut items, mut trash)?
-        objs_bytes = hc_sat_add_u64(objs_bytes, root_objs)
+        hc_scan_root_raw(eff_specs[ri], ri, raw, eff_overlaps_pkgs[ri], eff_overlaps_thinlto[ri], eff_overlaps_k2[ri], grace_ns, cutoff, ancestor_guard, mut report, mut items, mut trash)?
     }
     let has_ws = ws_input_has_ws(ws)
     let sweep_locks = !dry_run && (ws.locks_raw >= 0 || (has_ws && ws_can_sweep_locks(ws)))
@@ -995,14 +987,14 @@ priv fn hc_prune_roots_unlocked(
             }
         }
         ws_sweep_trash(mut ws, ws_scan)
+        sweep_objs_live_leases(objs_owner_raw, now_ns)
     }
     report.remaining_bytes = report.total_before
     let mode: CacheEvictMode = if dry_run { .DryRun } else { .Apply }
-    let objs_skipped_busy = false
     // Tier 0: always reclaim retired `v1/tmp/stale-*` directories past grace before checking cap.
     for item in items.view_of() {
         if item.kind is .StaleTmp {
-            evict_cache_item(item, eff_specs, open_fds, ldir_raw, eff_overlaps_pkgs, eff_overlaps_thinlto, mode, mut report)
+            let _ = evict_cache_item(item, eff_specs, open_fds, ldir_raw, eff_overlaps_pkgs, eff_overlaps_thinlto, mode, .Plain, mut report)
         }
     }
     // Tier 1a: even under cap, reclaim proven-deleted worktrees (> 1 h) and old formats (> 7 d).
@@ -1025,12 +1017,7 @@ priv fn hc_prune_roots_unlocked(
             items.sort_by(|a: HostCacheItem, b: HostCacheItem| -> Ordering { hc_item_order(a, b) })
             ws_scan.items.sort_by(|a: WsTier2Item, b: WsTier2Item| -> Ordering { ws_tier2_order(a, b) })
             let held = WsHeldFmt {}
-            let objs_lease = ObjsPruneLease {
-                owner_raw: objs_owner_raw,
-                objs_bytes,
-                busy_since_ns: objs_busy_since,
-            }
-            let deferred_objs_bytes: u64 = 0u64
+            let objs_evict = ObjsEvict { owner_raw: objs_owner_raw }
             let hi: u64 = 0
             let wi: u64 = 0
             let hlen = items.len()
@@ -1056,27 +1043,39 @@ priv fn hc_prune_roots_unlocked(
                         last_ns: ws_scan.items[wi].last_ns,
                     }
                     wi += 1
+                    objs_evict_close(mut objs_evict)
                     ws_evict_tier2_item(mut ws, mut ws_scan, mut held, witem, mode, mut report)
                 } else {
                     let hitem = items[hi]
-                    let needs_objs_lease = (mode is .Apply)
+                    let leased = (mode is .Apply)
                         && item_needs_objs_lease(eff_specs[hitem.root_idx], hitem.kind, hitem.name)
-                    if !needs_objs_lease || ensure_objs_prune_lease(mut objs_lease, mut held, max_bytes, report.remaining_bytes, now_ns, mut report) {
-                        evict_cache_item(hitem, eff_specs, open_fds, ldir_raw, eff_overlaps_pkgs, eff_overlaps_thinlto, mode, mut report)
-                    } else if objs_lease.state is .Busy {
-                        deferred_objs_bytes = hc_sat_add_u64(deferred_objs_bytes, hitem.size)
+                    if leased {
+                        // A slice may pause; never keep a cached `v1/ws` store lock across it.
+                        ws_held_close(mut held)
+                    } else {
+                        objs_evict_close(mut objs_evict)
+                    }
+                    let how: Option<ObjsEvictHow> = if leased {
+                        objs_evict_admit(mut objs_evict, hitem, now_ns)
+                    } else {
+                        .Some(.Plain)
+                    }
+                    let evicted = how is .Some(h)
+                        && evict_cache_item(hitem, eff_specs, open_fds, ldir_raw, eff_overlaps_pkgs, eff_overlaps_thinlto, mode, h, mut report)
+                    if leased && !evicted {
+                        objs_evict.deferred_bytes = hc_sat_add_u64(objs_evict.deferred_bytes, hitem.size)
                     }
                     hi += 1
                 }
             }
-            objs_skipped_busy = objs_lease.state is .Busy
             // Release Tier 2 locks before Tier 3 whole-store retirement and unmanaged scanning.
             // Interleaved `ws_evict_tier2_item` calls above probe `v1/ws` strictly non-blocking.
-            release_objs_prune_lease(move objs_lease)
+            let deferred_objs_bytes = release_objs_evict(move objs_evict)
+            if deferred_objs_bytes > 0u64 { report.skipped_busy_stores = report.skipped_busy_stores + 1 }
             ws_held_close(mut held)
             // Tier 3: retire whole unlocked `f<N>` stores (`N <= CACHE_FORMAT` first).
-            // Reserve eligible `objs/` bytes deferred while `.lease.lock` was busy so live
-            // workspace stores are not retired instead of waiting for `objs/` to drain.
+            // Reserve eligible `objs/` bytes kept for live builds so idle workspace stores are not
+            // retired in their place.
             let tier3_target = hc_sat_add_u64(target_bytes, deferred_objs_bytes)
             if report.remaining_bytes > tier3_target && ws_scan.fmts.len() > 0 {
                 ws_evict_tier3(mut ws, mut ws_scan, tier3_target, grace_ns, cutoff, mode, mut report)
@@ -1102,7 +1101,7 @@ priv fn hc_prune_roots_unlocked(
         }
         report.unmanaged_bytes = ws_measure_unmanaged(ws, tracked_ids, ws_scan.tracked_fmt_ids)
     }
-    PrunePassOutcome { report, objs_skipped_busy }
+    report
 }
 
 @derive(Copy, std.Eq)
@@ -1148,16 +1147,22 @@ priv fn evict_cache_item(
     overlaps_pkgs: view Vec<bool>,
     overlaps_thinlto: view Vec<bool>,
     mode: CacheEvictMode,
+    how: ObjsEvictHow,
     mut report: HostCachePruneReport,
-) needs { std.os.Libc, std.sys.Fs } {
+) -> bool needs { std.os.Libc, std.sys.Fs } {
     let removed = match mode {
         .DryRun => true
         .Apply => {
             let raw = hc_slot_raw_fd(open_fds[item.root_idx], ldir_raw)
-            if raw < 0i32 { return }
+            if raw < 0i32 { return false }
             let root = std.os.DirFd.from_raw(raw)
-            let overlap = RootOverlap { pkg: overlaps_pkgs[item.root_idx], thinlto: overlaps_thinlto[item.root_idx] }
-            let ok = remove_item_for_spec(root, specs[item.root_idx], item, overlap)
+            let ok = match how {
+                .Unclaimed(bound) => remove_unclaimed_file(root, item.name, bound)
+                .Plain => {
+                    let overlap = RootOverlap { pkg: overlaps_pkgs[item.root_idx], thinlto: overlaps_thinlto[item.root_idx] }
+                    remove_item_for_spec(root, specs[item.root_idx], item, overlap)
+                }
+            }
             let _: i32 = std.os.DirFd.into_raw(move root)
             ok
         }
@@ -1167,4 +1172,5 @@ priv fn evict_cache_item(
         report.freed_bytes = hc_sat_add_u64(report.freed_bytes, item.size)
         report.remaining_bytes = hc_sat_sub_u64(report.remaining_bytes, item.size)
     }
+    removed
 }

@@ -3443,7 +3443,7 @@ test "hc_prune_roots_unlocked: Incomplete ancestor guard skips recursive pkgs an
         let guard: HcAncestorGuard = HcAncestorGuard.Incomplete
         let no_ws = WsPruneInput {}
         let no_excl_ids: Vec<std.sys.FileId> = []
-        let rep = hc_prune_roots_unlocked(roots, open_fds, HC_FD_NONE, overlaps, overlaps_thin, no_excl_ids, Option<std.sys.FileId>.None, guard, 0u64, 0i64, std.rt.wall_ns(), false, .None, mut no_ws)?.report
+        let rep = hc_prune_roots_unlocked(roots, open_fds, HC_FD_NONE, overlaps, overlaps_thin, no_excl_ids, Option<std.sys.FileId>.None, guard, 0u64, 0i64, std.rt.wall_ns(), false, mut no_ws)?
         assert rep.total_before == 100u64 && rep.scanned_entries == 1u64
         assert rep.removed_entries == 1u64 && rep.freed_bytes == 100u64
         assert !(std.sys.Fs.exists(obj) ?? true)
@@ -4853,35 +4853,84 @@ priv fn objs_test_chmod(path: str, mode: u32) needs { std.os.Libc } fails { std.
     std.os.fchmod(fd.borrow().raw_fd(), mode)?
 }
 
-priv fn objs_test_wait_gate_busy(objs: str) -> bool needs { std.os.Libc, std.sys.Fs } {
-    let .Ok(dfd) = (try std.os.DirFd.open_dir_nofollow(objs)) else { return false }
-    defer std.os.DirFd.close_quiet(move dfd)
-    for _ in 0u64..1000u64 {
-        if objs_test_lock_is_busy(dfd, OBJS_GATE_LOCK_LEAF, .SharedNonBlocking) {
-            return true
-        }
-        provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(5)) }
-    }
-    false
+priv fn objs_test_old_ns(hours: i64) -> i64 { std.rt.wall_ns() - hours * 3_600_000_000_000i64 }
+
+/// Writes a shared-cache blob last used (`atime` and `mtime`) at `used_ns`.
+priv fn objs_test_plant(path: str, size: u64, used_ns: i64) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Fs.remove(path) ?? ()
+    hc_test_write_sized(path, size, 7)?
+    objs_test_chmod(path, 0o400u32)?
+    // Last: from here on a pruner running beside the test may take the entry.
+    let at: std.sys.FileTime = .At { value: std.time.Timestamp { ns: used_ns } }
+    std.sys.Fs.set_times(path, at, at)?
 }
 
-test "objs_lease: shared readers, read-only, busy skip, stamp cooldown, and turnstile gate" {
+priv fn objs_test_live_files(objs: str) -> u64 needs { std.sys.Fs } {
+    ((try std.sys.Fs.list("$objs/$OBJS_LIVE_DIR_LEAF")).ok() ?? return 0u64).len()
+}
+
+/// Opens and locks `.lease.lock` the way a compiler from before `.leases/` prunes.
+priv fn objs_test_old_pruner_gets_in(objs: std.os.DirFd) -> bool needs { std.os.Libc, std.sys.Fs } {
+    match acquire_dir_lock(objs, OBJS_LEASE_LOCK_LEAF, .ReadWriteCreate, .OwnerPrivate, .ExclusiveNonBlocking) {
+        .Acquired(fd) => {
+            unlock_and_close_raw(std.os.into_raw(move fd))
+            true
+        }
+        .Busy | .Missing | .Unavailable => false
+    }
+}
+
+priv fn objs_test_env(cache: str) -> Vec<(str, Option<str>)> needs { std.os.Libc } {
+    let saved = bp_save_env([
+        "BLOOD_CACHE_DIR", "HOME", "XDG_CACHE_HOME", "BLOOD_OBJ_CACHE",
+        "BLOOD_PKG_CACHE", "BLOOD_CACHE_MAX_GB", "BLOOD_RT_NOCACHE",
+    ])
+    for k in ["BLOOD_OBJ_CACHE", "BLOOD_PKG_CACHE", "BLOOD_CACHE_MAX_GB", "BLOOD_RT_NOCACHE"] {
+        bp_unsetenv(k)
+    }
+    blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache)
+    saved
+}
+
+/// Runs `rounds` builds one after the other, each of which hits an old entry of `objs`. Answers
+/// `false` when one cannot register or loses an entry it has claimed.
+priv fn objs_test_overlapping_builds(objs: str, rounds: u64) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let dir = match move (try std.os.DirFd.open_dir_nofollow(objs)) { .Ok(fd) => fd, .Err(_) => return false }
+    defer std.os.DirFd.close_quiet(move dir)
+    let obj = "$objs/o${HC_HEX_9}.o"
+    for n in 0u64..rounds {
+        let mine = lease_objs_dir(dir, .ReadWrite, std.rt.wall_ns()) ?? return false
+        defer release_objs_read_lease(move mine)
+        let planted: Option<()> = try objs_test_plant(obj, 700, objs_test_old_ns(40))
+        if mine.live_dir_raw < 0i32 || planted is .None { return false }
+        if n % 2u64 == 0u64 { provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(1)) } }
+        if blood.emit.emit_claim_host_hit(obj) is .Some(_) {
+            provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(2)) }
+            if !(std.sys.Fs.exists(obj) ?? false) { return false }
+        }
+    }
+    true
+}
+
+priv fn objs_test_prune(
+    max_bytes: u64, scope: HostCacheRootScope, dry_run: bool = false,
+) -> HostCachePruneReport needs { std.os.Libc, std.sys.Fs } fails { HostCacheError } {
+    let ctx = hc_ctx_new(hc_current_env())
+    hc_prune_configured(max_bytes, 0, std.rt.wall_ns(), dry_run, scope, true, 0, mut ctx)?
+}
+
+test "objs_lease: registration, sealed lock, read-only holds, and unusable lock files" {
     // Pure policy checks (run on every host including Windows).
-    let t0: i64 = 10_000_000_000_000i64
-    assert !objs_gate_wanted(1250, 1000, 1250, .None, t0)
-    assert objs_gate_wanted(1251, 1000, 1251, .None, t0)
-    assert objs_gate_wanted(1, 0, 1, .None, t0)
-    assert !objs_gate_wanted(0, 0, 0, .None, t0)
-    assert !objs_gate_wanted(std.u64.MAX, std.u64.MAX, std.u64.MAX, .None, t0)
-    assert !objs_gate_wanted(1100, 1000, 1000, .Some(t0), t0 + OBJS_GATE_OVERDUE_NS + 1)
-    assert !objs_gate_wanted(1100, 1000, 1100, .Some(t0), t0 + OBJS_GATE_OVERDUE_NS)
-    assert objs_gate_wanted(1100, 1000, 1100, .Some(t0), t0 + OBJS_GATE_OVERDUE_NS + 1)
-    assert !objs_gate_wanted(1100, 1000, 1100, .Some(t0 + 100), t0)
-    assert next_objs_busy_since(false, 2000, 1000, .Some(t0), t0 + 10) is .None
-    assert next_objs_busy_since(true, 1000, 1000, .Some(t0), t0 + 10) is .None
-    assert next_objs_busy_since(true, 1100, 1000, .None, t0) == .Some(t0)
-    assert next_objs_busy_since(true, 1100, 1000, .Some(t0), t0 + 600) == .Some(t0)
-    assert next_objs_busy_since(true, 1100, 1000, .Some(t0 + 600), t0) == .Some(t0)
+    let t0: i64 = 1_800_000_000_000_000_000i64
+    assert objs_evict_bound(.None, t0) is .Idle
+    assert objs_evict_bound(.Some(t0 - 5i64), t0) == .UsedBefore(t0 - 5i64 - OBJS_LIVE_SLACK_NS)
+    assert objs_evict_bound(.Some(t0 + 5i64), t0) == .UsedBefore(t0 - OBJS_LIVE_SLACK_NS)
+    assert objs_evict_bound(.Some(std.i64.MIN), t0) == .UsedBefore(std.i64.MIN)
+    assert OBJS_LIVE_SLACK_NS > blood.emit.HOST_TOUCH_MIN_AGE_NS
+    assert parse_objs_live_lease_start(objs_live_lease_name(t0)) == .Some(t0)
+    for bad in ["", "x.lease", "12.lease", "a-1-2.lease", "12-1-2", ".lease"] {
+        assert parse_objs_live_lease_start(bad) is .None
+    }
     assert merge_objs_lease_role(.Unleased, .Child) is .Child
     assert merge_objs_lease_role(.Child, .Owner) is .Owner
     assert merge_objs_lease_role(.Owner, .Unleased) is .Owner
@@ -4904,17 +4953,11 @@ test "objs_lease: shared readers, read-only, busy skip, stamp cooldown, and turn
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let root = hc_test_temp("cache-objs-lease")?
         defer { std.os.remove_all(root) ?? () }
-        let saved_env = bp_save_env([
-            "BLOOD_CACHE_DIR", "HOME", "XDG_CACHE_HOME", "BLOOD_OBJ_CACHE",
-            "BLOOD_PKG_CACHE", "BLOOD_CACHE_MAX_GB", "BLOOD_RT_NOCACHE",
-        ])
-        defer { bp_restore_env(saved_env) }
-        for k in ["BLOOD_OBJ_CACHE", "BLOOD_PKG_CACHE", "BLOOD_CACHE_MAX_GB", "BLOOD_RT_NOCACHE"] {
-            bp_unsetenv(k)
-        }
         let cache = "$root/cache"
         let objs = "$cache/objs"
-        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache)
+        let saved_env = objs_test_env(cache)
+        defer { bp_restore_env(saved_env) }
+        let is_root = std.os.current_euid() == .Some(0u32)
 
         // 1. ReadOnly never creates missing objs/ or lock files.
         assert !objs_test_try_hold(objs, .ReadOnly)
@@ -4924,175 +4967,72 @@ test "objs_lease: shared readers, read-only, busy skip, stamp cooldown, and turn
         assert std.sys.Fs.list(objs)?.len() == 0u64
         std.os.remove_all(objs)?
 
-        // 2. ReadWrite creates objs/ + 0600 lock files, allows concurrent readers, drops gate.
-        let r1 = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
-        defer release_objs_read_lease(move r1)
-        let r2 = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
-        defer release_objs_read_lease(move r2)
-        assert objs_read_lease_is_held(r1) && objs_read_lease_is_held(r2)
+        // 2. The first ReadWrite build seals .lease.lock and keeps it shared; the next ones only
+        //    register in .leases/ and leave .lease.lock free.
+        let first = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
+        defer release_objs_read_lease(move first)
+        assert objs_read_lease_is_held(first) && first.live_dir_raw < 0i32
         let objs_fd = std.os.DirFd.open_dir_nofollow(objs)?
         defer std.os.DirFd.close_quiet(move objs_fd)
-        assert (hc_test_mode(objs_fd, OBJS_GATE_LOCK_LEAF)? & 0o777u32) == 0o600u32
-        assert (hc_test_mode(objs_fd, OBJS_LEASE_LOCK_LEAF)? & 0o777u32) == 0o600u32
-        assert !objs_test_lock_is_busy(objs_fd, OBJS_GATE_LOCK_LEAF, .ExclusiveNonBlocking)
+        assert hc_test_mode(objs_fd, OBJS_LEASE_LOCK_LEAF)? == OBJS_LEASE_SEALED_MODE
         assert objs_test_lock_is_busy(objs_fd, OBJS_LEASE_LOCK_LEAF, .ExclusiveNonBlocking)
-        release_objs_read_lease_early(mut r2)
-        release_objs_read_lease_early(mut r2)
-        assert objs_test_lock_is_busy(objs_fd, OBJS_LEASE_LOCK_LEAF, .ExclusiveNonBlocking)
-
-        // 3. ReadOnly acquires an existing .lease.lock even without .gate.lock and creates nothing.
-        let ro_dir = "$root/ro-objs"
-        std.os.mkdir_all(ro_dir)?
-        let ro_dfd = std.os.DirFd.open_dir_nofollow(ro_dir)?
-        defer std.os.DirFd.close_quiet(move ro_dfd)
-        let seed_fd = hc_open_lock_file(ro_dfd.raw_fd(), std.bytes.of_str(OBJS_LEASE_LOCK_LEAF).view_of())?
-        std.os.close_quiet(move seed_fd)
-        let ro_held = acquire_objs_read_lease(.Some(ro_dir.clone()), .ReadOnly)
-        defer release_objs_read_lease(move ro_held)
-        assert objs_read_lease_is_held(ro_held)
-        assert !(std.sys.Fs.exists("$ro_dir/$OBJS_GATE_LOCK_LEAF") ?? true)
-        assert objs_test_lock_is_busy(ro_dfd, OBJS_LEASE_LOCK_LEAF, .ExclusiveNonBlocking)
-        release_objs_read_lease_early(mut ro_held)
-
-        // 4. Busy objs (900 B <= 1.25 * 1000) and child roots are skipped, k2-std (300 B) is
-        //    evicted, and a live idle v1/ws store (200 B) is spared from Tier 3 so the cache stays
-        //    at 1100 B (> 1000 B) and starts the busy streak instead of retiring the workspace.
-        let obj_file = "$objs/o${HC_HEX_1}.o"
-        let rcpt_dir = "$objs/${blood.emit.OBJ_RECEIPT_LEAF}"
-        let rcpt_file = "$rcpt_dir/${HC_HEX_2}.k2r"
-        let thin_dir = "$objs/thinlto/0123456789abcdef"
-        let thin_file = "$thin_dir/llvmcache-1"
-        let prov_dir = "$objs/${blood.emit.DEV_PROVIDER_LEAF}/${HC_HEX_5}"
-        let prov_file = "$prov_dir/prov.bin"
-        let k2_dir = "$cache/k2-std/${hc_test_k2_key("objs-lease-k2")}"
-        let k2_file = "$k2_dir/pack"
-        for d in [rcpt_dir.clone(), thin_dir.clone(), prov_dir.clone(), k2_dir.clone()] {
-            std.os.mkdir_all(d)?
-        }
-        hc_test_write_sized(obj_file, 300, 1)?
-        hc_test_write_sized(rcpt_file, 200, 2)?
-        hc_test_write_sized(thin_file, 200, 3)?
-        hc_test_write_sized(prov_file, 200, 4)?
-        hc_test_write_sized(k2_file, 300, 5)?
-        for p in [obj_file.clone(), rcpt_file.clone(), thin_file.clone(), thin_dir.clone(), prov_file.clone(), prov_dir.clone()] {
-            hc_test_touch(p, "202001010000")?
-        }
-        hc_test_touch(k2_file, "202001020000")?
-        hc_test_touch(k2_dir, "202001020000")?
-        let r_live = "$root/live-ws"
-        std.os.mkdir(r_live, 0o700)?
-        let s_live = blood.drive_core.WorkspaceStore.resolve(r_live, .None, .ReadWrite, .Some(cache.clone()))?
-        let ws_pack = "${s_live.store_dir}/k2/pack"
-        std.os.mkdir_all("${s_live.store_dir}/k2")?
-        hc_test_write_sized(ws_pack, 200, 6)?
-        for p in [ws_pack.clone(), "${s_live.store_dir}/k2", "${s_live.store_dir}/.prune.lock", s_live.store_dir.clone(), "$cache/v1/ws/${s_live.key}/origin", "$cache/v1/ws/${s_live.key}"] {
-            hc_test_touch(p, "202001010000")?
-        }
-
-        let now0 = std.rt.wall_ns()
-        let c1 = hc_ctx_new(hc_current_env())
-        let rep1 = hc_prune_configured(1000, 0, now0, false, .Explicit, true, 0, mut c1)?
-        assert !rep1.skipped_busy && rep1.skipped_busy_stores == 1
-        assert rep1.total_before == 1400 && rep1.freed_bytes == 300 && rep1.remaining_bytes == 1100
-        assert rep1.unmanaged_bytes == 0
-        assert std.sys.Fs.exists(obj_file)? && std.sys.Fs.exists(rcpt_file)?
-        assert std.sys.Fs.exists(thin_file)? && std.sys.Fs.exists(prov_file)?
-        assert !(std.sys.Fs.exists(k2_dir) ?? true)
-        assert std.sys.Fs.exists(ws_pack)?
-
-        // 9-byte stamp records now0 and preserves the 10-minute cooldown.
-        let plock_path = "$cache/${blood.drive_core.PRUNE_LOCK_LEAF}"
-        let stamp1 = std.sys.Fs.read(plock_path)?
-        assert stamp1.len() == PRUNE_STAMP_BUSY_LEN && stamp1[0] == PRUNE_STAMP_OBJS_BUSY
-        assert std.bytes.load_i64_le(stamp1.view_of(), 1u64) == now0
-        let c_cool = hc_ctx_new(hc_current_env())
-        let rep_cool = hc_prune_configured(1000, 0, std.rt.wall_ns() + 1_000_000_000i64, false, .Explicit, true, HOST_CACHE_AUTO_COOLDOWN_NS, mut c_cool)?
-        assert rep_cool.scanned_entries == 0 && rep_cool.skipped_busy_stores == 0
-
-        // At +20 min (<= 30 min), still skips and preserves original now0.
-        let c2 = hc_ctx_new(hc_current_env())
-        let rep2 = hc_prune_configured(1000, 0, now0 + 1_200_000_000_000i64, false, .Explicit, true, 0, mut c2)?
-        assert rep2.skipped_busy_stores == 1 && rep2.removed_entries == 0
-        assert std.sys.Fs.exists(ws_pack)?
-        let stamp2 = std.sys.Fs.read(plock_path)?
-        assert stamp2.len() == PRUNE_STAMP_BUSY_LEN && std.bytes.load_i64_le(stamp2.view_of(), 1u64) == now0
-
-        // 5. At +30 min + 1 ns (overdue), turnstile engages .gate.lock and drains r1.
-        let t_overdue = now0 + OBJS_GATE_OVERDUE_NS + 1i64
-        let r1_raw = r1.raw
-        r1.raw = HC_FD_NONE
-        let objs_ov = objs.clone()
-        let (saw_overdue_gate, overdue_ok) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-            scope {
-                let releaser = fork {
-                    provide { std.os.Libc, std.sys.SystemFs } {
-                        let saw = objs_test_wait_gate_busy(objs_ov)
-                        unlock_and_close_raw(r1_raw)
-                        saw
-                    }
-                }
-                let cw = hc_ctx_new(hc_current_env())
-                let ok = match (try hc_prune_configured(1000, 0, t_overdue, false, .Explicit, true, 0, mut cw)) {
-                    .Ok(r) => r.remaining_bytes <= 850 && r.skipped_busy_stores == 0
-                    .Err(_) => false
-                }
-                let saw = match releaser.join() { .Ok { value } => value, .Err { .. } => false }
-                (saw, ok)
-            }
-        }
-        assert saw_overdue_gate && overdue_ok
-        assert std.sys.Fs.exists(ws_pack)?
-        assert !objs_test_lock_is_busy(objs_fd, OBJS_GATE_LOCK_LEAF, .ExclusiveNonBlocking)
+        let r1 = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
+        defer release_objs_read_lease(move r1)
+        release_objs_read_lease_early(mut first)
+        let r2 = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
+        defer release_objs_read_lease(move r2)
+        assert r1.live_dir_raw >= 0i32 && r2.live_dir_raw >= 0i32
         assert !objs_test_lock_is_busy(objs_fd, OBJS_LEASE_LOCK_LEAF, .ExclusiveNonBlocking)
-        let stamp3 = std.sys.Fs.read(plock_path)?
-        assert stamp3.len() == 1u64 && stamp3[0] == PRUNE_STAMP_CLEAN
-        assert std.sys.Fs.exists("$objs/$OBJS_GATE_LOCK_LEAF")?
-        assert std.sys.Fs.exists("$objs/$OBJS_LEASE_LOCK_LEAF")?
+        assert objs_test_live_files(objs) == 2
+        assert !(std.sys.Fs.exists("$objs/$OBJS_GATE_LOCK_LEAF") ?? true)
+        let Option.Some { value: start1 } = parse_objs_live_lease_start(r1.live_name) else { assert false; return }
+        assert oldest_objs_live_start(objs_fd) == .Some(start1)
+        release_objs_read_lease_early(mut r2)
+        release_objs_read_lease_early(mut r2)
+        assert !objs_read_lease_is_held(r2) && objs_test_live_files(objs) == 1
 
-        // 6. objs_bytes > 1.25 * cap engages .gate.lock immediately (without overdue stamp).
-        let big_obj = "$objs/o${HC_HEX_7}.o"
-        hc_test_write_sized(big_obj, 1300, 7)?
-        hc_test_touch(big_obj, "202001010000")?
-        let r_big = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
-        defer release_objs_read_lease(move r_big)
-        assert objs_read_lease_is_held(r_big)
-        let t_big = std.rt.wall_ns()
-        let r_big_raw = r_big.raw
-        r_big.raw = HC_FD_NONE
-        let objs_big = objs.clone()
-        let (saw_big_gate, big_ok) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-            scope {
-                let releaser = fork {
-                    provide { std.os.Libc, std.sys.SystemFs } {
-                        let saw = objs_test_wait_gate_busy(objs_big)
-                        unlock_and_close_raw(r_big_raw)
-                        saw
-                    }
-                }
-                let cw = hc_ctx_new(hc_current_env())
-                let ok = match (try hc_prune_configured(1000, 0, t_big, false, .Auto, true, 0, mut cw)) {
-                    .Ok(r) => r.remaining_bytes <= 850 && r.skipped_busy_stores == 0
-                    .Err(_) => false
-                }
-                let saw = match releaser.join() { .Ok { value } => value, .Err { .. } => false }
-                (saw, ok)
-            }
-        }
-        assert saw_big_gate && big_ok
+        // 3. A pruner from before .leases/ cannot lock a sealed .lease.lock, and a new build keeps
+        //    the shared lock while such a pruner still waits behind .gate.lock.
+        if !is_root { assert !objs_test_old_pruner_gets_in(objs_fd) }
+        let gate = hc_open_lock_file(objs_fd.raw_fd(), std.bytes.of_str(OBJS_GATE_LOCK_LEAF).view_of())?
+        defer std.os.close_quiet(move gate)
+        hc_fs_lock(gate, .Exclusive)?
+        let guarded = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
+        assert objs_read_lease_is_held(guarded) && guarded.live_dir_raw < 0i32
+        release_objs_read_lease(move guarded)
+        hc_fs_lock(gate, .Unlock)?
+        let ungated = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
+        assert ungated.live_dir_raw >= 0i32
+        release_objs_read_lease(move ungated)
 
-        // 7. Read-only (0400) lock files fall back to O_RDONLY under ReadWrite.
-        objs_test_chmod("$objs/$OBJS_GATE_LOCK_LEAF", 0o400u32)?
-        objs_test_chmod("$objs/$OBJS_LEASE_LOCK_LEAF", 0o400u32)?
-        assert objs_test_try_hold(objs, .ReadWrite)
-        objs_test_chmod("$objs/$OBJS_GATE_LOCK_LEAF", 0o600u32)?
+        // 4. A leftover file of a dead build counts for nothing and is swept, even under the cap.
+        release_objs_read_lease_early(mut r1)
+        hc_test_write_sized("$objs/$OBJS_LIVE_DIR_LEAF/123-4-5.lease", 0, 0)?
+        objs_test_chmod("$objs/$OBJS_LIVE_DIR_LEAF/123-4-5.lease", 0o600u32)?
+        let _ = objs_test_prune(1_000_000, .Auto)?
+        assert objs_test_live_files(objs) == 0
 
-        // 8. Group-writable, symlink, hard-link, or directory .lease.lock fails closed.
+        // 5. ReadOnly shares an existing .lease.lock, creates nothing, and holds back every eviction.
+        let ro_obj = "$objs/o${HC_HEX_1}.o"
+        objs_test_plant(ro_obj, 300, objs_test_old_ns(48))?
+        let before_ro = std.sys.Fs.list(objs)?.len()
+        let ro_held = acquire_objs_read_lease(.Some(objs.clone()), .ReadOnly)
+        defer release_objs_read_lease(move ro_held)
+        assert objs_read_lease_is_held(ro_held) && ro_held.live_dir_raw < 0i32
+        assert std.sys.Fs.list(objs)?.len() == before_ro
+        let rep_ro = objs_test_prune(100, .Auto)?
+        assert rep_ro.freed_bytes == 0 && rep_ro.skipped_busy_stores == 1 && !rep_ro.skipped_busy
+        assert std.sys.Fs.exists(ro_obj)?
+        release_objs_read_lease_early(mut ro_held)
+        let rep_free = objs_test_prune(100, .Auto)?
+        assert rep_free.freed_bytes == 300 && rep_free.skipped_busy_stores == 0
+
+        // 6. Group-writable, symlink, hard-link, or directory .lease.lock fails closed.
         let keep_obj = "$objs/o${HC_HEX_8}.o"
-        hc_test_write_sized(keep_obj, 1500, 8)?
+        objs_test_plant(keep_obj, 1500, objs_test_old_ns(48))?
         objs_test_chmod("$objs/$OBJS_LEASE_LOCK_LEAF", 0o660u32)?
         assert !objs_test_try_hold(objs, .ReadWrite)
-        let c_gw = hc_ctx_new(hc_current_env())
-        let _ = hc_prune_configured(0, 0, std.rt.wall_ns(), false, .Auto, true, 0, mut c_gw)?
+        let _ = objs_test_prune(0, .Auto)?
         assert std.sys.Fs.exists(keep_obj)?
 
         std.sys.Fs.remove("$objs/$OBJS_LEASE_LOCK_LEAF")?
@@ -5100,64 +5040,45 @@ test "objs_lease: shared readers, read-only, busy skip, stamp cooldown, and turn
         hc_test_write_sized(ext_target, 0, 0)?
         hc_test_cmd("ln", ["-s", ext_target.clone(), "$objs/$OBJS_LEASE_LOCK_LEAF"])?
         assert !objs_test_try_hold(objs, .ReadWrite)
-        let c_sym = hc_ctx_new(hc_current_env())
-        let _ = hc_prune_configured(0, 0, std.rt.wall_ns(), false, .Auto, true, 0, mut c_sym)?
+        let _ = objs_test_prune(0, .Auto)?
         assert std.sys.Fs.exists(keep_obj)?
 
         std.sys.Fs.remove("$objs/$OBJS_LEASE_LOCK_LEAF")?
-        hc_test_cmd("ln", [plock_path.clone(), "$objs/$OBJS_LEASE_LOCK_LEAF"])?
+        hc_test_cmd("ln", [ext_target.clone(), "$objs/$OBJS_LEASE_LOCK_LEAF"])?
         assert !objs_test_try_hold(objs, .ReadWrite)
-        let c_hl = hc_ctx_new(hc_current_env())
-        let _ = hc_prune_configured(0, 0, std.rt.wall_ns(), false, .Auto, true, 0, mut c_hl)?
+        let _ = objs_test_prune(0, .Auto)?
         assert std.sys.Fs.exists(keep_obj)?
 
         std.sys.Fs.remove("$objs/$OBJS_LEASE_LOCK_LEAF")?
         std.os.mkdir_all("$objs/$OBJS_LEASE_LOCK_LEAF")?
-        assert !objs_test_try_hold(objs, .ReadWrite)
-        let c_dir = hc_ctx_new(hc_current_env())
-        let _ = hc_prune_configured(0, 0, std.rt.wall_ns(), false, .Auto, true, 0, mut c_dir)?
+        let bad_lease = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
+        assert !objs_read_lease_is_held(bad_lease)
+        assert leased_host_cache(.Some(objs.clone()), .ReadWrite, bad_lease) is .None
+        release_objs_read_lease(move bad_lease)
+        let _ = objs_test_prune(0, .Auto)?
         assert std.sys.Fs.exists(keep_obj)?
-
-        // 8b. Unusable .gate.lock also blocks the prune fast path when .lease.lock is valid.
         std.os.remove_all("$objs/$OBJS_LEASE_LOCK_LEAF")?
+
+        // 7. A .leases/ that is not a directory keeps builds on the shared lock and every entry in
+        //    place.
         assert objs_test_try_hold(objs, .ReadWrite)
-        objs_test_chmod("$objs/$OBJS_GATE_LOCK_LEAF", 0o660u32)?
-        let bad_gate_lease = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
-        assert !objs_read_lease_is_held(bad_gate_lease)
-        assert leased_host_cache(.Some(objs.clone()), .ReadWrite, bad_gate_lease) is .None
-        release_objs_read_lease(move bad_gate_lease)
-        let c_ggw = hc_ctx_new(hc_current_env())
-        let _ = hc_prune_configured(0, 0, std.rt.wall_ns(), false, .Auto, true, 0, mut c_ggw)?
+        std.os.remove_all("$objs/$OBJS_LIVE_DIR_LEAF") ?? ()
+        hc_test_cmd("ln", ["-s", root.clone(), "$objs/$OBJS_LIVE_DIR_LEAF"])?
+        let no_dir = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
+        assert objs_read_lease_is_held(no_dir) && no_dir.live_dir_raw < 0i32
+        release_objs_read_lease(move no_dir)
+        let _ = objs_test_prune(0, .Auto)?
         assert std.sys.Fs.exists(keep_obj)?
+        std.sys.Fs.remove("$objs/$OBJS_LIVE_DIR_LEAF")?
 
-        std.sys.Fs.remove("$objs/$OBJS_GATE_LOCK_LEAF")?
-        hc_test_cmd("ln", ["-s", ext_target, "$objs/$OBJS_GATE_LOCK_LEAF"])?
-        assert !objs_test_try_hold(objs, .ReadWrite)
-        let c_gsym = hc_ctx_new(hc_current_env())
-        let _ = hc_prune_configured(0, 0, std.rt.wall_ns(), false, .Auto, true, 0, mut c_gsym)?
-        assert std.sys.Fs.exists(keep_obj)?
-
-        std.sys.Fs.remove("$objs/$OBJS_GATE_LOCK_LEAF")?
-        hc_test_cmd("ln", [plock_path, "$objs/$OBJS_GATE_LOCK_LEAF"])?
-        let c_ghl = hc_ctx_new(hc_current_env())
-        let _ = hc_prune_configured(0, 0, std.rt.wall_ns(), false, .Auto, true, 0, mut c_ghl)?
-        assert std.sys.Fs.exists(keep_obj)?
-
-        std.sys.Fs.remove("$objs/$OBJS_GATE_LOCK_LEAF")?
-        std.os.mkdir_all("$objs/$OBJS_GATE_LOCK_LEAF")?
-        let c_gdir = hc_ctx_new(hc_current_env())
-        let _ = hc_prune_configured(0, 0, std.rt.wall_ns(), false, .Auto, true, 0, mut c_gdir)?
-        assert std.sys.Fs.exists(keep_obj)?
-
-        // 9. Dry-run never creates .gate.lock or .lease.lock; leased_host_cache drops writable
-        //    unleased .ReadOnly dirs, keeps non-writable ones, and apply prunes a 0o400 object.
+        // 8. Dry-run creates no lock file; leased_host_cache drops writable unleased .ReadOnly dirs,
+        //    keeps non-writable ones, and apply prunes a 0o400 object.
         std.os.remove_all("$objs/$OBJS_LEASE_LOCK_LEAF")?
-        std.os.remove_all("$objs/$OBJS_GATE_LOCK_LEAF")?
         let ro_wr = acquire_objs_read_lease(.Some(objs.clone()), .ReadOnly)
         assert !objs_read_lease_is_held(ro_wr)
         assert leased_host_cache(.Some(objs.clone()), .ReadOnly, ro_wr) is .None
         release_objs_read_lease(move ro_wr)
-        if std.os.current_euid() is .Some(uid) && uid != 0u32 {
+        if !is_root {
             hc_test_cmd("chmod", ["0500", objs.clone()])?
             let ro_nw = acquire_objs_read_lease(.Some(objs.clone()), .ReadOnly)
             assert !objs_read_lease_is_held(ro_nw)
@@ -5165,18 +5086,178 @@ test "objs_lease: shared readers, read-only, busy skip, stamp cooldown, and turn
             release_objs_read_lease(move ro_nw)
             hc_test_cmd("chmod", ["0700", objs.clone()])?
         }
-        objs_test_chmod(keep_obj, 0o400u32)?
-        let c_dry = hc_ctx_new(hc_current_env())
-        let rep_dry = hc_prune_configured(0, 0, std.rt.wall_ns(), true, .Auto, true, 0, mut c_dry)?
+        let rep_dry = objs_test_prune(0, .Auto, true)?
         assert rep_dry.removed_entries >= 1
-        assert !(std.sys.Fs.exists("$objs/$OBJS_GATE_LOCK_LEAF") ?? true)
         assert !(std.sys.Fs.exists("$objs/$OBJS_LEASE_LOCK_LEAF") ?? true)
-        let c_ro_obj = hc_ctx_new(hc_current_env())
-        let rep_ro = hc_prune_configured(
-            0, 0, std.rt.wall_ns(), false, .Auto, true, 0, mut c_ro_obj,
-        )?
-        assert rep_ro.removed_entries >= 1
+        assert std.sys.Fs.exists(keep_obj)?
+        let rep_apply = objs_test_prune(0, .Auto)?
+        assert rep_apply.removed_entries >= 1
         assert !(std.sys.Fs.exists(keep_obj) ?? true)
+        let plock = std.sys.Fs.read("$cache/${blood.drive_core.PRUNE_LOCK_LEAF}")?
+        assert plock.view_of() == PRUNE_STAMP
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "objs_lease: no build waits for another, and the cache returns under its cap while builds overlap" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = hc_test_temp("cache-objs-overlap")?
+        defer { std.os.remove_all(root) ?? () }
+        let cache = "$root/cache"
+        let objs = "$cache/objs"
+        let saved_env = objs_test_env(cache)
+        defer { bp_restore_env(saved_env) }
+        assert objs_test_try_hold(objs, .ReadWrite)
+
+        // One build stays live through the whole test, as in a link that takes minutes. Every step
+        // below would hang if a pruner or a later build waited for it.
+        let long = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
+        defer release_objs_read_lease(move long)
+        assert long.live_dir_raw >= 0i32
+
+        // 1. 3000 B against a 1000 B cap (past 1.25x): old objects and receipts go by LRU, what the
+        //    build used stays, and so do dev-provider entries, which carry no stamp of their use.
+        let rcpt_dir = "$objs/${blood.emit.OBJ_RECEIPT_LEAF}"
+        let prov_dir = "$objs/${blood.emit.DEV_PROVIDER_LEAF}/${HC_HEX_5}"
+        let thin_dir = "$objs/thinlto/0123456789abcdef"
+        for d in [rcpt_dir.clone(), prov_dir.clone(), thin_dir.clone()] { std.os.mkdir_all(d)? }
+        let used_obj = "$objs/o${HC_HEX_1}.o"
+        let used_rcpt = "$rcpt_dir/${HC_HEX_1}.k2r"
+        let warm_obj = "$objs/o${HC_HEX_2}.o"
+        let old_obj = "$objs/o${HC_HEX_8}.o"
+        let old_rcpt = "$rcpt_dir/${HC_HEX_8}.k2r"
+        objs_test_plant(used_obj, 200, objs_test_old_ns(30))?
+        objs_test_plant(used_rcpt, 100, objs_test_old_ns(30))?
+        objs_test_plant(warm_obj, 100, std.rt.wall_ns() - 1_800_000_000_000i64)?
+        objs_test_plant(old_obj, 1500, objs_test_old_ns(20))?
+        objs_test_plant(old_rcpt, 400, objs_test_old_ns(20))?
+        hc_test_write_sized("$prov_dir/prov.bin", 200, 4)?
+        hc_test_write_sized("$thin_dir/llvmcache-1", 500, 3)?
+        for p in ["$prov_dir/prov.bin", prov_dir.clone(), "$thin_dir/llvmcache-1", thin_dir.clone()] {
+            hc_test_touch(p, "202001010000")?
+        }
+        assert blood.emit.emit_claim_host_hit(used_obj) is .Some(_)
+        assert blood.emit.emit_claim_host_hit(used_rcpt) is .Some(_)
+        assert blood.emit.emit_claim_host_hit(warm_obj) is .Some(_)
+        let rep = objs_test_prune(1000, .Explicit)?
+        assert rep.total_before == 3000 && rep.remaining_bytes <= 850 && !rep.skipped_busy
+        assert rep.skipped_busy_stores == 1
+        for kept in [used_obj.clone(), used_rcpt.clone(), warm_obj.clone(), "$prov_dir/prov.bin"] {
+            assert std.sys.Fs.exists(kept)?
+        }
+        assert !(std.sys.Fs.exists(old_obj) ?? true) && !(std.sys.Fs.exists(thin_dir) ?? true)
+
+        // 2. Even a target of 0 bytes takes nothing the live build relies on.
+        let rep0 = objs_test_prune(0, .Auto)?
+        assert rep0.skipped_busy_stores == 1
+        for kept in [used_obj.clone(), used_rcpt.clone(), warm_obj.clone()] { assert std.sys.Fs.exists(kept)? }
+
+        // 3. Builds start, hit, and finish while pruners run back to back over a full cache; each
+        //    hit stays until its build is done.
+        let objs_b = objs.clone()
+        let (builds_ok, passes_ok) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let builders = fork {
+                    provide { std.os.Libc, std.sys.SystemFs } { objs_test_overlapping_builds(objs_b, 60) }
+                }
+                let p = for _ in 0u64..60u64 {
+                    if (try objs_test_prune(500, .Auto)) is .Err(_) { break false }
+                } else { true }
+                let b = match builders.join() { .Ok { value } => value, .Err { .. } => false }
+                (b, p)
+            }
+        }
+        assert builds_ok && passes_ok
+        for kept in [used_obj.clone(), used_rcpt.clone(), warm_obj.clone()] { assert std.sys.Fs.exists(kept)? }
+        std.sys.Fs.remove("$objs/o${HC_HEX_9}.o") ?? ()
+
+        // 4. A day of builds that always overlap: at no moment is `objs/` unused, yet every pass
+        //    ends under the cap.
+        release_objs_read_lease_early(mut long)
+        for hour in 0i64..8i64 {
+            let next = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
+            defer release_objs_read_lease(move next)
+            for hex in [HC_HEX_5, HC_HEX_6, HC_HEX_7] {
+                objs_test_plant("$objs/o$hex.o", 400, objs_test_old_ns(10i64 - hour))?
+            }
+            let over = acquire_objs_read_lease(.Some(objs.clone()), .ReadWrite)
+            defer release_objs_read_lease(move over)
+            release_objs_read_lease_early(mut next)
+            let day = objs_test_prune(1000, .Auto)?
+            assert day.total_before > 1000 && day.remaining_bytes <= 850
+        }
+
+        // 5. With no build left, plain LRU also takes recent entries.
+        let idle = objs_test_prune(0, .Auto)?
+        assert idle.skipped_busy_stores == 0
+        assert !(std.sys.Fs.exists(used_obj) ?? true) && !(std.sys.Fs.exists(warm_obj) ?? true)
+        assert objs_test_live_files(objs) == 0
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "objs_lease: an old entry hit at the moment the pruner wants it is kept or is a miss" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = hc_test_temp("cache-objs-claim")?
+        defer { std.os.remove_all(root) ?? () }
+        let obj = "$root/o${HC_HEX_1}.o"
+        let name = "o${HC_HEX_1}.o"
+        let dfd = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dfd)
+        let bound = objs_evict_bound(.Some(std.rt.wall_ns()), std.rt.wall_ns())
+
+        // 1. The claim comes first: the pruner's second look sees the new stamp.
+        objs_test_plant(obj, 64, objs_test_old_ns(30))?
+        assert blood.emit.emit_claim_host_hit(obj) is .Some(_)
+        assert !remove_unclaimed_file(dfd, name, bound) && std.sys.Fs.exists(obj)?
+
+        // 2. The pruner comes first: the claim is a miss.
+        objs_test_plant(obj, 64, objs_test_old_ns(30))?
+        assert remove_unclaimed_file(dfd, name, bound)
+        assert blood.emit.emit_claim_host_hit(obj) is .None
+
+        // 3. A build in the middle of claiming or replacing the entry holds its lock.
+        objs_test_plant(obj, 64, objs_test_old_ns(30))?
+        {
+            let busy = std.os.open(obj, std.os.O_RDONLY, 0u32)?
+            defer std.os.close_quiet(move busy)
+            hc_fs_lock(busy, .Shared)?
+            assert !remove_unclaimed_file(dfd, name, bound)
+            assert !remove_unclaimed_file(dfd, name, .Idle)
+        }
+        assert remove_unclaimed_file(dfd, name, bound)
+
+        // 4. Both at once, many times over: a claim that succeeded is never followed by a loss.
+        let kept: u64 = 0
+        for _ in 0u64..300u64 {
+            objs_test_plant(obj, 64, objs_test_old_ns(30))?
+            let (claimed, removed) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                scope {
+                    let builder = fork {
+                        provide { std.os.Libc } { blood.emit.emit_claim_host_hit(obj) is .Some(_) }
+                    }
+                    let pruner = fork {
+                        provide { std.os.Libc, std.sys.SystemFs } {
+                            match move (try std.os.DirFd.open_dir_nofollow(root)) {
+                                .Ok(pfd) => {
+                                    defer std.os.DirFd.close_quiet(move pfd)
+                                    remove_unclaimed_file(pfd, name, bound)
+                                }
+                                .Err(_) => false
+                            }
+                        }
+                    }
+                    let c = match builder.join() { .Ok { value } => value, .Err { .. } => false }
+                    let r = match pruner.join() { .Ok { value } => value, .Err { .. } => false }
+                    (c, r)
+                }
+            }
+            assert !(claimed && removed)
+            assert std.sys.Fs.exists(obj)? == !removed
+            assert claimed || removed
+            if claimed { kept += 1 }
+        }
+        assert kept <= 300
     }
 }
 
@@ -5319,7 +5400,7 @@ test "cache prune: busy-project ws alias, subtree guards, tier2 isolation, hex64
         let empty_bools: Vec<bool> = []
         let empty_ids: Vec<std.sys.FileId> = []
         let inc_guard: HcAncestorGuard = .Incomplete
-        let _ = hc_prune_roots_unlocked(empty_roots, empty_fds, HC_FD_NONE, empty_bools, empty_bools, empty_ids, .None, inc_guard, 0, 0, now, false, .None, mut ws_inc)?
+        let _ = hc_prune_roots_unlocked(empty_roots, empty_fds, HC_FD_NONE, empty_bools, empty_bools, empty_ids, .None, inc_guard, 0, 0, now, false, mut ws_inc)?
         ws_input_close(mut ws_inc)
         assert std.sys.Fs.exists("$de_slot/origin")?
         assert std.sys.Fs.exists("${ws_df.store_dir}/k2/pack")? && std.sys.Fs.exists("$df_trash/keep")?
@@ -5527,7 +5608,7 @@ test "cache prune: merged k2-std lease, non-hex64 auto exclusions, and unknown b
         let no_guard = HcAncestorGuard.None
 
         // 1. Merged k2-std + thinlto/dev-provider root honors ObjsReadLease for .K2Std-shadowed
-        //    entries while evicting k2-std-only entries; objs_bytes excludes non-objs entries.
+        //    entries while evicting k2-std-only entries.
         let thin_k2 = "8001800180018001"
         let prov_k2 = "8080808080808001808080808080800180808080808080018080808080808001"
         let plain_k2 = "00000000"
@@ -5557,8 +5638,8 @@ test "cache prune: merged k2-std lease, non-hex64 auto exclusions, and unknown b
         let m_trash: Vec<HcTrashItem> = []
         let mfd_scan = std.os.DirFd.open_dir_nofollow(merged)?
         defer std.os.DirFd.close_quiet(move mfd_scan)
-        let m_leased = hc_scan_root_raw(m_spec, 0, mfd_scan.raw_fd(), false, true, true, 0, now, no_guard, mut m_rep, mut m_items, mut m_trash)?
-        assert m_rep.total_before == 300 && m_leased == 200
+        hc_scan_root_raw(m_spec, 0, mfd_scan.raw_fd(), false, true, true, 0, now, no_guard, mut m_rep, mut m_items, mut m_trash)?
+        assert m_rep.total_before == 300
 
         let r_lease = acquire_objs_read_lease(.Some(objs_m.clone()), .ReadWrite)
         defer release_objs_read_lease(move r_lease)
@@ -5572,17 +5653,15 @@ test "cache prune: merged k2-std lease, non-hex64 auto exclusions, and unknown b
         let m_false: Vec<bool> = [false, false, false]
         let m_empty_ids: Vec<std.sys.FileId> = []
         let m_ws = WsPruneInput {}
-        // total=300 > max=250 (target=212); objs_bytes=200 <= 312, so .gate.lock never blocks.
-        let m_out = hc_prune_roots_unlocked(m_roots, m_fds, HC_FD_NONE, m_false, m_false, m_empty_ids, .None, no_guard, 250, 0, now, false, .None, mut m_ws)?
-        assert m_out.report.total_before == 300
-        assert m_out.objs_skipped_busy
+        // total=300 > max=250 (target=212).
+        let m_out = hc_prune_roots_unlocked(m_roots, m_fds, HC_FD_NONE, m_false, m_false, m_empty_ids, .None, no_guard, 250, 0, now, false, mut m_ws)?
+        assert m_out.total_before == 300 && m_out.skipped_busy_stores == 1
         assert std.sys.Fs.exists("$merged/$thin_k2/part.bin")?
         assert std.sys.Fs.exists("$merged/$prov_k2/prov.bin")?
         assert !(std.sys.Fs.exists("$merged/$plain_k2") ?? true)
-        assert m_out.report.remaining_bytes == 200
+        assert m_out.remaining_bytes == 200
 
-        // Merged objs + pkgs + k2-std root counts only leased entries (including grace-ineligible
-        // ones) in the returned objs_bytes total.
+        // Merged objs + pkgs + k2-std root counts every entry, grace-ineligible ones included.
         let pkg_only = "1111111111111111111111111111111111111111111111111111111111111111"
         assert host_cache_pkgs_entry_ok(pkg_only) && !host_cache_k2_std_entry_ok(pkg_only)
         let mix = "$root/mix"
@@ -5599,8 +5678,8 @@ test "cache prune: merged k2-std lease, non-hex64 auto exclusions, and unknown b
         let mix_items: Vec<HostCacheItem> = []
         let mix_trash: Vec<HcTrashItem> = []
         let grace = 3_600_000_000_000i64
-        let mix_leased = hc_scan_root_raw(mix_spec, 0, mix_fd.raw_fd(), true, false, true, grace, hc_sub_ns_sat(now, grace), no_guard, mut mix_rep, mut mix_items, mut mix_trash)?
-        assert mix_rep.total_before == 2640 && mix_leased == 140
+        hc_scan_root_raw(mix_spec, 0, mix_fd.raw_fd(), true, false, true, grace, hc_sub_ns_sat(now, grace), no_guard, mut mix_rep, mut mix_items, mut mix_trash)?
+        assert mix_rep.total_before == 2640
 
         // 2. Under `.Auto`, symlinked non-64-hex excluded roots (`v1/pkgs/git` and
         //    `objs/dev-provider/objects`) protect their target `v1/ws` slots from eviction.
@@ -5686,9 +5765,9 @@ test "cache prune: merged k2-std lease, non-hex64 auto exclusions, and unknown b
             assert ws_id_list_contains(ws_f_in.extra_tracked_ids, ext_id)
             let f_roots: Vec<HostCacheRoot> = [HostCacheRoot { path: ext_objs.clone(), allow_objs: true }]
             let f_false: Vec<bool> = [false]
-            let out_f = hc_prune_roots_unlocked(f_roots, f_fds, HC_FD_NONE, f_false, f_false, m_empty_ids, .None, no_guard, 0, 0, now, false, .None, mut ws_f_in)?
+            let out_f = hc_prune_roots_unlocked(f_roots, f_fds, HC_FD_NONE, f_false, f_false, m_empty_ids, .None, no_guard, 0, 0, now, false, mut ws_f_in)?
             ws_input_close(mut ws_f_in)
-            assert out_f.report.removed_entries == 0 && std.sys.Fs.exists("${ws_f.store_dir}/k2/pack")?
+            assert out_f.removed_entries == 0 && std.sys.Fs.exists("${ws_f.store_dir}/k2/pack")?
 
             // Restoring read permission lets the ancestor walk finish and evicts `ws_f`.
             std.os.fchmod(pfd_f.raw_fd(), 0o700)?
@@ -5700,7 +5779,7 @@ test "cache prune: merged k2-std lease, non-hex64 auto exclusions, and unknown b
             defer ws_input_close(mut ws_f_in2)
             let rem_f2 = drop_busy_project_host_aliases(1, HC_FD_NONE, empty_ps, .Some(db_f_id), mut f_fds2, mut ws_f_in2)
             assert rem_f2 == 1 && !ws_f_in2.protect_all && f_fds2[0] >= 0
-            let _ = hc_prune_roots_unlocked(f_roots, f_fds2, HC_FD_NONE, f_false, f_false, m_empty_ids, .None, no_guard, 0, 0, now, false, .None, mut ws_f_in2)?
+            let _ = hc_prune_roots_unlocked(f_roots, f_fds2, HC_FD_NONE, f_false, f_false, m_empty_ids, .None, no_guard, 0, 0, now, false, mut ws_f_in2)?
             ws_input_close(mut ws_f_in2)
             assert !(std.sys.Fs.exists(ws_f.store_dir) ?? true)
         }
@@ -5967,7 +6046,7 @@ test "v1/ws cache prune: over-cap fresh deleted slots precede live LRU and orpha
         defer ws_input_close(mut ws_inc)
         let (er, ef, eb, ei): (Vec<HostCacheRoot>, Vec<i32>, Vec<bool>, Vec<std.sys.FileId>) = ([], [], [], [])
         let inc_guard: HcAncestorGuard = HcAncestorGuard.Incomplete
-        let _ = hc_prune_roots_unlocked(er, ef, HC_FD_NONE, eb, eb, ei, .None, inc_guard, 0, 0, now, false, .None, mut ws_inc)?
+        let _ = hc_prune_roots_unlocked(er, ef, HC_FD_NONE, eb, eb, ei, .None, inc_guard, 0, 0, now, false, mut ws_inc)?
         ws_input_close(mut ws_inc)
         assert std.sys.Fs.exists("$locks/${k_orphan}.lock")? && std.sys.Fs.exists("${s_fresh.store_dir}/k2/pack")?
 

@@ -5458,7 +5458,7 @@ test "compile_objects pgo notes gate local and host reuse and fail closed when o
         assert r6.host_paths.get_cloned(obj_name) == .Some("$host_dir/$obj_name")
         assert r6.pgo == r1.pgo
         let pgo_after = std.sys.stat_meta(std.os.lstat("$host_dir/$pgo_name")?).modified.ns
-        assert pgo_after > stale_ns + EMIT_HOST_TOUCH_MIN_AGE_NS
+        assert pgo_after > stale_ns + HOST_TOUCH_MIN_AGE_NS
         // 7. An obstructing directory at the note path fails closed before publishing the object.
         let objs5 = "$dir/objs5"
         std.os.mkdir_all("$objs5/$pgo_name")?
@@ -5688,7 +5688,7 @@ test "emit_touch_host_hit refreshes stale read-only blobs and skips recent, shar
         cc_test_set_mtime(blob, stale_ns)?
         emit_touch_host_hit(blob)
         let touched = std.os.lstat(blob)?
-        assert std.sys.stat_meta(touched).modified.ns > stale_ns + EMIT_HOST_TOUCH_MIN_AGE_NS
+        assert std.sys.stat_meta(touched).modified.ns > stale_ns + HOST_TOUCH_MIN_AGE_NS
         assert (std.sys.stat_mode(touched) & 0o222u16) == 0u16
         cc_test_set_mtime(blob, recent_ns)?
         emit_touch_host_hit(blob)
@@ -5763,7 +5763,7 @@ test "emit_touch_host_hit refreshes stale read-only blobs and skips recent, shar
         let rw_hit = compile_objects(plan, rw_cfg, "$dir/rw-objs")?
         assert rw_hit.host_hits == 1u64 && rw_hit.compiled == 0u64
         let after_rw = std.os.lstat(planted)?
-        assert std.sys.stat_meta(after_rw).modified.ns > stale_ns + EMIT_HOST_TOUCH_MIN_AGE_NS
+        assert std.sys.stat_meta(after_rw).modified.ns > stale_ns + HOST_TOUCH_MIN_AGE_NS
         assert (std.sys.stat_mode(after_rw) & 0o222u16) == 0u16
     }
 }

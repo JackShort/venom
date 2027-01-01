@@ -108,7 +108,7 @@ pub fn main() -> u8 {
             assert ref_swap_build_and_run(db, ws, mode, bin)? == 55
             assert [
                 true for e in std.sys.Fs.list(oc_warm)?
-                if e.name != OBJS_GATE_LOCK_LEAF && e.name != OBJS_LEASE_LOCK_LEAF
+                if e.name != OBJS_LEASE_LOCK_LEAF && e.name != OBJS_LIVE_DIR_LEAF
             ].len() > 0u64
             tgt_write("$ws/src/main.blood", calls_after)?
             blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
@@ -155,7 +155,7 @@ pub fn main() -> u8 {
         assert ref_swap_build_and_run(db_consts, ws_consts, .Dev, bin_consts)? == 50
         assert [
             true for e in std.sys.Fs.list(oc_consts)?
-            if e.name != OBJS_GATE_LOCK_LEAF && e.name != OBJS_LEASE_LOCK_LEAF
+            if e.name != OBJS_LEASE_LOCK_LEAF && e.name != OBJS_LIVE_DIR_LEAF
         ].len() > 0u64
         tgt_write("$ws_consts/src/main.blood", consts_after)?
         blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
@@ -233,7 +233,7 @@ test "price matches initial call order" {
         assert r1.ok && r1.passed == 1 && r1.failed == 0
         assert [
             true for e in std.sys.Fs.list(oc)?
-            if e.name != OBJS_GATE_LOCK_LEAF && e.name != OBJS_LEASE_LOCK_LEAF
+            if e.name != OBJS_LEASE_LOCK_LEAF && e.name != OBJS_LIVE_DIR_LEAF
         ].len() > 0u64
 
         tgt_write("$ws/src/main.blood", test_after)?

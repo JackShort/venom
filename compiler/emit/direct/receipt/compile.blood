@@ -358,7 +358,7 @@ priv enum ReceiptMerge {
     Cold
     Partial {
         hits: u64, missed_idx: Vec<u64>, answered: Vec<Option<(ObjReceipt, str)>>,
-        seed_fence_dir: Option<str>, touch_host: HostTouch, hit_pgo_notes: Vec<PgoNote>,
+        seed_fence_dir: Option<str>, hit_pgo_notes: Vec<PgoNote>,
     }
 }
 
@@ -416,12 +416,11 @@ priv fn emit_receipt_compile_and_publish(
     // writes; the compile itself stays charged to `Clang` / `LibLlvm`.
     let elapsed = blood.drive_core.profile_since_ns(t_publish, t_fence)
     bd.publish_ns += blood.drive_core.profile_since_ns(run.cc_ns, elapsed)
-    let (objects, all_receipts, hits, seed_dir, touch, hit_pgo) = match move merge {
+    let (objects, all_receipts, hits, seed_dir, hit_pgo) = match move merge {
         .Cold => (
-            move pub_objs, move pub_stubs, 0u64, Option<str>.None, HostTouch.Skip,
-            Vec.new<PgoNote>(),
+            move pub_objs, move pub_stubs, 0u64, Option<str>.None, Vec.new<PgoNote>(),
         )
-        .Partial { hits, missed_idx, answered, seed_fence_dir, touch_host, hit_pgo_notes } => {
+        .Partial { hits, missed_idx, answered, seed_fence_dir, hit_pgo_notes } => {
             let why = "missing answered shard receipt"
             let rk = n_units
             while rk > 0u64 {
@@ -433,7 +432,7 @@ priv fn emit_receipt_compile_and_publish(
             let .Some((objs, recs)) = emit_receipt_drain_answered(move answered) else {
                 fail EmitFault.BodyGap { item: "shards", reason: why }
             }
-            (move objs, move recs, hits, move seed_fence_dir, touch_host, move hit_pgo_notes)
+            (move objs, move recs, hits, move seed_fence_dir, move hit_pgo_notes)
         }
     }
     // Post-compile fence: the lowering corpus was already released before compiling, so a hit or
@@ -441,7 +440,6 @@ priv fn emit_receipt_compile_and_publish(
     // instead of linking against a half-published set.
     emit_receipt_fence_or_fail(objs_dir, all_receipts, objects, host_fence_dir, seed_dir)?
     bd.fence_ns += blood.drive_core.profile_since_ns(t_fence, std.rt.monotonic_ns())
-    emit_receipt_touch_host_objs(host_fence_dir, all_receipts, objects, touch)
     if host_pub_dir != "" && host_pending.len() > 0u64 {
         let t_host = std.rt.monotonic_ns()
         emit_receipt_publish_host(
@@ -470,7 +468,7 @@ priv fn emit_receipt_finish_partial(
         target, objs_dir, cc, cfg, keep_ir, workers, n, hits_count, renders,
         missed_units, missed_idx, missed_kinds, missed_digests, answered, built, built_at, verified_glue,
         host_pub_cache, host_fence_dir, seed_fence_dir, host_corrupt,
-        backing_objs, hit_pgo_notes, presealed_glue, pending_glue_set, touch_host,
+        backing_objs, hit_pgo_notes, presealed_glue, pending_glue_set,
     } = move work
     let scratch = emit_receipt_make_scratch(objs_dir)?
     // Every way out of this build releases the scratch directory: a compile fault, a raced
@@ -497,7 +495,7 @@ priv fn emit_receipt_finish_partial(
     }
     let glue = ReceiptPublishGlue { built_at, glue_keys, written_glue, host_written_glue }
     let merge = ReceiptMerge.Partial {
-        hits: hits_count, missed_idx, answered, seed_fence_dir, touch_host, hit_pgo_notes,
+        hits: hits_count, missed_idx, answered, seed_fence_dir, hit_pgo_notes,
     }
     emit_receipt_compile_and_publish(receipts, scratch, policy, glue, ReceiptCompileTail {
         objs_dir, scope, cfg, plan, kinds: missed_kinds, specs, backing_objs, host_pub_dir,

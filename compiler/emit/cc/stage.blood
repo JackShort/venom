@@ -223,7 +223,7 @@ priv fn emit_stage_jobs(
         if !bypass && host_cache is Option.Some { value: cache_dir } {
             let cached = blob_path(cache_dir, BlobKind.Obj, key_hash)
             let hit: bool = false
-            if emit_host_obj_ok(cached) {
+            if emit_host_obj_ok(cached) && (!can_touch_host || emit_claim_host_hit(cached) is .Some(_)) {
                 if pgo_use {
                     let cached_note = blob_path(cache_dir, BlobKind.Pgo, key_hash)
                     if emit_pgo_note_read(cached_note, key_hash) is .Some(note) {
@@ -235,9 +235,8 @@ priv fn emit_stage_jobs(
                 }
             }
             if hit {
-                if can_touch_host {
-                    emit_touch_host_hit(cached)
-                    if pgo_use { emit_touch_host_hit(blob_path(cache_dir, BlobKind.Pgo, key_hash)) }
+                if can_touch_host && pgo_use {
+                    emit_touch_host_hit(blob_path(cache_dir, BlobKind.Pgo, key_hash))
                 }
                 st.host_paths.insert(move obj_name, cached)
                 st.reused = st.reused + 1

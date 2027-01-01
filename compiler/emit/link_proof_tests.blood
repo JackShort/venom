@@ -4022,7 +4022,7 @@ test "native host_cache shares c*.o across workspaces, honors ReadOnly, and neve
             )?
             assert t_rw == 0
             assert std.sys.stat_meta(std.os.lstat(objs1[0])?).modified.ns
-                > stale_ns + EMIT_HOST_TOUCH_MIN_AGE_NS
+                > stale_ns + HOST_TOUCH_MIN_AGE_NS
 
             let alias = "$dir/hl-alias.o"
             std.os.link(objs1[0], alias)?

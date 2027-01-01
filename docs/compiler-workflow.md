@@ -121,6 +121,7 @@ the checkout).
   `k2-std/`, `v1/{bin-id,tmp}`, `toolchain/{k2-cc,derived}`, and unlocked `v1/ws/` stores (deleted
   worktrees, superseded `f<N>`, disposable caches, and whole stores when still over 85%). It skips
   `v1/pkgs/`, `v1/run/`, `toolchain/pgo/`, `objs/dev-*`, external overrides, and `--db` stores.
+- Pruning and builds never wait for each other: what a live build may use in `objs/` stays until it ends.
 
 `blood cache prune [--max-gb N] [--dry-run]` also prunes `objs/dev-*` providers, `v1/run/`,
 `toolchain/pgo/`, `v1/pkgs/` (`git/`, `native/`; keeps `.git-*` receipts), `BLOOD_OBJ_CACHE` and

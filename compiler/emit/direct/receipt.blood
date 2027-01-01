@@ -30,7 +30,6 @@ priv struct ReceiptPartialWork {
     priv hit_pgo_notes: Vec<PgoNote> = []
     priv presealed_glue: Option<SealedBuiltGlue> = .None
     priv pending_glue_set: Option<PendingGlueSet> = .None
-    priv touch_host: HostTouch = .Skip
 }
 
 priv enum ReceiptPartialPlan {
@@ -206,8 +205,7 @@ priv fn obj_receipt_glue_read_frame(
 /// Validate backing-object eligibility and (under `pgo_use`) the sealed `.pgo` companion note in
 /// the exact root (`primary_dir` or `host_blob_dir`) that supplied each hit's `.o`, and refresh
 /// `mtime` on surviving host-backed `.pgo` notes when `touch_host` is `.TouchStale`. Host `.o`
-/// touches are deferred to [[emit_receipt_touch_host_objs]] after the final fence so `obj_stat`
-/// is not self-invalidated before fencing.
+/// hits are claimed later, together, by [[emit_receipt_claim_host_objs]].
 priv fn emit_receipt_filter_root_hits(
     mut got: Vec<Option<(ObjReceipt, str)>>,
     primary_dir: str,
@@ -262,8 +260,8 @@ priv fn emit_receipt_filter_root_hits(
 /// Accept one verified host-tier receipt hit in place (zero `.o`/`.pgo`/`.k2g` copies into
 /// `objs_dir`): validates `o*`, deduplicated `(len, cas)` agreement, the host `.pgo` note under
 /// `pgo_use`, and the sealed host `.k2g` frame header when named (avoiding a second zstd decode),
-/// best-effort writes the tiny `.k2r` into `local`, touches host `mtime` under `.TouchStale`,
-/// and returns `host_obj`.
+/// best-effort writes the tiny `.k2r` into `local`, claims the object under `.TouchStale` (a miss
+/// when it is already gone), and returns `host_obj`.
 priv fn emit_receipt_accept_host_hit(
     local: ObjectReceipts,
     objs_dir: str,
@@ -302,6 +300,7 @@ priv fn emit_receipt_accept_host_hit(
                 }
                 pending_pgo = .Some(note)
             }
+            if touch_host is .TouchStale && emit_claim_host_hit(host_obj) is .None { return .None }
             new_obj = true
         }
     }
@@ -316,10 +315,7 @@ priv fn emit_receipt_accept_host_hit(
         if pending_pgo is .Some(note) {
             pgo_notes.insert(receipt.obj_name.clone(), move note)
         }
-        if touch_host is .TouchStale {
-            emit_touch_host_hit(host_obj)
-            if pgo_path != "" { emit_touch_host_hit(pgo_path) }
-        }
+        if touch_host is .TouchStale && pgo_path != "" { emit_touch_host_hit(pgo_path) }
     }
     if touch_host is .TouchStale {
         if new_glue && receipt.glue_blob is .Some(gk) {
@@ -792,12 +788,12 @@ priv fn emit_receipt_assemble_partial_plan(
     let ReceiptMissedShards { units, idx, kinds, digests, renders } = move missed
     let n_missed = units.len()
     let hits_count = n - n_missed
+    if !emit_receipt_claim_host_objs(host_blob_dir, mut answered, touch_host) { return Option.None }
     if n_missed == 0u64 {
         let Option.Some { value: (objects, all_receipts) } = emit_receipt_drain_answered(move answered) else { return Option.None }
         if !emit_receipt_fence_pairs_ok(
             inp.objs_dir, host_blob_dir, seed_dir, all_receipts, objects,
         ) { return Option.None }
-        emit_receipt_touch_host_objs(host_blob_dir, all_receipts, objects, touch_host)
         let hit_pgo: PgoReport = PgoReport {}
         if pgo_use {
             let Option.Some { value: collected } = emit_receipt_collect_hit_pgo_notes(all_receipts, pgo_notes) else { return Option.None }
@@ -856,7 +852,7 @@ priv fn emit_receipt_assemble_partial_plan(
         answered, built: built_shards, built_at, verified_glue,
         host_pub_cache, host_fence_dir: eff_host, seed_fence_dir: seed_dir.clone(),
         host_corrupt, backing_objs: eff_backing, hit_pgo_notes,
-        presealed_glue, pending_glue_set, touch_host,
+        presealed_glue, pending_glue_set,
     } } }
 }
 

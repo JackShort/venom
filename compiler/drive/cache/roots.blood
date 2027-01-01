@@ -44,7 +44,7 @@
 /// Both explicit `blood cache prune` and `host_cache_auto_prune_if_under` also scan and prune
 /// external workspace stores under `<cache-root>/v1/ws/<32hex>/f<N>` (see `ws_prune.blood`) under
 /// the lock order `<cache>/.prune.lock` -> `v1/locks/<key>.lock` -> `f<N>/.prune.lock` ->
-/// `objs/.gate.lock` -> `objs/.lease.lock` (see `objs_lease.blood`; `v1/ws` probes are
+/// `objs/.lease.lock` -> `objs/.leases/*.lease` (see `objs_lease.blood`; `v1/ws` probes are
 /// non-blocking, skipping leased stores and sweeping orphaned empty `v1/locks/<key>.lock` files on
 /// apply; explicit only when `v1/ws` is absent): Tier 1 reclaims proven-deleted worktrees (same
 /// non-zero `file_id.dev`; idle > 1 h under cap, or past `min(grace_ns, 1 h)` when over cap) and
@@ -53,7 +53,7 @@
 /// and whole-bucket dirs (`k2-reach`, `k2-tests`, `k2-lint-cache`, `k2-verdicts`, `k2-runs`,
 /// `ffi-symbols`, `run`) into the 85% LRU pass without deleting arbitrary files inside `k2-cache`;
 /// Tier 3 retires whole unlocked `f<N>` stores when still over the 85% low-water target
-/// (`N <= CACHE_FORMAT` first, plus any eligible `objs/` bytes deferred while busy).
+/// (`N <= CACHE_FORMAT` first, plus any eligible `objs/` bytes kept for live builds).
 /// Explicit passes also report `unmanaged_bytes` outside managed roots and `v1/ws/<32hex>/f<N>`.
 /// `host_cache_auto_prune_if_under` stays strictly on `.Auto`-safe default host roots plus `v1/ws`
 /// and never touches host `dev-provider`, `dev-provider/objects`, `dev-x64/provider`, `v1/run`,
@@ -157,7 +157,7 @@ pub struct HostCacheEnv {
 }
 
 /// Which host cache roots a prune pass manages. `.Auto` covers default rebuildable roots
-/// (`objs` and `objs/{object_receipt,thinlto}` guarded by `objs/.lease.lock`, plus `k2-std`,
+/// (`objs` and `objs/{object_receipt,thinlto}` guarded by live-build leases, plus `k2-std`,
 /// `v1/{bin-id,tmp}`, `toolchain/{k2-cc,derived}`), excluding external `BLOOD_OBJ_CACHE` overrides,
 /// path-reused roots (`dev-provider`, `dev-provider/objects`, `dev-x64/provider`, `v1/run`,
 /// `toolchain/pgo`), and `pkgs` / `pkgs/git`. `.Explicit` (`blood cache prune`) includes them all.
@@ -269,8 +269,8 @@ pub struct HostCachePruneReport {
     skipped_busy: bool = false
     /// Stores skipped because their file lock was busy while the host cache lock was held
     /// (`skipped_busy` stays `false`), covering `v1/ws/<32hex>/f<N>` stores, a distinct external
-    /// `--db` store, and (at most once per pass) the shared `objs/` object store when
-    /// `objs/.lease.lock` is busy without the turnstile engaged. When the host lock (or an aliased
+    /// `--db` store, and (at most once per pass) the shared `objs/` object store when some of its
+    /// evictable entries were kept for live builds. When the host lock (or an aliased
     /// or sole external project lock with no `v1/ws` directory, and no `v1/locks` directory on
     /// `.Explicit` apply) cannot be taken, `skipped_busy` is `true` and this stays `0`.
     pub skipped_busy_stores: u64 = 0

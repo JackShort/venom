@@ -302,7 +302,7 @@ priv fn DiffHarness.run_step(mut harness: DiffHarness, step: DiffStep) needs { s
     if step.arms is .AllArms {
         assert [
             true for e in std.sys.Fs.list(harness.warm.object_cache)?
-            if e.name != OBJS_GATE_LOCK_LEAF && e.name != OBJS_LEASE_LOCK_LEAF
+            if e.name != OBJS_LEASE_LOCK_LEAF && e.name != OBJS_LIVE_DIR_LEAF
         ].len() > 0
         copy_cache_tree(harness.warm.object_cache, reset_object_cache)?
         copy_cache_tree(harness.warm.object_cache, cross_object_cache)?
@@ -1040,7 +1040,7 @@ test "stable stays cached" {
         ])
         assert [
             true for e in std.sys.Fs.list(warm_arm.object_cache)?
-            if e.name != OBJS_GATE_LOCK_LEAF && e.name != OBJS_LEASE_LOCK_LEAF
+            if e.name != OBJS_LEASE_LOCK_LEAF && e.name != OBJS_LIVE_DIR_LEAF
         ].len() > 0
 
         let snapshot_object_cache = "$dir/oc-snap-c"

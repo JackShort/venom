@@ -824,7 +824,7 @@ priv enum ObjCheckRead {
 /// Inspect and, when `saved` does not match a settled observation, read `r`'s exact `r.obj_len`
 /// bytes from `fd` with a post-read `fstat` on the same descriptor. A `.Local` file that mutates
 /// mid-read returns `.Invalid`; a `.Host` file whose `mtime`/`ctime` alone moved (for example a
-/// concurrent `emit_touch_host_hit`) stays uncacheable (`settled: .None`) and still checks CAS.
+/// concurrent `emit_claim_host_hit`) stays uncacheable (`settled: .None`) and still checks CAS.
 priv fn obj_receipt_check_object_fd(
     fd: std.os.Fd,
     r: ObjReceipt,

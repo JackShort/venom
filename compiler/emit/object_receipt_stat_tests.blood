@@ -332,8 +332,8 @@ test "settled ProbeStat shortcuts local object receipts and output artifacts saf
         assert local.ask(local_dir, scope, kind, s_local) is .None
         assert local.ask_many(local_dir, scope, [(kind, s_local)])[0] is .None
 
-        // 6b. Local receipt pointing to a >= 1 h stale 0o400 host blob under .TouchStale defers
-        //     the mtime refresh until after the final fence and skips persisting a stale .k2r.
+        // 6b. Local receipt pointing to a >= 1 h stale 0o400 host blob under .TouchStale leaves
+        //     the mtime refresh to the claim before compiling and skips persisting a stale .k2r.
         let hc_stale = false
         let stale_notes = Map.new<str, PgoNote>()
         let stale_got = emit_receipt_ask_many_tiered(
@@ -349,13 +349,23 @@ test "settled ProbeStat shortcuts local object receipts and output artifacts saf
         let stale_probe = ObjReceipt { obj_cas: wrong_cas, ..emit_receipt_fence_stub(gh_stale) }
         // Fence trusts the untouched saved stat without re-reading/re-hashing.
         assert obj_receipt_fence_ok_with(host_dir, [stale_probe.clone()], .Host)
-        emit_receipt_touch_host_objs(.Some(host_dir.clone()), [gh_stale.clone()], [p_host_stale.clone()], .Skip)
+        let hits: Vec<Option<(ObjReceipt, str)>> = [.None, .Some((gh_stale.clone(), p_host_stale.clone()))]
+        assert emit_receipt_claim_host_objs(.Some(host_dir.clone()), mut hits, .Skip)
         assert std.sys.stat_meta(std.os.lstat(p_host_stale)?).modified.ns == stale_ns
-        emit_receipt_touch_host_objs(.Some(host_dir.clone()), [gh_stale.clone()], [p_host_stale.clone()], .TouchStale)
-        assert std.sys.stat_meta(std.os.lstat(p_host_stale)?).modified.ns > stale_ns + EMIT_HOST_TOUCH_MIN_AGE_NS
-        // Once touched, the fence detects stat drift and re-hashes against obj_cas.
+        assert emit_receipt_claim_host_objs(.Some(host_dir.clone()), mut hits, .TouchStale)
+        assert std.sys.stat_meta(std.os.lstat(p_host_stale)?).modified.ns > stale_ns + HOST_TOUCH_MIN_AGE_NS
+        // The old stat no longer matches, so the fence re-hashes against obj_cas; the claimed receipt
+        // carries the refreshed stat and is trusted as before.
         assert !obj_receipt_fence_ok_with(host_dir, [stale_probe], .Host)
         assert obj_receipt_fence_ok_with(host_dir, [emit_receipt_fence_stub(gh_stale)], .Host)
+        let .Some((claimed_r, _)) = hits[1].clone() else { assert false; return }
+        assert claimed_r.obj_stat is .Some(cm) && cm.stat != mk_stale.stat && cm.stat.ino == mk_stale.stat.ino
+        let claimed_probe = ObjReceipt { obj_cas: wrong_cas, ..emit_receipt_fence_stub(claimed_r) }
+        assert obj_receipt_fence_ok_with(host_dir, [claimed_probe], .Host)
+        // A stat that moved for any other reason is left for the fence to judge.
+        let other: Vec<Option<(ObjReceipt, str)>> = [.Some((gh_stale.clone(), p_host_stale.clone()))]
+        assert emit_receipt_claim_host_objs(.Some(host_dir.clone()), mut other, .TouchStale)
+        assert other[0] is .Some((other_r, _)) && other_r.obj_stat == gh_stale.obj_stat
         assert mk_stale.boot_id == live_boot && mk_stale.stat.mtime_sec == stale_ns / 1_000_000_000
 
         // 7. Part (b): verify_output_artifact upgrades once settled, skips read on repeat, enforces

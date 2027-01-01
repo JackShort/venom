@@ -4738,7 +4738,7 @@ test "direct-link seed BlobsOnly, multi-root fence, cross-root dedup, mtime touc
             mut Map.new<str, PgoNote>(), mut hc_t, .None, .TouchStale,
         )
         assert !hc_t && got_t[0] is .Some((_, pt)) && pt == "$host/o3.o"
-        let floor = stale_ns + EMIT_HOST_TOUCH_MIN_AGE_NS
+        let floor = stale_ns + HOST_TOUCH_MIN_AGE_NS
         assert std.sys.stat_meta(std.os.lstat("$host/o3.o")?).modified.ns > floor
         assert std.sys.stat_meta(std.os.lstat(gk_path)?).modified.ns > floor
         assert std.sys.stat_meta(std.os.lstat(r3_k2r)?).modified.ns > floor
@@ -4828,7 +4828,7 @@ test "direct-link seed BlobsOnly, multi-root fence, cross-root dedup, mtime touc
     }
 }
 
-test "host object KeepIdentical preserves inode and mtime for matching read-only blobs" {
+test "host object KeepIdentical keeps a matching read-only blob and refreshes only a stale mtime" {
     if std.os.target() is .Wasm { return }
     provide { std.os.Libc } {
         let dir = blood.drive_core.scratch_work_dir("ort-keep-ident")?
@@ -4841,7 +4841,7 @@ test "host object KeepIdentical preserves inode and mtime for matching read-only
         let (ok0, dig0) = emit_try_write_host_obj(dst, payload.view_of(), .KeepIdentical)
         assert ok0 && dig0 == .Some(want_dig)
         provide { std.sys.SystemFs } {
-            std.sys.Fs.set_times(dst, .Omit, .At { value: std.time.Timestamp { ns: past_ns } })?
+            std.sys.Fs.set_times(dst, .Omit, .At { value: std.time.Timestamp { ns: std.rt.wall_ns() - 600_000_000_000i64 } })?
         }
         let st0 = std.os.lstat(dst)?
         let ino0 = std.sys.stat_ino(st0)
@@ -4869,6 +4869,15 @@ test "host object KeepIdentical preserves inode and mtime for matching read-only
             assert emit_try_write_host_obj(rw, payload.view_of(), .KeepIdentical).0
             assert (std.sys.stat_mode(std.os.lstat(rw)?) & 0o777u16).to_u32() == EMIT_HOST_BLOB_MODE
         }
+
+        // A kept entry is one this build relies on, so an old stamp is refreshed like on any hit.
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.set_times(dst, .Omit, .At { value: std.time.Timestamp { ns: past_ns } })?
+        }
+        assert emit_try_write_host_obj(dst, payload.view_of(), .KeepIdentical).0
+        let st_old = std.os.lstat(dst)?
+        assert std.sys.stat_mtime(st_old).sec != 1_700_000_000i64
+        if std.os.target() is .Linux | .MacOs { assert std.sys.stat_ino(st_old) == ino0 }
 
         let (ok_f, dig_f) = emit_try_write_host_obj(dst, payload.view_of(), .ForceReplace)
         assert ok_f && dig_f == .Some(want_dig)
