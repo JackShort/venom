@@ -1,6 +1,6 @@
 /// Float rounding helpers (`floor`, `ceil`, `round`, `round_ties_even`, `trunc`, and `fract`)
 /// beside `exp`, `sin`, and `cos`. `floor`, `ceil`, `round`, `round_ties_even`, and `trunc` lower
-/// to the IEEE-754 scalar rounding intrinsics (`f32_floor`..`f64_round_even`); `fract` builds on
+/// to the IEEE-754 scalar rounding intrinsics (`f32_floor`..`f64_round_ties_even`); `fract` builds on
 /// `trunc`. The interpreter, native arm64/x86_64, and wasm32 LLVM backends agree to the bit on
 /// non-NaN outputs, and on quiet-NaN canonicalization under `--fp-strict` (see `std/math.blood`).
 ///
@@ -26,7 +26,7 @@ pub fn std.f32.round(x: f32) -> f32 = @intrinsic("f32_round");
 /// `1.5` is `2.0`, `2.5` is `2.0`), matching IEEE-754 `roundTiesToEven`. NaN, both infinities,
 /// and every `|x| >= 2^23` pass through unchanged; `|x| <= 0.5` rounds to zero with `x`'s sign
 /// kept, and `0.49999997` is `0.0`, not `1.0`.
-pub fn std.f32.round_ties_even(x: f32) -> f32 = @intrinsic("f32_round_even");
+pub fn std.f32.round_ties_even(x: f32) -> f32 = @intrinsic("f32_round_ties_even");
 
 /// `x` with its fraction dropped toward zero (`-1.5` is `-1.0`), keeping the sign in the zero
 /// it leaves (`-0.4` is `-0.0`); every `|x| >= 2^23` and every special passes through unchanged.
@@ -65,4 +65,4 @@ pub fn std.f64.round(x: f64) -> f64 = @intrinsic("f64_round");
 /// `1.5` is `2.0`, `2.5` is `2.0`), matching IEEE-754 `roundTiesToEven`. NaN, both infinities,
 /// and every `|x| >= 2^52` pass through unchanged; `|x| <= 0.5` rounds to zero with `x`'s sign
 /// kept, and `0.49999999999999994` is `0.0`, not `1.0`.
-pub fn std.f64.round_ties_even(x: f64) -> f64 = @intrinsic("f64_round_even");
+pub fn std.f64.round_ties_even(x: f64) -> f64 = @intrinsic("f64_round_ties_even");

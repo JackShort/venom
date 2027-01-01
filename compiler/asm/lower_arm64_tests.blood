@@ -2629,7 +2629,7 @@ test "arm64 rounding encoders and NativeCode.math emit ARMv8.0 frint instruction
     for i in 0..10 { assert a64_word_at(a, i) == want[i] }
     let m = empty_module()
     m.types = [BirTypeNode.Scalar { scalar: .F32 }, BirTypeNode.Scalar { scalar: .F64 }]
-    let ops: [BirMathOp; 5] = [.Floor, .Ceil, .Trunc, .Round, .RoundEven]
+    let ops: [BirMathOp; 5] = [.Floor, .Ceil, .Trunc, .Round, .RoundTiesEven]
     for si in 0..2 {
         let sc: BirScalar = if si == 0 { .F32 } else { .F64 }
         for oi in 0..5 {

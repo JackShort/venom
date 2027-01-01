@@ -230,6 +230,8 @@ priv fn build_callee_oracle_tables(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tb
             }
         }
         if first_mut_op.len() > 0 { closure_changes = Vec.filled(first_mut_op.len(), .None) }
+        // Which closures of `first_mut_op` are used as values, asked once and only if one leaves something.
+        let as_value: Vec<bool> = []
         for ci32 in closure_order {
             let ci = ci32.to_u64()
             let mut_op: Option<blood.cfg.OpId> = if ci < first_mut_op.len() { first_mut_op[ci] } else { .None }
@@ -254,9 +256,16 @@ priv fn build_callee_oracle_tables(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tb
             seen[ci] = 0
             if mut_op is .Some {
                 let left = match solved { .Some(facts) => facts.read_only.clone(), .None => closure_read_only_any(captures.len()) }
-                if left.len() != 0 && check_first_class(g, ci) is .Some {
-                    if closure_read_only.len() == 0 { closure_read_only = Vec.filled(first_mut_op.len(), []) }
-                    closure_read_only[ci] = move left
+                if left.len() != 0 {
+                    if as_value.len() == 0 {
+                        as_value = Vec.filled(first_mut_op.len(), false)
+                        let stamps: Vec<u64> = []
+                        for (made, _) in check_first_class_in(g, first_mut_op.len(), mut stamps, 1u64) { as_value[made.to_u64()] = true }
+                    }
+                    if as_value[ci] {
+                        if closure_read_only.len() == 0 { closure_read_only = Vec.filled(first_mut_op.len(), []) }
+                        closure_read_only[ci] = move left
+                    }
                 }
             }
             match move solved {

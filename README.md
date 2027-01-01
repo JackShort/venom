@@ -18,7 +18,7 @@ Venom compiles `.blood` files to native code and WebAssembly. It adds [vector an
 
 ## Get started
 
-You’ll need Git, Bash, `curl`, `jq`, and Clang 16 or newer. The build downloads and verifies the pinned version of Blood, so you can skip the [standalone Blood installer](https://blood-lang.org/install.sh).
+You’ll need Git, Bash, `curl`, `jq`, and Clang 16 or newer (on a Mac, Apple Clang 17 or Clang 18; on Linux arm64, Clang 18). The build downloads and verifies the pinned version of Blood, so you can skip the [standalone Blood installer](https://blood-lang.org/install.sh).
 
 These commands are for macOS 15+ on Apple Silicon. On Linux, replace `macos-arm64` with `linux-x86_64` or `linux-arm64`.
 

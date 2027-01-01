@@ -35,6 +35,14 @@ priv const SIM_FIELD: u64 = 31u64;
 priv const SIM_RUNNING: u64 = 32u64;
 priv const SIM_GEN_SHIFT: u64 = 10u64;
 
+/// Fields of the thread's [[TLS_SIM_STATE]] word: bit 0 is set inside a dispatch and on pool workers,
+/// bits 8..15 hold the seat, and bits 16..23 the scoped thread count (`0` when unset).
+priv const SIM_TLS_IN_SCOPE: u64 = 1u64;
+priv const SIM_TLS_SEAT_SHIFT: u64 = 8u64;
+priv const SIM_TLS_THREADS_SHIFT: u64 = 16u64;
+priv const SIM_TLS_BYTE: u64 = 0xFFu64;
+priv const SIM_TLS_THREADS: u64 = 0xFF_0000u64;
+
 /// Control page in 128 B lines (those of Apple Silicon).
 priv const SIM_POOL_PAGE_BYTES: u64 = 8192u64;
 priv const SIM_POOL_PAGE_ALIGN: u64 = 128u64;
@@ -90,13 +98,13 @@ priv fn sim_slot_at(page: u64, index: u64) -> u64 {
 /// threads of one job have the same.
 @inline(always)
 pub fn sim_pool_current_worker_id() -> u64 {
-    tls_get(TLS_SIM_WORKER_ID)
+    (tls_get(TLS_SIM_STATE) >> SIM_TLS_SEAT_SHIFT) & SIM_TLS_BYTE
 }
 
 /// Whether the calling thread is already executing inside a `SimPool` dispatch or worker.
 @inline(always)
 pub fn sim_pool_in_scope() -> bool {
-    tls_get(TLS_SIM_IN_SCOPE) != 0u64
+    (tls_get(TLS_SIM_STATE) & SIM_TLS_IN_SCOPE) != 0u64
 }
 
 /// Sets the process-wide `SimPool` thread override (`0` restores automatic selection).
@@ -110,15 +118,17 @@ pub fn sim_pool_set_threads(count: u64) {
 /// Returns the scoped thread-count override currently active on this thread (`0` if unset).
 @inline(always)
 pub fn sim_pool_get_scoped_threads() -> u64 {
-    tls_get(TLS_SIM_THREADS)
+    (tls_get(TLS_SIM_STATE) >> SIM_TLS_THREADS_SHIFT) & SIM_TLS_BYTE
 }
 
-/// Installs a scoped thread-count override on this thread (`0` clears) and returns the prior value.
+/// Installs a scoped thread-count override on this thread (`0` clears, more than
+/// [[SIM_POOL_MAX_THREADS]] counts as that many) and returns the prior value.
 @inline(always)
 pub fn sim_pool_swap_scoped_threads(next: u64) -> u64 {
-    let prev = tls_get(TLS_SIM_THREADS)
-    tls_set(TLS_SIM_THREADS, next)
-    prev
+    let state = tls_get(TLS_SIM_STATE)
+    let count = if next > SIM_POOL_MAX_THREADS { SIM_POOL_MAX_THREADS } else { next }
+    tls_set(TLS_SIM_STATE, (state & ~SIM_TLS_THREADS) | (count << SIM_TLS_THREADS_SHIFT));
+    (state >> SIM_TLS_THREADS_SHIFT) & SIM_TLS_BYTE
 }
 
 /// Effective `SimPool` thread count for the calling thread:
@@ -127,11 +137,9 @@ pub fn sim_pool_swap_scoped_threads(next: u64) -> u64 {
 ///   clamped to `1..=SIM_POOL_MAX_THREADS`.
 pub fn sim_pool_configured_threads() -> u64 {
     if std.os.target() is .Wasm || std.perf.steps() != 0u64 { return 1u64 }
-    if tls_get(TLS_SIM_IN_SCOPE) != 0u64 { return 1u64 }
-    let scoped = tls_get(TLS_SIM_THREADS)
-    if scoped != 0u64 {
-        return if scoped > SIM_POOL_MAX_THREADS { SIM_POOL_MAX_THREADS } else { scoped }
-    }
+    if sim_pool_in_scope() { return 1u64 }
+    let scoped = sim_pool_get_scoped_threads()
+    if scoped != 0u64 { return scoped }
     let global_ov = std.rt.atomic_load_at<u32>(root_at(ROOT_SIM_POOL_THREADS), .Relaxed).to_u64()
     if global_ov != 0u64 {
         return if global_ov > SIM_POOL_MAX_THREADS { SIM_POOL_MAX_THREADS } else { global_ov }
@@ -252,7 +260,7 @@ priv fn sim_pool_join(page: u64, id: u64) -> (u64, u64, u64, u64, u64) {
 /// Persistent spin-then-park worker loop executed on each dedicated `SimPool` OS thread (`id = 1..15`).
 @overflow(wrap)
 priv fn sim_pool_worker_loop(page: u64, id: u64) {
-    tls_set(TLS_SIM_IN_SCOPE, 1u64)
+    tls_set(TLS_SIM_STATE, SIM_TLS_IN_SCOPE)
     if std.os.target() is .MacOs {
         let _ = provide { SimQosMacSys } {
             SimQosMacSys.set_self_qos(MACOS_QOS_CLASS_USER_INITIATED, 0i32)
@@ -300,7 +308,7 @@ priv fn sim_pool_worker_loop(page: u64, id: u64) {
 /// Runs the job that a worker has taken a seat for, and leaves.
 @overflow(wrap)
 priv fn sim_pool_sit(slot: u64, code: u64, env: u64, seat: u64) {
-    tls_set(TLS_SIM_WORKER_ID, seat)
+    tls_set(TLS_SIM_STATE, SIM_TLS_IN_SCOPE | (seat << SIM_TLS_SEAT_SHIFT))
     // `rt_job_run_uncounted` resets the scratch arena watermark and isolates traps, so that the
     // persistent worker thread outlives them.
     let trap = rt_job_run_uncounted(code, env)
@@ -433,14 +441,14 @@ priv fn sim_pool_busy(slot: u64) -> bool {
 
 /// Whether work of this thread stays on it: on `wasm32`, under the BIR VM, and inside a job.
 priv fn sim_pool_alone() -> bool {
-    std.os.target() is .Wasm || std.perf.steps() != 0u64 || tls_get(TLS_SIM_IN_SCOPE) != 0u64
+    std.os.target() is .Wasm || std.perf.steps() != 0u64 || sim_pool_in_scope()
 }
 
 /// Runs `job` on this thread as worker `0`.
 priv fn sim_pool_run_here(job: || -> ()) {
-    let prev_wid = tls_get(TLS_SIM_WORKER_ID)
-    tls_set(TLS_SIM_WORKER_ID, 0u64)
-    defer tls_set(TLS_SIM_WORKER_ID, prev_wid)
+    let prev = tls_get(TLS_SIM_STATE)
+    tls_set(TLS_SIM_STATE, prev & (SIM_TLS_THREADS | SIM_TLS_IN_SCOPE))
+    defer tls_set(TLS_SIM_STATE, prev)
     job()
 }
 
@@ -456,14 +464,9 @@ pub fn sim_pool_run_scoped_raw(total_threads: u64, job: || -> ()) {
     }
     let page = sim_pool_page()
     let (slot, seats) = sim_pool_slot_for(page, total_threads - 1u64)
-    let prev_scope = tls_get(TLS_SIM_IN_SCOPE)
-    let prev_wid = tls_get(TLS_SIM_WORKER_ID)
-    tls_set(TLS_SIM_IN_SCOPE, 1u64)
-    tls_set(TLS_SIM_WORKER_ID, 0u64)
-    defer {
-        tls_set(TLS_SIM_IN_SCOPE, prev_scope)
-        tls_set(TLS_SIM_WORKER_ID, prev_wid)
-    }
+    let prev = tls_get(TLS_SIM_STATE)
+    tls_set(TLS_SIM_STATE, (prev & SIM_TLS_THREADS) | SIM_TLS_IN_SCOPE)
+    defer tls_set(TLS_SIM_STATE, prev)
     if slot == 0u64 {
         job()
         return

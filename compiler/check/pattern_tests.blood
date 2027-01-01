@@ -340,7 +340,7 @@ test "checker match: pat_peel_has_linear follows a chain of references of any le
         let s = fx_state(env)
         let chain = ty(mut s, .Named { slot: blood.SlotPath { slots: [0] }, args: [] }, fx_at(0))?
         assert pat_peel_has_linear(env, mut s, chain, fx_at(0))? == linear
-        assert pat_peel_reaches(env, mut s, chain, .InteriorMut, fx_at(0))? == !linear
+        assert pat_peel_reaches(blocker_env(env), mut s, chain, .InteriorMut, fx_at(0))? == !linear
         // The rule for a `const` looks behind references, too.
         assert call_type_ok(env, mut s, chain, .NoInteriorMut, fx_at(0))? == linear
         // A type that grows at every step is given up on.

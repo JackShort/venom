@@ -38,9 +38,9 @@ test "pe_ext fuel: charge IR renders valid 64-bit native and 32-bit wasm32 seque
         7u64,
         "  call void @__blood_trap_fuel_exhausted(ptr @.site_0) #1\n  unreachable\n",
     )
-    assert ir64.contains("getelementptr inbounds i8, ptr %fl_tls_7, i64 400")
-    assert ir64.contains("getelementptr inbounds i8, ptr %fl_tls_7, i64 384")
-    assert ir64.contains("getelementptr inbounds i8, ptr %fl_tls_7, i64 392")
+    assert ir64.contains("getelementptr inbounds i8, ptr %fl_tls_7, i64 480")
+    assert ir64.contains("getelementptr inbounds i8, ptr %fl_tls_7, i64 464")
+    assert ir64.contains("getelementptr inbounds i8, ptr %fl_tls_7, i64 472")
     assert ir64.contains("call void @__blood_trap_fuel_exhausted(ptr @.site_0) #1")
     assert ir64.contains("fl_done_7:\n")
 
@@ -50,9 +50,9 @@ test "pe_ext fuel: charge IR renders valid 64-bit native and 32-bit wasm32 seque
         3u64,
         "  call void @__blood_trap_fuel_exhausted_id(i32 1, i32 -1) #1\n  unreachable\n",
     )
-    assert ir32.contains("getelementptr inbounds i8, ptr %fl_tls_3, i32 400")
-    assert ir32.contains("getelementptr inbounds i8, ptr %fl_tls_3, i32 384")
-    assert ir32.contains("getelementptr inbounds i8, ptr %fl_tls_3, i32 392")
+    assert ir32.contains("getelementptr inbounds i8, ptr %fl_tls_3, i32 480")
+    assert ir32.contains("getelementptr inbounds i8, ptr %fl_tls_3, i32 464")
+    assert ir32.contains("getelementptr inbounds i8, ptr %fl_tls_3, i32 472")
     assert ir32.contains("call void @__blood_trap_fuel_exhausted_id(i32 1, i32 -1) #1")
     assert !ir32.contains(", i64 400")
 }

@@ -45,10 +45,10 @@ pub fn FuelMode.code(mode: FuelMode) -> u8 {
 }
 
 /// Byte offsets of fuel fields in the 512-byte `RtTls` block (matching `std.rt.TLS_FUEL_*`).
-pub const FUEL_TLS_REMAINING_OFF: u64 = 384u64
-pub const FUEL_TLS_CONSUMED_OFF: u64 = 392u64
-pub const FUEL_TLS_ACTIVE_OFF: u64 = 400u64
-pub const FUEL_TLS_JMP_OFF: u64 = 408u64
+pub const FUEL_TLS_REMAINING_OFF: u64 = 464u64
+pub const FUEL_TLS_CONSUMED_OFF: u64 = 472u64
+pub const FUEL_TLS_ACTIVE_OFF: u64 = 480u64
+pub const FUEL_TLS_JMP_OFF: u64 = 488u64
 
 /// Isolates `--fuel` emitter tool flags from default builds. Returns `base_flags` unchanged when
 /// `fuel == false`, replaces any prior `fuel=...` segment, and is idempotent.

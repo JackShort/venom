@@ -390,7 +390,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the 512-byte `RtTls` (words 31..54; words 55..63 are free):
+/// Reserved slots in the 512-byte `RtTls` (words 31..62; word 63 is free):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
@@ -408,13 +408,13 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// - word 45 (`360`): [[TLS_CONTRACT_STEPS]]
 /// - word 46 (`368`): `TLS_NET_WAKE`
 /// - word 47 (`376`): [[TLS_HOT_TID]]
-/// - word 48 (`384u64`): [[TLS_FUEL_REMAINING]]
-/// - word 49 (`392u64`): [[TLS_FUEL_CONSUMED]]
-/// - word 50 (`400u64`): [[TLS_FUEL_ACTIVE]]
-/// - word 51 (`408u64`): [[TLS_FUEL_JMP]]
-/// - word 52 (`416u64`): [[TLS_SIM_IN_SCOPE]]
-/// - word 53 (`424u64`): [[TLS_SIM_THREADS]]
-/// - word 54 (`432u64`): [[TLS_SIM_WORKER_ID]]
+/// - words 48..57 (`384..456`): `std.hot` 4-slot per-thread handle decode cache
+///   (`TLS_HOT_CACHE_BASE`, `TLS_HOT_CACHE_KEY`, `TLS_HOT_CACHE_RAW0..PLAIN3`)
+/// - word 58 (`464`): [[TLS_FUEL_REMAINING]]
+/// - word 59 (`472`): [[TLS_FUEL_CONSUMED]]
+/// - word 60 (`480`): [[TLS_FUEL_ACTIVE]]
+/// - word 61 (`488`): [[TLS_FUEL_JMP]]
+/// - word 62 (`496`): [[TLS_SIM_STATE]]
 pub const TLS_LOCKDEP: u64 = 240u64;
 /// Address of this thread's [[DetTlsSlot]] while it runs as a deterministic worker (word 32,
 /// `std/rt/det/runtime.blood`), else `0`. Read it through [[det_sched_slot]].
@@ -483,24 +483,32 @@ priv const TLS_NET_WAKE: u64 = 368
 /// `.tbss` block (and reset when a BIR VM fiber slot is reused), so a recycled TLS address never
 /// inherits a retired thread's slot ownership. Read by `@__blood_hot_unwind` on trap unwind.
 pub const TLS_HOT_TID: u64 = 376
-/// Venom `--fuel` deterministic step-metering remaining budget in [[RtTls]] (word 48).
-pub const TLS_FUEL_REMAINING: u64 = 384u64;
-/// Venom `--fuel` deterministic step-metering total consumed steps in [[RtTls]] (word 49).
-pub const TLS_FUEL_CONSUMED: u64 = 392u64;
-/// Venom `--fuel` deterministic step-metering active flag in [[RtTls]] (word 50): `0` off, `1` on.
-pub const TLS_FUEL_ACTIVE: u64 = 400u64;
-/// Venom `--fuel` active `setjmp` buffer address for `std.fuel.run_metered` in [[RtTls]] (word 51),
+/// Per-thread 4-slot fully-associative `std.hot` handle decode cache (words 48..57, 80 bytes).
+/// Guarded by the published table's `(tbase, key_lo)` pair; zero-initialized in every new OS
+/// thread's `.tbss` block and discarded when a BIR VM fiber slot is reused (replacing the entire
+/// `RtTls` block). Holds only pure `(raw, plain)` pairs for handles already claimed on this thread.
+priv const TLS_HOT_CACHE_BASE: u64 = 384
+priv const TLS_HOT_CACHE_KEY: u64 = 392
+priv const TLS_HOT_CACHE_RAW0: u64 = 400
+priv const TLS_HOT_CACHE_PLAIN0: u64 = 408
+priv const TLS_HOT_CACHE_RAW1: u64 = 416
+priv const TLS_HOT_CACHE_PLAIN1: u64 = 424
+priv const TLS_HOT_CACHE_RAW2: u64 = 432
+priv const TLS_HOT_CACHE_PLAIN2: u64 = 440
+priv const TLS_HOT_CACHE_RAW3: u64 = 448
+priv const TLS_HOT_CACHE_PLAIN3: u64 = 456
+/// Venom `--fuel` deterministic step-metering remaining budget in [[RtTls]] (word 58).
+pub const TLS_FUEL_REMAINING: u64 = 464
+/// Venom `--fuel` deterministic step-metering total consumed steps in [[RtTls]] (word 59).
+pub const TLS_FUEL_CONSUMED: u64 = 472
+/// Venom `--fuel` deterministic step-metering active flag in [[RtTls]] (word 60): `0` off, `1` on.
+pub const TLS_FUEL_ACTIVE: u64 = 480
+/// Venom `--fuel` active `setjmp` buffer address for `std.fuel.run_metered` in [[RtTls]] (word 61),
 /// `0` outside `run_metered` or on WebAssembly.
-pub const TLS_FUEL_JMP: u64 = 408u64;
-/// Venom `SimPool` re-entrancy guard in [[RtTls]] (word 52): `1` while executing inside a
-/// `SimPool` scope or on a `SimPool` worker thread, else `0`.
-pub const TLS_SIM_IN_SCOPE: u64 = 416u64;
-/// Venom `SimPool` scoped thread-count override set by `SimPool.with_threads` (word 53): `0` when
-/// unset, else `1..=16`.
-pub const TLS_SIM_THREADS: u64 = 424u64;
-/// Venom `SimPool` worker index (`0` on the calling thread, `1..15` on persistent pool workers,
-/// word 54).
-pub const TLS_SIM_WORKER_ID: u64 = 432u64;
+pub const TLS_FUEL_JMP: u64 = 488
+/// Venom `SimPool` state of this thread in [[RtTls]] (word 62), packed by `std/rt/sim_pool.blood`:
+/// whether it runs inside a dispatch, its seat there, and the scoped thread-count override.
+pub const TLS_SIM_STATE: u64 = 496
 /// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
 pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;
 /// The id bits of [[TLS_JOB_ID]] (bits 0..62), and so the largest job id.

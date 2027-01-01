@@ -8,8 +8,9 @@
 #   so it compiles `blood.drive.main` at full Release (-O3) in 1 stage using a persistent
 #   incrementally synced bootstrap workspace and shared external BLOOD_CACHE_DIR (objs/),
 #   then seals `std-store` with the newly built Venom binary. If the 1-stage build fails
-#   (e.g. due to new compiler syntax/intrinsics), it automatically falls back to the 2-stage
-#   upstream Blood bootstrap.
+#   because std/ names an intrinsic the seed does not have yet, the same seed builds the 2 stages
+#   below, where stage1 gets a std/ without the new names. If that fails too, it falls back to the
+#   2-stage upstream Blood bootstrap.
 #
 # 2-stage path (--two-stage, VENOM_TWO_STAGE=1, or no Venom seed installed):
 #   Starts from the upstream Blood release pinned in .github/release/seed.json.
@@ -357,6 +358,32 @@ stage_raw_bin() {
   fi
 }
 
+# Builds a throwaway stage1 with the seed compiler $1, then the full Release stage2 with stage1.
+# Sets built_bin and std_ws, or returns 1 and leaves them alone.
+build_two_stages() {
+  seed=$1
+  stage1_opt="${VENOM_STAGE1_OPT:-1}"
+  ws1=$(stage_ws_dir stage1)
+  db1=$(stage_db_dir stage1)
+  raw1=$(stage_raw_bin stage1)
+  sync_bootstrap_ws "$ws1" stage1 || return 1
+  echo "==> stage1 (--opt $stage1_opt), built by $("$seed" --version)"
+  (cd "$ws1" && BLOOD_STD_STORE=0 "$seed" --db "$(to_native_path "$db1")" build --opt "$stage1_opt" blood.drive.main -o "$(to_native_path "$raw1")") || return 1
+  cp -f "$raw1" "$work/venom-stage1$exe" || return 1
+  chmod +x "$work/venom-stage1$exe" 2>/dev/null || true
+
+  ws2=$(stage_ws_dir stage2)
+  db2=$(stage_db_dir stage2)
+  raw2=$(stage_raw_bin stage2)
+  sync_bootstrap_ws "$ws2" stage2 || return 1
+  echo "==> stage2 (-O3), built by $("$work/venom-stage1$exe" --version)"
+  (cd "$ws2" && BLOOD_STD_STORE=0 "$work/venom-stage1$exe" --db "$(to_native_path "$db2")" build blood.drive.main -o "$(to_native_path "$raw2")") || return 1
+  cp -f "$raw2" "$work/venom-stage2$exe" || return 1
+  chmod +x "$work/venom-stage2$exe" 2>/dev/null || true
+  built_bin="$work/venom-stage2$exe"
+  std_ws="$ws2"
+}
+
 built_bin=""
 std_ws=""
 
@@ -376,10 +403,13 @@ if [ "$two_stage" != "1" ]; then
         built_bin="$work/venom-stage2$exe"
         std_ws="$ws_fast"
       else
-        echo "bootstrap-venom.sh: 1-stage binary failed --version; falling back to 2-stage upstream Blood bootstrap" >&2
+        echo "bootstrap-venom.sh: 1-stage binary failed --version; building 2 stages with the same seed" >&2
       fi
     else
-      echo "bootstrap-venom.sh: 1-stage Venom seed failed; falling back to 2-stage upstream Blood bootstrap" >&2
+      echo "bootstrap-venom.sh: 1-stage Venom seed failed; building 2 stages with the same seed" >&2
+    fi
+    if [ -z "$built_bin" ] && ! build_two_stages "$venom_seed"; then
+      echo "bootstrap-venom.sh: 2 stages with the Venom seed failed; falling back to upstream Blood" >&2
     fi
   fi
 fi
@@ -392,26 +422,7 @@ if [ -z "$built_bin" ]; then
   "$seed" --version | grep -q "^blood $want " ||
     die "the seed is '$("$seed" --version)', but .github/release/seed.json pins $want"
 
-  stage1_opt="${VENOM_STAGE1_OPT:-1}"
-  ws1=$(stage_ws_dir stage1)
-  db1=$(stage_db_dir stage1)
-  raw1=$(stage_raw_bin stage1)
-  sync_bootstrap_ws "$ws1" stage1
-  echo "==> stage1 (--opt $stage1_opt), built by $("$seed" --version)"
-  (cd "$ws1" && BLOOD_STD_STORE=0 "$seed" --db "$(to_native_path "$db1")" build --opt "$stage1_opt" blood.drive.main -o "$(to_native_path "$raw1")")
-  cp -f "$raw1" "$work/venom-stage1$exe"
-  chmod +x "$work/venom-stage1$exe" 2>/dev/null || true
-
-  ws2=$(stage_ws_dir stage2)
-  db2=$(stage_db_dir stage2)
-  raw2=$(stage_raw_bin stage2)
-  sync_bootstrap_ws "$ws2" stage2
-  echo "==> stage2 (-O3), built by $("$work/venom-stage1$exe" --version)"
-  (cd "$ws2" && BLOOD_STD_STORE=0 "$work/venom-stage1$exe" --db "$(to_native_path "$db2")" build blood.drive.main -o "$(to_native_path "$raw2")")
-  cp -f "$raw2" "$work/venom-stage2$exe"
-  chmod +x "$work/venom-stage2$exe" 2>/dev/null || true
-  built_bin="$work/venom-stage2$exe"
-  std_ws="$ws2"
+  build_two_stages "$seed" || die 'the 2-stage bootstrap failed'
 fi
 
 echo '==> std-store'

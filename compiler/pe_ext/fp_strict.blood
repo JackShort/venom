@@ -143,7 +143,7 @@ priv fn pe_ext_strict_nan_canon_op(op: BirOp, m: BirModule) -> Option<(u32, FpCa
             if !is_float(scalar) { return .None }
             match mop {
                 BirMathOp.Sqrt | BirMathOp.Floor | BirMathOp.Ceil | BirMathOp.Trunc
-                    | BirMathOp.Round | BirMathOp.RoundEven => .Some((dst, FpCanonOp.Origin))
+                    | BirMathOp.Round | BirMathOp.RoundTiesEven => .Some((dst, FpCanonOp.Origin))
                 BirMathOp.Abs => .None
             }
         }

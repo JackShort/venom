@@ -1071,7 +1071,7 @@ test "own corpus regression A: a closure used as a value never keeps a formal's 
     let each = "struct H { v: view str }\nfn each(s: view str, f: fn(view str) -> u64) -> u64 { f(s) }\n"
     // `each` calls `f` under the callback ceiling, which lets `v`'s lenders reach no capture: `t`
     // dies while `h` still holds `v`. The type checker refuses a callback that writes a capture
-    // today (a closure gap); were it to compile, `check_first_class` must refuse it.
+    // today (a closure gap); were it to compile, `check_first_class_in` must refuse it.
     let src = "namespace p;\n${each}fn bad(s: view str) -> u64 { let t = std.text.concat(\"a\", \"b\"); let h = H { v: s }; let n = each(t, |v: view str| -> u64 { h.v = v; 0u64 }); n + h.v.len }"
     let verdict = try { probe_actual(compile_probe(src, ".bad")?) } catch {
         blood.Unsupported { feature, .. } => "unsupported:${blood.feature_name(feature)}"
