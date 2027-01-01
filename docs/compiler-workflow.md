@@ -111,24 +111,24 @@ same `blood` there with `BLOOD_STD_STORE=DIR`.
 
 ## The cache
 
-Since v0.0.23, Blood's cache lives outside the checkout in `~/.cache/blood` (`$XDG_CACHE_HOME/blood`;
+Blood's cache lives outside the checkout in `~/.cache/blood` (`$XDG_CACHE_HOME/blood`;
 Windows `%LOCALAPPDATA%\blood\cache`). `BLOOD_CACHE_DIR` overrides it (absolute, no `..`, outside
 the checkout).
 
 - `v1/ws/<key>/f<format>/` holds one checkout's store (results and compiled code).
 - Auto-pruning trims to 85% once over 10 GiB (`BLOOD_CACHE_MAX_GB`, whole number; `0`, `off` or
-  `none` disables), oldest first. It covers default `objs/` (with `object_receipt`, `thinlto`),
-  `k2-std/`, `v1/{bin-id,tmp}`, `toolchain/{k2-cc,derived}`, and unlocked `v1/ws/` stores (deleted
-  worktrees, superseded `f<N>`, disposable caches, and whole stores when still over 85%). It skips
-  `v1/pkgs/`, `v1/run/`, `toolchain/pgo/`, `objs/dev-*`, external overrides, and `--db` stores.
-- Pruning and builds never wait for each other: what a live build may use in `objs/` stays until it ends.
+  `none` disables), oldest first, never what a live build uses. It covers default `objs/` (with
+  `object_receipt`, `thinlto`), `k2-std/`, `v1/{bin-id,tmp}`, `toolchain/{k2-cc,derived}`, and
+  unlocked `v1/ws/` stores (deleted worktrees, superseded `f<N>`, disposable caches, and whole
+  stores when still over 85%). It skips `v1/pkgs/`, `v1/run/`, `toolchain/pgo/`, `objs/dev-*`,
+  external overrides, and `--db` stores.
 
 `blood cache prune [--max-gb N] [--dry-run]` also prunes `objs/dev-*` providers, `v1/run/`,
 `toolchain/pgo/`, `v1/pkgs/` (`git/`, `native/`; keeps `.git-*` receipts), `BLOOD_OBJ_CACHE` and
 `BLOOD_PKG_CACHE` overrides, and rebuildable caches in the active store. `--max-gb 0` clears all
 eligible entries; `--dry-run` only reports.
 
-To clear a store now, delete its `<key>/` folder (or `v1/ws/`); `rm -rf .blood` no longer does it,
+To clear a store, delete its `<key>/` folder (or `v1/ws/`); `rm -rf .blood` no longer does it,
 and old `.blood/store*` folders are unused. List stores on Linux/macOS:
 
 ```sh
@@ -136,4 +136,4 @@ grep -oH '"physical_path":"[^"]*"' ~/.cache/blood/v1/ws/*/origin
 ```
 
 In CI, cache `BLOOD_CACHE_DIR` to restore `objs/` and `v1/pkgs/`; a fresh clone starts with an empty
-store. For now, set `BLOOD_DB` outside the checkout (and restore it) to keep a store across clones.
+store. Set `BLOOD_DB` outside the checkout (and restore it) to keep a store across clones.
