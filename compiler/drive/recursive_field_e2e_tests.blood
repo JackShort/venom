@@ -1,0 +1,83 @@
+/// End-to-end coverage for editing a boxed generic struct in place when it also holds an owned recursive
+/// value (a program's own enum, `std.json.Value`). Checked in the VM and in dev and release programs.
+namespace blood.drive
+
+/// `wrong()` is `0`, or the number of the first shape whose answer is wrong.
+priv const RECURSIVE_FIELD_FIXTURE: str = """
+namespace recfield
+
+enum Tree { Leaf { n: u64 }, Many { items: Vec<Tree> } }
+struct Deep<W> { w: W, tree: Tree, now: u64 }
+struct Json<W> { w: W, tree: std.json.Value, now: u64 }
+
+fn Deep.mark<W: std.Storable>(mut d: Deep<W>) {
+    d.now += 1
+    let old = std.mem.replace(mut d.tree, Tree.Leaf { n: 0 })
+    d.tree = Tree.Many { items: [old] }
+}
+fn Json.mark<W: std.Storable>(mut d: Json<W>) {
+    d.now += 1
+    d.tree = std.json.Value.from_u64(d.now)
+}
+fn mark_deep<W: std.Storable>(mut b: std.Box<Deep<W>>) { let d = b.view_of_mut(); Deep.mark(mut d[0]) }
+fn mark_json<W: std.Storable>(mut b: std.Box<Json<W>>) { let d = b.view_of_mut(); Json.mark(mut d[0]) }
+fn mark_all<W: std.Storable>(mut list: Vec<Deep<W>>) { let all = list.view_of_mut(); for d in mut all { Deep.mark(mut d) } }
+
+fn wrong() -> u8 {
+    let deep = std.Box.new(Deep { w: "a name that lies on the heap, not inline", tree: Tree.Leaf { n: 7 }, now: 1 })
+    mark_deep(mut deep)
+    mark_deep(mut deep)
+    if deep.view().now != 3 || deep.view().w != "a name that lies on the heap, not inline" { return 1 }
+    if !(deep.view().tree is .Many { items: a } && a[0] is .Many { items: b } && b[0] is .Leaf(n) && n == 7) { return 2 }
+    let json = std.Box.new(Json { w: 5u64, tree: std.json.Value.Null, now: 1 })
+    mark_json(mut json)
+    if json.view().now != 2 || json.view().w != 5 || json.view().tree.encode() != "2" { return 3 }
+    let list = [Deep { w: k, tree: Tree.Leaf { n: k }, now: k } for k in 0u64..3u64]
+    mark_all(mut list)
+    if list[2].now != 3 || !(list[2].tree is .Many { items: a } && a[0] is .Leaf(n) && n == 2) { return 4 }
+    0
+}
+
+pub fn main() -> u8 { wrong() }
+
+test "each shape gives its answer" { assert wrong() == 0u8 }
+"""
+
+/// The same edits through a read-only borrow.
+priv const RECURSIVE_FIELD_READ_ONLY: str = """
+namespace recread
+
+struct Json<W> { w: W, tree: std.json.Value, now: u64 }
+fn Json.mark<W: std.Storable>(mut d: Json<W>) { d.now += 1 }
+fn through_box<W: std.Storable>(b: std.Box<Json<W>>) { let d = b.view_of(); Json.mark(mut d[0]) }
+fn through_list<W: std.Storable>(mut b: Vec<Json<W>>) { let d = b.view_of(); Json.mark(mut d[0]) }
+pub fn main() -> u8 { 0 }
+"""
+
+test "e2e: a boxed generic struct with a recursive field is edited in place, never through a read-only borrow" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-recursive-field")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+
+        let (root, db, std_lib, std_id) = sc_stage("$dir/ok", "recfield", RECURSIVE_FIELD_FIXTURE)?
+        tgt_test_with_std(db, root, "main.blood", .Vm, 1, mut std_lib, std_id)?
+        for dev in [true, false] {
+            let out = "$dir/out/recursive-field-$dev"
+            sc_build(mut std_lib, std_id, db, root, .Build { entry: "recfield.main", out: out.clone(), dev })?
+            let ran = std.sys.Process.run_status(std.sys.command(out))?
+            assert ran.status is .Code { code: 0 }
+        }
+
+        let (ro_root, ro_db, ro_lib, ro_id) = sc_stage("$dir/read-only", "recread", RECURSIVE_FIELD_READ_ONLY)?
+        let refused = tgt_run_with_std(
+            CliInvocation { format: .Compact, ..tgt_inv(ro_db, .Check { names: [] }) }, ro_root, mut ro_lib, ro_id,
+        )?
+        assert refused.code != 0
+        for name in ["through_box", "through_list"] {
+            assert refused.text.lines().any(|l| l.contains("cannot_mutate_immutable_borrow") && l.contains("recread.$name"))
+        }
+    }
+}

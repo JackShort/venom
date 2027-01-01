@@ -131,3 +131,72 @@ test "uncut closure-own slots skip write folding while cut, task, and extra slot
     assert dw.catch_all_roots.contains(b_r)
     assert !dw.uncut_cl_own_slots.contains(b_r)
 }
+
+/// An owned recursive enum (`Tree`, and `Json` in the shape of `std.json.Value`) beside an open
+/// `W` or a view, in a struct whose table alone names it; `vom` is `Vec.view_of_mut`.
+priv const VP_TREE: str = """
+enum Tree { Leaf { n: u64 }, Many { items: std.Vec<Tree> } }
+enum Json { Null, Num { n: f64 }, Text { s: str }, List { items: std.Vec<Json> }, Obj { fields: std.Vec<(str, Json)> } }
+enum Seen { Leaf { n: view u64 }, Many { items: std.Vec<Seen> } }
+struct Deep { tree: Tree, now: u64 }
+struct GDeep<W> { w: W, tree: Tree, now: u64 }
+struct GJson<W> { w: W, tree: Json, now: u64 }
+struct GWrap<W> { inner: GDeep<W>, more: std.Vec<Deep> }
+struct Named { name: view str, tree: Tree, now: u64 }
+struct GSeen<W> { w: W, tree: Seen, now: u64 }
+fn vom<T>(mut v: std.Vec<T>) -> [T] { std.buf.slice_mut<T>(mut v.items, 0u64, std.Vec.len<T>(v)) }
+fn vo<T>(v: std.Vec<T>) -> [T] { std.buf.slice<T>(v.items, 0u64, std.Vec.len<T>(v)) }
+fn mark<W>(mut d: GDeep<W>) { d.now += 1u64 }
+fn mark_json<W>(mut d: GJson<W>) { d.now += 1u64 }
+fn mark_wrap<W>(mut d: GWrap<W>) { d.inner.now += 1u64 }
+fn mark_named(mut d: Named) { d.now += 1u64 }
+fn grow<W>(mut d: GDeep<W>) { d.tree = Tree.Leaf { n: d.now } }
+"""
+
+priv fn vp_tree(src: str, want: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    compile_probe_closed("${STRICT_STD}${P0_STD}${VP_TREE}${src}", want)?.verdict
+}
+
+test "an owned recursive field of a generic struct keeps a slice of the struct writable" {
+    for (name, mark) in [("GDeep", "mark"), ("GDeep", "grow"), ("GJson", "mark_json"), ("GWrap", "mark_wrap")] {
+        for bound in ["W", "W: std.Storable", "W: std.Copy"] {
+            let got = vp_tree("fn ok<${bound}>(mut b: std.Vec<${name}<W>>) { let d = vom(mut b); ${mark}(mut d[0u64]) }", ".ok")?
+            assert "$name $mark $bound: $got" == "$name $mark $bound: accepted"
+        }
+    }
+    assert vp_tree("fn ok<W>(mut b: std.Vec<GDeep<W>>) { let d = vom(mut b); d[0u64].now = 1u64; d[0u64].tree = Tree.Leaf { n: 2u64 } }", ".ok")? == "accepted"
+    assert vp_tree("fn ok<W>(move b: std.Vec<GDeep<W>>) -> std.Vec<GDeep<W>> { let d = vom(mut b); mark(mut d[0u64]); b }", ".ok")? == "accepted"
+    // A view beside the recursive field is contents of the elements, never a loan of the slice.
+    assert vp_tree("fn ok(mut b: std.Vec<Named>) { let d = vom(mut b); mark_named(mut d[0u64]) }", ".ok")? == "accepted"
+}
+
+test "a read-only borrow of a generic struct with a recursive field stays read-only" {
+    let bad = [
+        "fn bad<W>(b: std.Vec<GDeep<W>>) { let d = vo(b); mark(mut d[0u64]) }",
+        "fn bad<W>(b: std.Vec<GJson<W>>) { let d = vo(b); mark_json(mut d[0u64]) }",
+        "fn bad<W>(b: std.Vec<GDeep<W>>) { let d = vo(b); d[0u64].now = 1u64 }",
+        "fn bad<W>(mut b: std.Vec<GDeep<W>>) { let d = vo(b); grow(mut d[0u64]) }",
+        "fn bad<W>(b: [GDeep<W>]) { let d = b; grow(mut d[0u64]) }",
+        "fn bad(b: std.Vec<Named>) { let d = vo(b); mark_named(mut d[0u64]) }",
+    ]
+    for src in bad {
+        let got = vp_tree(src, ".bad")?
+        assert "$src: $got" == "$src: cannot_mutate_immutable_borrow"
+    }
+    // The recursive field itself is still lent: a view of it ends before it is replaced.
+    let held = "fn peek(t: view Tree) -> u64 { if t is .Leaf(n) { n } else { 0u64 } }\n"
+    assert vp_tree("${held}fn bad<W>(mut b: std.Vec<GDeep<W>>) -> u64 { let d = vom(mut b); let t: view Tree = d[0u64].tree; grow(mut d[0u64]); peek(t) }", ".bad")? == "live_view"
+}
+
+test "a recursive field that holds views still keeps them" {
+    let leaf = "fn bad<W>(mut g: GSeen<W>) { let x: u64 = 42; let lv: view u64 = x; g.tree = Seen.Leaf { n: lv } }"
+    assert vp_tree(leaf, ".bad")? == "view_escapes"
+    let elem = "fn bad<W>(mut b: std.Vec<GSeen<W>>) { let x: u64 = 42; let lv: view u64 = x; let d = vom(mut b); d[0u64].tree = Seen.Leaf { n: lv } }"
+    assert vp_tree(elem, ".bad")? != "accepted"
+    // Only the type that may hold a view is cut at its recursion.
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${VP_TREE}fn at<W>(a: GDeep<W>, b: GJson<W>, c: GWrap<W>, d: GSeen<W>) {}", ".at")?
+    assert p.verdict == "accepted"
+    let d = build_body_domains_with(p.cfg, p.env, p.callees)?
+    let cut = [d.unslotted_cut_roots.contains(blood.Ordinal.of(d.tree.local_roots[i].to_u64())) for i in 0u64..4u64]
+    assert cut == [false, false, false, true]
+}

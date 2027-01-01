@@ -126,8 +126,9 @@ priv fn view_visited(stack: Vec<ViewVisit>, id: u32, seen_elem: bool) -> bool {
 
 /// Pruned `ViewPaths(T)` per census (Plan §8 Risk #1):
 /// - `TyNode.Str` emits a slot ONLY at `prefix == []` (never explodes nested `str` fields).
-/// - At `home == 0`, skips subtrees that hold neither a reference, `ScopeFrame`, `Task`, nor
-///   generic `TyNode.Param` (so big structs like `FrontState` contribute 0 spurious slots).
+/// - Skips subtrees that hold neither a reference, `ScopeFrame`, `Task`, nor generic
+///   `TyNode.Param` (so big structs like `FrontState` contribute 0 spurious slots), whether the
+///   body names the type or a nominal's own table does: an owned recursive type is no cut.
 /// - Walks `View`/`Mut` (`[Deref ++ rest]`), `Slice`/`Buf`/`Array` (`[Element ++ rest]`,
 ///   collapsing nested containers to one `Element`), `Tuple`/`Struct`/`Enum`/`Refined`,
 ///   `Closure`/`Fn`/`Param`, and synthetic `ScopeFrame`/`Task` `[]` slots.
@@ -276,6 +277,11 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
     }
     if vn is .Missing { return pos.fold.direct_cut() }
     let is_agg = vn is ViewNode.Tuple | ViewNode.Nominal
+    // `type_own` has no row for a type named in a nominal's own table, so ask the walks behind it.
+    // Without this an owned `Tree` inside a `Node<T>` is walked until its recursion cuts it, and
+    // the slot above the cut keeps every loan of the value beside it.
+    if !has_own && prefix.len() > 0 && (is_agg || vn is ViewNode.Elem)
+        && !sg_mut_may_lend(ctx.dh, ctx.types, ctx.env, mut m, a.home, a.ty) { return .Clean }
     if !has_own && pos.in_cl_own && is_agg {
         let (co, rf) = key_closure_own_status(ctx.dh, ctx.types, ctx.env, mut m, a.home, a.ty)
         cl_own = co
