@@ -1,0 +1,109 @@
+/// End-to-end coverage for values of plain data that are made from a view: a list may keep them after
+/// the value they were copied from is gone. Checked in the VM and in dev and release programs.
+namespace blood.drive
+
+/// `wrong()` is `0`, or the number of the first shape whose answer is wrong.
+priv const PLAIN_COPY_FIXTURE: str = """
+namespace plaincopy
+
+@derive(Copy)
+struct Point { x: f64, y: f64 }
+@derive(Copy)
+struct Bounds { min: Point, max: Point }
+struct State { index: u64, p: Point, v: Point, asleep: bool }
+struct Body { name: str, p: Point, v: Point, asleep: bool }
+struct Run { bodies: Vec<Body>, swept: Vec<Option<Bounds>>, left: Vec<u32> }
+struct Done { states: Vec<State>, swept: Vec<Bounds>, left: Vec<u32> }
+
+fn bounds_of(b: view Body) -> Bounds { Bounds { min: b.p, max: b.v } }
+fn Bounds.grow(b: Bounds, by: f64) -> Bounds {
+    Bounds { min: Point { x: b.min.x - by, y: b.min.y }, max: Point { x: b.max.x + by, y: b.max.y } }
+}
+
+/// The states and bounds outlive `bodies` and `swept`, which end here.
+fn finish(move run: Run) -> Done {
+    let bodies = move run.bodies
+    let swept = move run.swept
+    let states = Vec.new<State>()
+    let bounds = Vec.new<Bounds>()
+    for k in 0u64..bodies.len() {
+        let b: view Body = bodies[k]
+        states.push(State { index: k, p: b.p, v: b.v, asleep: b.asleep })
+        bounds.push(swept[k] ?? bounds_of(b).grow(0.5))
+    }
+    Done { states: move states, swept: move bounds, left: move run.left }
+}
+
+fn matched(move run: Run) -> Vec<Bounds> {
+    let bodies = move run.bodies
+    let swept = move run.swept
+    let out = Vec.new<Bounds>()
+    for k in 0u64..bodies.len() {
+        let b: view Body = bodies[k]
+        out.push(match swept[k] { .Some(s) => s, .None => Bounds { min: b.p, max: b.v } })
+    }
+    move out
+}
+
+fn branched(move bodies: Vec<Body>) -> Vec<(u64, [Point; 2])> {
+    let out = Vec.new<(u64, [Point; 2])>()
+    for k in 0u64..bodies.len() {
+        let b: view Body = bodies[k]
+        out.push((k, if b.asleep { [b.p, b.p] } else { [b.p, b.v] }))
+    }
+    move out
+}
+
+fn run() -> Run {
+    let bodies = Vec.new<Body>()
+    let swept = Vec.new<Option<Bounds>>()
+    for k in 0u64..3u64 {
+        let f = k.to_f64()
+        bodies.push(Body { name: "a body whose name lies on the heap, $$k", p: Point { x: f, y: 1.0 }, v: Point { x: 10.0 + f, y: 2.0 }, asleep: k == 1u64 })
+        let none = Point { x: 0.0, y: 0.0 }
+        swept.push(if k == 1u64 { .Some(Bounds { min: none, max: none }) } else { .None })
+    }
+    Run { bodies: move bodies, swept: move swept, left: [4u32] }
+}
+
+fn sum(list: [Bounds]) -> f64 {
+    let s = 0.0
+    for b in list { s += b.min.x + 100.0 * b.max.x }
+    s
+}
+
+fn wrong() -> u8 {
+    let d = finish(run())
+    if d.states.len() != 3u64 || d.states[2u64].p.x != 2.0 || d.states[2u64].v.x != 12.0 || d.states[2u64].index != 2u64 { return 1u8 }
+    if !d.states[1u64].asleep || d.states[0u64].asleep || d.left[0u64] != 4u32 { return 2u8 }
+    if sum(d.swept) != 2301.0 { return 3u8 }
+    if sum(matched(run())) != 2202.0 { return 4u8 }
+    let r = run()
+    let pairs = branched(move r.bodies)
+    if pairs[1u64].0 != 1u64 || pairs[1u64].1[1u64].x != 1.0 || pairs[2u64].1[1u64].x != 12.0 { return 5u8 }
+    0u8
+}
+
+pub fn main() -> u8 { wrong() }
+
+test "each shape gives its answer" { assert wrong() == 0u8 }
+"""
+
+test "e2e: plain values copied out of a view are kept by a list after the viewed value is gone" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-plain-copy")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+
+        let (root, db, std_lib, std_id) = sc_stage(dir, "plaincopy", PLAIN_COPY_FIXTURE)?
+        tgt_test_with_std(db, root, "main.blood", .Vm, 1, mut std_lib, std_id)?
+        for dev in [true, false] {
+            let out = "$dir/out/plain-copy-$dev"
+            sc_build(mut std_lib, std_id, db, root, .Build { entry: "plaincopy.main", out: out.clone(), dev })?
+            let ran = std.sys.Process.run_status(std.sys.command(out))?
+            assert ran.status is .Code { code: 0 }
+        }
+    }
+}
