@@ -1409,7 +1409,7 @@ test "Venom --fuel runtime emits @blood_rt_fuel_try and fuel_exhausted trap hand
     let nat_ir = unit_rt_ir(nat)?
     assert nat_ir.contains("define hidden i32 @blood_rt_fuel_try(i64 %code, i64 %env) #0")
     assert nat_ir.contains("define hidden void @__blood_trap_fuel_exhausted(ptr %site) cold noreturn noinline #0")
-    assert nat_ir.contains("getelementptr inbounds [64 x i64], ptr %fj_tls, i64 0, i64 51")
+    assert nat_ir.contains("getelementptr inbounds [64 x i64], ptr %fj_tls, i64 0, i64 ${std.rt.TLS_FUEL_JMP / 8u64}")
     assert nat_ir.contains("call void @_longjmp(ptr %fj_ptr, i32 1)")
 
     let wasm = test_rt_input()

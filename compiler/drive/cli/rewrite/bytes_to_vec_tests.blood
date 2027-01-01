@@ -376,7 +376,9 @@ test "rewrite bytes-to-vec fails closed atomically with exact offsets and compos
         write_synthetic_bytes_std(ws5)
         b2b_put(ws5, "app/sub/Package.blood", "namespace app.sub\npub fn mk() -> std.bytes.Bytes { std.bytes.Bytes.new() }\n")
         let r5 = run_bytes_to_vec_pass(mut disk, ws5, db, .Commit, ["app"], .Json)
-        assert r5.code == 1 && r5.text.contains("path_denied")
+        // A disk that ignores case, as on a Mac, already takes it for the manifest of a package.
+        let folds = std.sys.Fs.exists("$ws5/app/sub/package.blood") ?? false
+        assert r5.code == 1 && r5.text.contains(if folds { "discover_failed" } else { "path_denied" })
 
         // 5. Same-package `priv` root-namespace `Vec` shadow emits `std.Vec<u8>`.
         let ws6 = "${tmp.path}/ws6"
