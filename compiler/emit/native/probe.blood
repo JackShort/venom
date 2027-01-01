@@ -903,8 +903,24 @@ priv fn native_verify_compiled_job_unchanged(
         blood.drive_core.IoFailed { .. } => return .None
     }
     let key = native_job_key(plan.cc, plan.target_flag, job.flags, plan.include_dirs, np_env_inc(), job.src, np_c_driver_id(plan, disk), src.view_of(), hdr)
-    if !key.eq(job.key) { return .None }
-    if dep_modified { .Some(.Modified(dep_text)) } else { .Some(.Unmodified(dep_text)) }
+    if key.eq(job.key) {
+        return if dep_modified { .Some(.Modified(dep_text)) } else { .Some(.Unmodified(dep_text)) }
+    }
+    // Clang 22 names the SDK settings that a precompiled header was built with when it compiles, but
+    // not under the `-E` of the probe. The precompiled header is an input itself, and Clang refuses
+    // it when those settings changed, so the probe's list is the one to keep.
+    let .Some(fewer) = NativeDeps.without_sdk_settings(deps) else { return .None }
+    let (fewer_hdr, _) = try {
+        np_headers_digest(mut disk, mut memo, fewer.paths, fewer.dotdots, job.date_time, pure_embeds)?
+    } catch {
+        NotFound { .. } => return .None
+        blood.drive_core.IoFailed { .. } => return .None
+    }
+    let fewer_key = native_job_key(plan.cc, plan.target_flag, job.flags, plan.include_dirs, np_env_inc(), job.src, np_c_driver_id(plan, disk), src.view_of(), fewer_hdr)
+    if !fewer_key.eq(job.key) { return .None }
+    let fewer_text = "b2.o:"
+    if !np_append_depfile_entries(mut fewer_text, fewer.raw) { return .None }
+    .Some(.Modified(fewer_text))
 }
 
 /// The digest of `watched_dirs`' listings in `memo`, in order; `None` if one was not listed.

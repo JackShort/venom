@@ -617,6 +617,15 @@ pub fn NativeDeps.merge_bs_inc(mut d: NativeDeps, bs_inc_paths: Vec<(str, str)>)
     added
 }
 
+/// `d` without the metadata files of an Apple SDK (`<name>.sdk/SDKSettings.json` or `.plist`), or
+/// `.None` when it names none of them.
+pub fn NativeDeps.without_sdk_settings(d: NativeDeps) -> Option<NativeDeps> {
+    let is_settings = |p: str| -> bool { p.ends_with(".sdk/SDKSettings.json") || p.ends_with(".sdk/SDKSettings.plist") }
+    let paths = [p.clone() for p in d.paths if !is_settings(p)]
+    if paths.len() == d.paths.len() { return .None }
+    .Some(NativeDeps { paths, raw: [r.clone() for r in d.raw if !is_settings(r)], dotdots: d.dotdots.clone() })
+}
+
 /// `text` as the depfile of `src_path`: a rule target, the source itself among the
 /// prerequisites (never a same-named file elsewhere, never through a `..` source path), and every
 /// `..` prerequisite resolvable. `None` refuses it.

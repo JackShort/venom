@@ -282,6 +282,21 @@ priv fn npt_check_isystem_shadowing(
     assert d_shadow.eq(d_fresh)
 }
 
+test "the SDK settings that only a compile names leave the rest of its depfile alone" {
+    provide { std.os.Libc } {
+        let sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX27.sdk"
+        let text = "u.o: /p/pre.h.pch $sdk/usr/include/stdint.h $sdk/SDKSettings.json /p/u.c\n"
+        let .Some(deps) = np_parse_depfile_strict_deps(text, "/p/u.c") else { assert false; return }
+        let .Some(fewer) = NativeDeps.without_sdk_settings(deps) else { assert false; return }
+        assert deps.paths.len() == 4 && fewer.paths.len() == 3 && fewer.raw.len() == 3
+        assert !fewer.paths.contains("$sdk/SDKSettings.json") && fewer.paths.contains("$sdk/usr/include/stdint.h")
+        // A list without them stays as it is, also when a project has a file of that name.
+        assert NativeDeps.without_sdk_settings(fewer) is .None
+        let .Some(own) = np_parse_depfile_strict_deps("u.o: /p/SDKSettings.json /p/u.c\n", "/p/u.c") else { assert false; return }
+        assert NativeDeps.without_sdk_settings(own) is .None
+    }
+}
+
 test "a header new in an earlier search root re-probes, include_dirs order keys apart, and depfiles are strict" {
     provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemProcess } {
         let dir = npt_scratch()?
@@ -433,11 +448,11 @@ test "a header new in an earlier search root re-probes, include_dirs order keys 
             npt_write("$rel_tmp/shim.c", "#include <who.h>\nint fn_len(void) { return WHO_LEN + (int)sizeof(__FILE__); }\n")?
             let rel_plan = NativePlan.for_spec(
                 NativeLinkSpec { c_sources: ["$rel_leaf/shim.c"], include_dirs: ["$rel_leaf/inc"], c_flags: ["-I$rel_leaf/inc"] },
-                "$dir/objs-rel", cc_path.clone(), cc.clone(), "", .Test,
+                "$dir/objs-rel", cc_path.clone(), cc.clone(), blood.drive_core.link_effective_target_flag(cc_identity_target(cc)), .Test,
             )
             let abs_plan = NativePlan.for_spec(
                 NativeLinkSpec { c_sources: ["$rel_tmp/shim.c"], include_dirs: ["$rel_tmp/inc"], c_flags: ["-I$rel_tmp/inc"] },
-                "$dir/objs-rel", absent_cc_path(dir, cc_path), cc, "", .Test,
+                "$dir/objs-rel", absent_cc_path(dir, cc_path), cc, blood.drive_core.link_effective_target_flag(cc_identity_target(cc)), .Test,
             )
             let (rjobs, rprobes) = native_jobs_with_stats(rel_plan, mut disk, true)?
             let (ajobs, aprobes) = native_jobs_with_stats(abs_plan, mut disk, true)?
