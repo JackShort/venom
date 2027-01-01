@@ -479,7 +479,8 @@ priv fn libllvm_wait_for_slot(
 /// worker that finishes a small `-O1` module immediately steals the next `-O3` one instead of
 /// idling behind a static per-level partition: one steady stream of work, no tier-shaped tail. Each
 /// worker lazily makes the machine a stolen tile's level needs, reuses it for every later tile of
-/// that level, and frees every machine it made before it returns (also when a module or a machine
+/// that level unless it keeps hold of the module ([[libllvm_machine_keeps_module]]), and frees every
+/// machine it made before it returns (also when a module or a machine
 /// fails). `LLVMTargetMachine` is not thread-safe, so no machine crosses a thread boundary, and
 /// none outlives its worker, so no triple, CPU, feature or level can leak into another batch.
 ///
@@ -786,11 +787,13 @@ priv fn Llvm.compile_tiles(l: Llvm, units: [EmittedUnit], unit_indices: [u64], l
                 }
                 if tms[li] != 0u64 {
                     let ns = LibllvmPhaseNs {}
+                    let tm = tms[li]
                     let one: LlvmEmitResult = try {
-                        LlvmEmitResult.Ok { bytes: l.compile_unit(units[unit_indices[pos]], libllvm_options_at(o, level), tms[li], trace, mut ns)? }
+                        LlvmEmitResult.Ok { bytes: l.compile_unit(units[unit_indices[pos]], libllvm_options_at(o, level), mut tm, trace, mut ns)? }
                     } catch {
                         LlvmFault { msg } => LlvmEmitResult.Err { msg }
                     }
+                    tms[li] = tm
                     if trace { traced.push(LibllvmTileTrace { pos, level, ir_bytes: units[unit_indices[pos]].ir.len, ns }) }
                     out.push((pos, one))
                 }
@@ -916,13 +919,14 @@ priv fn libllvm_diag_handler(diag: u64, ctx: u64) {
 }
 
 /// Thread-safe in-memory compilation with a caller-owned `LLVMTargetMachineRef` (one per worker bin,
-/// made by [[Llvm.make_machine]]): creates an isolated `LLVMContextRef` and module per call, and
-/// leaves the machine's lifetime to the caller that made it. When [[libllvm_should_discard_value_names]]
+/// made by [[Llvm.make_machine]]): creates an isolated `LLVMContextRef` and module per call. The
+/// machine stays the caller's to use again and to free, but for one that keeps hold of the module
+/// ([[libllvm_machine_keeps_module]]): that is freed here, and `tm` is 0 then. When [[libllvm_should_discard_value_names]]
 /// holds, enables `LLVMContextSetDiscardValueNames(ctx, 1)` right after parsing succeeds and before
 /// [[Llvm.prepare_module_with]] (emitted object bytes are unchanged because `GlobalValue` names are
 /// never discarded). Under `trace` it stamps the parse, pass pipeline and codegen it ran into `ns`;
 /// otherwise it reads no clock.
-priv fn Llvm.compile_bytes_with(l: Llvm, ir: str, name: str, o: ObjOptions, tm: u64, trace: bool, mut ns: LibllvmPhaseNs) -> std.bytes.Bytes fails { LlvmFault } {
+priv fn Llvm.compile_bytes_with(l: Llvm, ir: str, name: str, o: ObjOptions, mut tm: u64, trace: bool, mut ns: LibllvmPhaseNs) -> std.bytes.Bytes fails { LlvmFault } {
     provide { LlvmC } {
         let ctx = LlvmC.h0(l.ctx_new)
         if ctx == 0 { fail LlvmFault { msg: "LLVMContextCreate returned null" } }
@@ -970,6 +974,10 @@ priv fn Llvm.compile_bytes_with(l: Llvm, ir: str, name: str, o: ObjOptions, tm: 
         }
         std.rt.cell_free_native(diag_cell)
         if m != 0u64 { LlvmC.v1(l.mod_free, m) }
+        if tm != 0u64 && libllvm_machine_keeps_module(o) {
+            LlvmC.v1(l.machine_free, tm)
+            tm = 0u64
+        }
         LlvmC.v1(l.ctx_free, ctx)
         match outcome {
             .Ok(bytes) => if diag_hit == LIBLLVM_DIAG_HIT_FRAME {
@@ -984,8 +992,16 @@ priv fn Llvm.compile_bytes_with(l: Llvm, ir: str, name: str, o: ObjOptions, tm: 
 
 /// One `EmittedUnit` in-memory with the caller's machine: `compile_bytes_with` under the unit's
 /// own `.ll` name, so a worker's loop never copies a symbol string.
-priv fn Llvm.compile_unit(l: Llvm, u: EmittedUnit, o: ObjOptions, tm: u64, trace: bool, mut ns: LibllvmPhaseNs) -> std.bytes.Bytes fails { LlvmFault } {
-    l.compile_bytes_with(u.ir, "${u.bytes_hex}.ll", o, tm, trace, mut ns)?
+priv fn Llvm.compile_unit(l: Llvm, u: EmittedUnit, o: ObjOptions, mut tm: u64, trace: bool, mut ns: LibllvmPhaseNs) -> std.bytes.Bytes fails { LlvmFault } {
+    l.compile_bytes_with(u.ir, "${u.bytes_hex}.ll", o, mut tm, trace, mut ns)?
+}
+
+/// Whether a machine made for `o` keeps pointers into the last module it emitted. On AArch64,
+/// `CodeGenLevelNone` selects instructions with GlobalISel, whose selector belongs to the machine and
+/// holds the last instruction's source location until the next function, or the machine's end, lets go
+/// of it. Both read the location's `LLVMContext`, so the machine has to go before that does.
+priv fn libllvm_machine_keeps_module(o: ObjOptions) -> bool {
+    libllvm_codegen_level(o.level) == 0i32 && cc_parsed_target(o.triple) is .Some(t) && t.arch() is .Aarch64
 }
 
 /// `LLVMCodeModelSmall` (3) shared by [[Llvm.make_machine]] and [[ObjKeyBase]].

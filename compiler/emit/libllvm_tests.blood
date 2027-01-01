@@ -891,6 +891,34 @@ priv fn libllvm_tier_unit(name: str, idx: u64, level: i32) -> EmittedUnit {
     }
 }
 
+/// A function of one trap that has a source location, as every checked operation ends in one.
+priv fn libllvm_located_unit(triple: str, idx: u64) -> EmittedUnit {
+    let ir = "target triple = \"${triple}\"\ndeclare void @llvm.trap()\ndefine void @located_${idx}() !dbg !4 {\n  call void @llvm.trap(), !dbg !6\n  unreachable, !dbg !6\n}\n"
+    ir.push("!llvm.dbg.cu = !{!0}\n!llvm.module.flags = !{!2}\n!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, emissionKind: LineTablesOnly)\n")
+    ir.push("!1 = !DIFile(filename: \"u${idx}.blood\", directory: \"/\")\n!2 = !{i32 2, !\"Debug Info Version\", i32 3}\n!3 = !DISubroutineType(types: !5)\n")
+    ir.push("!4 = distinct !DISubprogram(name: \"located_${idx}\", file: !1, line: 1, type: !3, unit: !0, spFlags: DISPFlagDefinition)\n!5 = !{null}\n!6 = !DILocation(line: 7, scope: !4)\n")
+    EmittedUnit {
+        name: "located_${idx}", ir, bytes_hex: "located_${idx}",
+        key: blood.Hash.def(blood.Hash { a: idx, b: 3u64, c: 0u64, d: 0u64 }), shared: [],
+    }
+}
+
+/// At `-O0` and in the cold tier LLVM's selector for AArch64 keeps the last source location in the
+/// machine. The next module, or freeing the machine, read it after its module was gone.
+test "a machine does not outlive a module whose source locations it keeps" {
+    provide { std.os.Libc } {
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let host = libllvm_host()
+        for level in [0i32, LIBLLVM_LEVEL_COLD] {
+            let units: Vec<EmittedUnit> = [libllvm_located_unit(host.triple, idx) for idx in 0u64..400u64]
+            let order: Vec<u64> = [k for k in 0u64..units.len()]
+            let levels: Vec<i32> = Vec.filled(units.len(), level)
+            let batch = libllvm_compile_units_tiered(l, units.view_of(), order.view_of(), levels.view_of(), host)?
+            assert batch.all({ one => one is LlvmEmitResult.Ok })
+        }
+    }
+}
+
 /// A batch handed an out-of-order `unit_indices` still answers strictly in that order, one machine
 /// per worker per level replaces one per module, and each module compiles bit-for-bit what a fresh
 /// machine writes at its own level: a reused machine carries no state into the next module, and a
