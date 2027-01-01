@@ -413,7 +413,8 @@ build_with_profile() {
   ws=$2
   find_profdata || { echo 'bootstrap-venom.sh: found no llvm-profdata, so the compiler is built without a profile' >&2; return 1; }
   pgo=${persist_root:-$work}/pgo
-  db_pgo=$(stage_db_dir pgo)
+  # A database belongs to one workspace, and $ws is ws-fast for one version and ws-stage2 for the next.
+  db_pgo=$(stage_db_dir "pgo-${ws##*[/-]}")
   raw_pgo=$(stage_raw_bin pgo)
   key=$(cd "$ws" && find . -type f | LC_ALL=C sort | xargs cat | cksum) || return 1
   if [ ! -s "$pgo/venom.profdata" ] || [ "$(cat "$pgo/key" 2>/dev/null)" != "$key" ]; then
