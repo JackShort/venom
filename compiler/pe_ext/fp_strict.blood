@@ -102,12 +102,6 @@ pub fn pe_ext_should_canon_nan_op(monotonic_contracts: bool, mode: FpStrictMode,
     }
 }
 
-/// Back-compat wrapper matching NaN-origin canonicalization (returns true for both `Strict` and
-/// `FullNan`, plus `monotonic_contracts`).
-pub fn pe_ext_should_canon_nan(monotonic_contracts: bool, mode: FpStrictMode) -> bool {
-    pe_ext_should_canon_nan_op(monotonic_contracts, mode, FpCanonOp.Origin)
-}
-
 priv fn pe_ext_value_use_reg(v: BirValueUse) -> u32 {
     match v {
         BirValueUse.Inspect { reg } | BirValueUse.Consume { reg } | BirValueUse.Acquire { reg } => reg

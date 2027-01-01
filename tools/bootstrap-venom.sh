@@ -152,6 +152,8 @@ for raw in members_file.read_text(encoding="utf-8").splitlines():
         raise SystemExit(f"bootstrap-venom.sh: invalid bootstrap member {s!r}")
     members.append(s)
 
+# The math of std/ uses operators that only Venom knows, so the first stage, built by the pinned Blood, goes
+# without. Add a file of std/ that starts to need Venom. Files in compiler/ still have to load in that Blood.
 venom_only = {"std/math/vec.blood", "std/math/vec_tests.blood", "std/shader.blood"}
 round_stage1 = """namespace std;
 pub fn std.f32.floor(x: f32) -> f32 = @intrinsic("f32_floor");

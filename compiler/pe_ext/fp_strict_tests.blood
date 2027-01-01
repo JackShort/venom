@@ -44,10 +44,10 @@ test "FpStrictMode two-tier helpers, attr fragment, selective NaN gate, and tool
     assert pe_ext_should_canon_nan_op(false, FpStrictMode.FullNan, FpCanonOp.Arith)
     assert pe_ext_should_canon_nan_op(false, FpStrictMode.FullNan, FpCanonOp.Origin)
 
-    assert !pe_ext_should_canon_nan(false, FpStrictMode.Off)
-    assert pe_ext_should_canon_nan(true, FpStrictMode.Off)
-    assert pe_ext_should_canon_nan(false, FpStrictMode.Strict)
-    assert pe_ext_should_canon_nan(false, FpStrictMode.FullNan)
+    assert !pe_ext_should_canon_nan_op(false, FpStrictMode.Off, FpCanonOp.Origin)
+    assert pe_ext_should_canon_nan_op(true, FpStrictMode.Off, FpCanonOp.Origin)
+    assert pe_ext_should_canon_nan_op(false, FpStrictMode.Strict, FpCanonOp.Origin)
+    assert pe_ext_should_canon_nan_op(false, FpStrictMode.FullNan, FpCanonOp.Origin)
 
     assert pe_ext_fp_strict_tool_flags("-O3", FpStrictMode.Off) == "-O3"
     assert pe_ext_fp_strict_tool_flags("", FpStrictMode.Strict) == "fp=strict"
