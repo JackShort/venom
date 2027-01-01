@@ -526,6 +526,7 @@ priv fn plan_loans(source: blood.cfg.Cfg, g: blood.cfg.Cfg, facts: blood.Facts, 
 /// always holds the unextended base `own_borrow_types` table (never an `own_borrow_types_extend` result).
 priv struct PlanTypeCache {
     borrow_types: Option<Vec<bool>> = Option.None
+    plain_types: Option<Vec<bool>> = Option.None
     linear_types: Option<Vec<u8>> = Option.None
 }
 

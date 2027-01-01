@@ -3619,13 +3619,13 @@ test "verify_bir_own ends only an exclusive lend at an atomic store, and never a
     assert vo_err(m, vo_fn([s_view], [0, 1, 0], [one.clone(), store.clone(), u2.clone()], 2, [no, no, no], [no], [compiler.SlotState.Init], [io.clone(), io.clone(), io.clone()])) is Option.None
 }
 
-/// A frame slot's address parked in a slot of a non-borrowing type (`!tracked`) is taken back
-/// by the reload: `LendPlace -> StorePlace(tmp) -> LoadPlace(tmp) -> Return` returns the dying
+/// A frame slot's address parked in another slot inside a struct is taken back by the reload:
+/// `LendPlace -> MakeStruct -> StorePlace(tmp) -> LoadPlace(tmp) -> Return` returns the dying
 /// frame, as returning the `LendPlace` register directly does.
-test "verify_bir_own keeps a parked stack loan across a reload of a non-borrowing slot" {
+test "verify_bir_own keeps a parked stack loan across a reload" {
     let m = compiler.empty_module()
-    m.types = [compiler.BirTypeNode.Unit, compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }, compiler.BirTypeNode.Struct { def: 1 }]
-    m.structs = [compiler.BirStructDef { def: 1, fields: [compiler.BirField { name: "cell", ty: 1 }], field_ranges: [Option.None, Option.None] }]
+    m.types = [compiler.BirTypeNode.Unit, compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }, compiler.BirTypeNode.Struct { def: 1 }, compiler.BirTypeNode.View { elem: 1 }]
+    m.structs = [compiler.BirStructDef { def: 1, fields: [compiler.BirField { name: "cell", ty: 3 }], field_ranges: [Option.None, Option.None] }]
     let no = compiler.RcFlags { borrowed: false, needs_zero: false }
     let io = compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
     let x = compiler.BirSlot { id: 0, name: "x", ty: 1, kind: compiler.BirSlotKind.Local, ownership: compiler.BirSlotOwn.Ordinary }
@@ -3634,11 +3634,12 @@ test "verify_bir_own keeps a parked stack loan across a reload of a non-borrowin
         vo_inst(compiler.BirOp.Const { dst: 1, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 7 } }, Option.None),
         vo_inst(compiler.BirOp.StorePlace { place: vo_root(0), src: 1 }, Option.None),
         vo_inst(compiler.BirOp.LendPlace { dst: 0, place: vo_root(0) }, Option.None),
-        vo_inst(compiler.BirOp.StorePlace { place: vo_root(1), src: 0 }, Option.None),
+        vo_inst(compiler.BirOp.MakeStruct { dst: 3, struct_hash: 1, fields: [0] }, Option.None),
+        vo_inst(compiler.BirOp.StorePlace { place: vo_root(1), src: 3 }, Option.None),
         vo_inst(compiler.BirOp.LoadPlace { dst: 2, place: vo_root(1) }, Option.None),
     ]
-    let rows: Vec<compiler.InstOwnership> = [io.clone(), vo_chg(0, compiler.SlotState.Init), io.clone(), vo_chg(1, compiler.SlotState.Init), io.clone()]
-    assert vo_err(m, vo_fn([x, tmp], [2, 1, 2], body, 2, [no, no, no], [no, no], [compiler.SlotState.Uninit, compiler.SlotState.Uninit], rows)) is Option.Some(OwnRule.BorrowedReturn)
+    let rows: Vec<compiler.InstOwnership> = [io.clone(), vo_chg(0, compiler.SlotState.Init), io.clone(), io.clone(), vo_chg(1, compiler.SlotState.Init), io.clone()]
+    assert vo_err(m, vo_fn([x, tmp], [3, 1, 2, 2], body, 2, [no, no, no, no], [no, no], [compiler.SlotState.Uninit, compiler.SlotState.Uninit], rows)) is Option.Some(OwnRule.BorrowedReturn)
 }
 
 /// Taking `b.data`, the sole counted field, collapses `b` to empty with no hole left, so a

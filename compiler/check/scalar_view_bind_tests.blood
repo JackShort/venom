@@ -632,3 +632,124 @@ fn ok_wrap_closed(o: std.Option<view u64>, d: view u64) -> view u64 { let w = Wr
     }
     assert "seal=[$bad] own=[$own_bad]" == "seal=[] own=[]"
 }
+
+test "a local bound to a view of a Copy value can be replaced and returned as a value" {
+    let src = """
+namespace ce
+@derive(Copy)
+struct Dep { index: u64, u: u64 }
+struct Plain { index: u64, u: u64 }
+fn in_loop(n: u64, ground: view Dep) -> Dep {
+    let hit = ground
+    let best = 0
+    for i in 0..n {
+        let at = i * 3
+        if at > best { best = at; hit = Dep { index: at, u: i } }
+    }
+    hit
+}
+fn in_if(n: u64, ground: view Dep) -> Dep {
+    let hit = ground
+    let p = n + 1
+    if n > 1 { hit = Dep { index: p, u: 2 } }
+    hit
+}
+fn straight(n: u64, ground: view Dep) -> Dep {
+    let hit = ground
+    let p = n + 1
+    hit = Dep { index: p, u: 4 }
+    hit
+}
+fn from_element(n: u64, xs: [Dep; 2]) -> Dep {
+    let hit: view Dep = xs[1]
+    let p = n + 1
+    if n > 1 { hit = Dep { index: p, u: 2 } }
+    hit
+}
+fn array(n: u64, ground: view [u64; 3]) -> [u64; 3] {
+    let hit = ground
+    let p = n + 1
+    if n > 1 { hit = [p, p, p] }
+    hit
+}
+fn tuple(n: u64, ground: view (u64, u64)) -> (u64, u64) {
+    let hit = ground
+    let p = n + 1
+    if n > 1 { hit = (p, n) }
+    hit
+}
+// The copy is taken when it is made: replacing `hit` afterwards leaves it alone.
+fn kept(n: u64, ground: view Dep) -> u64 {
+    let hit = ground
+    let first: Dep = hit
+    for i in 0..n {
+        let at = i + 50
+        hit = Dep { index: at, u: 0 }
+    }
+    first.index * 100 + hit.index
+}
+pub fn entry() -> u64 {
+    let g = Dep { index: 7, u: 1 }
+    if in_loop(4, g).index != 9 || in_loop(4, g).u != 3 || in_loop(1, g).index != 7 { return 1 }
+    if in_if(5, g).index != 6 || in_if(0, g).index != 7 || in_if(0, g).u != 1 { return 2 }
+    if straight(5, g).index != 6 || straight(5, g).u != 4 { return 3 }
+    let xs = [Dep { index: 1, u: 1 }, g]
+    if from_element(5, xs).index != 6 || from_element(0, xs).index != 7 { return 4 }
+    let a = array(5, [1, 2, 3])
+    let b = array(0, [1, 2, 3])
+    if a[0] + a[2] != 12 || b[0] + b[2] != 4 { return 5 }
+    if tuple(5, (1, 2)).1 != 5 || tuple(0, (1, 2)).1 != 2 { return 6 }
+    if kept(3, g) != 752 || kept(0, g) != 707 { return 7 }
+    // The source is untouched.
+    if g.index != 7 || xs[1].index != 7 { return 8 }
+    42
+}
+"""
+    let got = ce_owned_status(src, 0)
+    assert got == "ok 42"
+}
+
+test "replacing a viewed local does not free a borrow that is still in use" {
+    let pre = """
+namespace ce
+@derive(Copy)
+struct Dep { index: u64, u: u64 }
+struct Plain { index: u64, u: u64 }
+"""
+    // `prev` still points at the value `hit` is replaced in.
+    let alias = """
+fn f(n: u64, ground: view Dep) -> u64 {
+    let hit = ground
+    let prev: view Dep = ground
+    for i in 0..n { prev = hit; hit = Dep { index: i, u: 0 } }
+    prev.index
+}
+pub fn entry() -> u64 { f(3, Dep { index: 7, u: 1 }) }
+"""
+    let got = ce_owned_status("${pre}${alias}", 0)
+    assert got.starts_with("rejected live_view")
+    // A view of this function's own value never leaves it.
+    let escape = """
+fn f(n: u64, ground: view Dep) -> view Dep {
+    let hit = ground
+    let p = n + 1
+    if n > 1 { hit = Dep { index: p, u: 2 } }
+    hit
+}
+pub fn entry() -> u64 { f(3, Dep { index: 7, u: 1 }).index }
+"""
+    let out = ce_owned_status("${pre}${escape}", 0)
+    assert out.starts_with("rejected")
+    // A type without `Copy` is never copied silently.
+    let affine = """
+fn f(n: u64, ground: view Plain) -> Plain {
+    let hit = ground
+    let p = n + 1
+    if n > 1 { hit = Plain { index: p, u: 2 } }
+    hit
+}
+pub fn entry() -> u64 { f(3, Plain { index: 7, u: 1 }).index }
+"""
+    let own = ce_owned_status("${pre}${affine}", 0)
+    assert own.starts_with("rejected type_mismatch")
+}

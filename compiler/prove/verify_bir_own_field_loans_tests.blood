@@ -747,7 +747,7 @@ priv fn fl_add_enum(mut m: compiler.BirModule, name: str, variants: Vec<compiler
     ty
 }
 
-test "verify_bir_own: own_value_nominal_types matches reads_by_value and excludes CopyId/CopyColor from carrying loans" {
+test "verify_bir_own: own_plain_types takes every type made of scalars alone, and a value of one carries no loan" {
     let m = fl_module()
     let fu64: Vec<compiler.BirField> = [compiler.BirField { name: "x", ty: 2 }]
     let fbool: Vec<compiler.BirField> = [compiler.BirField { name: "b", ty: 14 }]
@@ -774,7 +774,7 @@ test "verify_bir_own: own_value_nominal_types matches reads_by_value and exclude
     let _ = fl_add_enum(mut m, "vn.CopyData", [compiler.BirVariantDef { name: "A", fields: [], field_ranges: [] }, compiler.BirVariantDef { name: "B", fields: fu64.clone(), field_ranges: [Option.None] }], [], compiler.BirRepr.Default, 0u32, false, true)
     let _ = fl_add_enum(mut m, "vn.CopyEmpty", [], [], compiler.BirRepr.Default, 0u32, false, true)
     let _ = fl_add_enum(mut m, "vn.CopyEal", v_two, [], compiler.BirRepr.Default, 8u32, false, true)
-    let _ = fl_add_enum(mut m, "vn.CopyEgrp", v_two, [0u32], compiler.BirRepr.Default, 0u32, false, true)
+    let egrp = fl_add_enum(mut m, "vn.CopyEgrp", v_two, [0u32], compiler.BirRepr.Default, 0u32, false, true)
     let _ = fl_add_struct(mut m, "vn.WrapCol", [compiler.BirField { name: "c", ty: copy_col }], compiler.BirRepr.Default, 0u32, false, false, true)
 
     let cyc_def = m.refs.len().to_u32()
@@ -795,18 +795,39 @@ test "verify_bir_own: own_value_nominal_types matches reads_by_value and exclude
     let tup_col = m.types.len().to_u32(); m.types.push(compiler.BirTypeNode.Tuple { items: [view_u64, copy_col] })
     let arr_col = m.types.len().to_u32(); m.types.push(compiler.BirTypeNode.Array { elem: tup_col, len: 1u32 })
 
+    // Copy or not, aligned, linear or interior-mutable: only what a type holds decides.
+    let pair = fl_add_struct(mut m, "vn.Pair", fpair, compiler.BirRepr.Default, 0u32, false, false, false)
+    let arr_pair = m.types.len().to_u32(); m.types.push(compiler.BirTypeNode.Array { elem: pair, len: 3u32 })
+    let tup_pair = m.types.len().to_u32(); m.types.push(compiler.BirTypeNode.Tuple { items: [arr_pair, copy_col] })
+    let some_pair = fl_add_enum(mut m, "vn.MaybePair", [compiler.BirVariantDef { name: "No", fields: [], field_ranges: [] }, compiler.BirVariantDef { name: "Yes", fields: [compiler.BirField { name: "p", ty: tup_pair }], field_ranges: [Option.None] }], [], compiler.BirRepr.Default, 0u32, false, false)
+
+    // Whatever can point somewhere is not plain, at any depth, and neither is an unknown nominal.
+    let holds_str = fl_add_struct(mut m, "vn.HoldsStr", [compiler.BirField { name: "s", ty: 1u32 }], compiler.BirRepr.Default, 0u32, false, false, false)
+    let holds_deep = fl_add_struct(mut m, "vn.HoldsDeep", [compiler.BirField { name: "a", ty: 2u32 }, compiler.BirField { name: "v", ty: arr_id }], compiler.BirRepr.Default, 0u32, false, false, true)
+    let unknown = m.types.len().to_u32(); m.types.push(compiler.BirTypeNode.Struct { def: 9999u32 })
+    let arr_unknown = m.types.len().to_u32(); m.types.push(compiler.BirTypeNode.Array { elem: unknown, len: 1u32 })
+
     let memo = compiler.abi_memo(m)
-    let vn = own_value_nominal_types(m, memo)
-    for i in 0..m.types.len() {
-        let is_nom = m.types[i] is compiler.BirTypeNode.Struct || m.types[i] is compiler.BirTypeNode.Enum
-        assert own_ty_value_nominal(vn, i.to_u32()) == (is_nom && compiler.reads_by_value(m, i.to_u32()))
+    let plain = own_plain_types(m, memo)
+    assert plain.len() == m.types.len()
+    for i in copy_id..view_u64 {
+        if i != cyc_ty && i != egrp { assert own_ty_plain(plain, i) }
     }
-    assert own_ty_value_nominal(vn, copy_id) && own_ty_value_nominal(vn, copy_col)
-    assert !own_ty_value_nominal(vn, chain) && own_ty_value_nominal(vn, chain - 1u32)
+    for t in [0u32, 2u32, 14u32, pair, arr_pair, tup_pair, some_pair] { assert own_ty_plain(plain, t) }
+    for t in [1u32, 3u32, 4u32, 5u32, 7u32, 11u32, view_u64, tup_id, arr_id, tup_col, arr_col, holds_str, holds_deep, unknown, arr_unknown] {
+        assert !own_ty_plain(plain, t)
+    }
+    assert !own_ty_plain(plain, m.types.len().to_u32())
 
     // Direct verify_bir_own check for pure BorrowedReturn (no DropSlot before Return) and LenderKilled.
     fl_assert_vn_no_loan(m, view_u64, copy_id, tup_id, arr_id)
     fl_assert_vn_no_loan(m, view_u64, copy_col, tup_col, arr_col)
+    for t in [pair, arr_pair, tup_pair] {
+        let mt = m.clone()
+        let tup_t = mt.types.len().to_u32(); mt.types.push(compiler.BirTypeNode.Tuple { items: [view_u64, t] })
+        let arr_t = mt.types.len().to_u32(); mt.types.push(compiler.BirTypeNode.Array { elem: tup_t, len: 1u32 })
+        fl_assert_vn_no_loan(mt, view_u64, t, tup_t, arr_t)
+    }
 }
 
 priv fn fl_assert_vn_no_loan(m: compiler.BirModule, vu64: u32, vty: u32, tty: u32, aty: u32) {

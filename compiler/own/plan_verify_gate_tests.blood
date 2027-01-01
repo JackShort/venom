@@ -2603,6 +2603,32 @@ fn pick_color(c: CopyColor, s: view str) -> view str { let _ = c; s }
     assert gate_has_by_value_nominal_arg(drop_col_no_cl) && gate_loans_closed(drop_col_no_cl)
 }
 
+/// A value made of scalars alone holds no borrow, so copying one out of a view, or out of an
+/// aggregate next to a view, ends with plain bits whatever its type is called.
+test "own plan gate: a value of plain data taken out of a view or a borrow-bearing aggregate is returned freely" {
+    let pre = """
+@derive(Copy) struct Dep { index: u64, u: f64 }
+struct Plain { index: u64, u: f64 }
+enum Hold { Empty, Some { pair: (view u64, Dep) } }
+enum HoldPlain { Empty, Some { pair: (view u64, Plain) } }
+"""
+    for body in [
+        // A rebound local over a view, its loan living in the local's own cell.
+        "fn f(n: u64, ground: view Dep) -> Dep { let hit = ground; let p = n + 1u64; if n > 1u64 { hit = Dep { index: p, u: 2.0 } }; hit }",
+        "fn f(n: u64, ground: view Dep) -> Dep { let hit = ground; let p = n + 1u64; hit = Dep { index: p, u: 2.0 }; hit }",
+        "fn f(n: u64, ground: view Dep) -> Dep { let hit = ground; let i = 0u64; while i < n { let at = i + 1u64; if at > 2u64 { hit = Dep { index: at, u: 2.0 } }; i = at }; hit }",
+        "fn f(n: u64, ground: view [u64; 3]) -> [u64; 3] { let hit = ground; let p = n + 1u64; if n > 1u64 { hit = [p, p, p] }; hit }",
+        "fn f(n: u64, ground: view (u64, u64)) -> (u64, u64) { let hit = ground; let p = n + 1u64; if n > 1u64 { hit = (p, p) }; hit }",
+        // An element beside a view.
+        "fn f(a: u64, d: Dep) -> Dep { let r: view u64 = a; let arr: [(view u64, Dep); 1] = [(r, d)]; arr[0u64].1 }",
+        "fn f(a: u64, d: Dep) -> Dep { let r: view u64 = a; let h = Hold.Some { pair: (r, d) }; match h { Hold.Some { pair } => pair.1, Hold.Empty => d } }",
+        "fn f(a: u64, move d: Plain) -> Plain { let r: view u64 = a; let h = HoldPlain.Some { pair: (r, move d) }; match move h { HoldPlain.Some { pair: (_, kept) } => move kept, HoldPlain.Empty => Plain { index: 0u64, u: 0.0 } } }",
+    ] {
+        let run = gate_s2_run("${pre}${body}", ".f")?
+        assert gate_loans_closed(run)
+    }
+}
+
 /// Runs `src`'s `want` through `check_body_full`, `plan_cfg`, `emit_bir`, and `verify_bir_own`
 /// (and `compiler.verify_fn` when `check_bir` is true, matching `gate_run_body`).
 priv fn gate_run_unreach_status(tag: str, src: str, want: str, check_bir: bool) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, blood.cfg.WriteGap } {
@@ -2855,13 +2881,11 @@ test "own plan gate: fallible BlockEntry drops run after lower_payload unwrap on
     let bare_body = "fn f() fails { Err } { let row = mk_bytes(); let spec = Spec { kind: 0, order: std.Vec.new<u64>() }; let key = make_key(spec, view_bytes(row))?; if key is Key.Rowid { let _ = row.len } }\n"
     // 1. drop_effects shape: unsplit `e` (local 0) stays 1 leaf, loops with `mut e.row`, borrows
     //    `e.row` into fallible `make_key(...)`, and passes `key` alongside `mut e.decode`.
-    //    With non-Copy `Err`, `make_key`'s fail edge defers `DropSlot(0)` to return cleanup because
-    //    `s2_temp_carries` treats non-`Copy` nominal error payloads as carrying the lowered
-    //    `Result`'s loan; the other 4 fail edges emit `DropSlot(0)` strictly after
-    //    `ExtractEnumField`. With `@derive(Copy) struct Err`, all 5 fail edges emit `DropSlot(0)`
-    //    strictly after `ExtractEnumField` (proving `plan_entry_after_unwrap` reorders rather than omits).
+    //    All 5 fail edges emit `DropSlot(0)` strictly after `ExtractEnumField` (proving
+    //    `plan_entry_after_unwrap` reorders rather than omits): an `Err` of scalars takes no loan
+    //    out of the lowered `Result`, `Copy` or not.
     let (st_drop, lf_drop, _, fa_drop, be_drop) = gate_fallible_probe_status("${pre}${drop_body}", ".f")?
-    assert st_drop == "ok" && lf_drop == 1 && !be_drop && fa_drop == 4
+    assert st_drop == "ok" && lf_drop == 1 && !be_drop && fa_drop == 5
     let (st_drop_c, lf_drop_c, _, fa_drop_c, be_drop_c) = gate_fallible_probe_status("${pre_copy}${drop_body}", ".f")?
     assert st_drop_c == "ok" && lf_drop_c == 1 && !be_drop_c && fa_drop_c == 5
     // 2. alter_rows shape: also mutates `mut e.res` while `key` (borrowing `e.row`) stays live.

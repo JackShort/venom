@@ -335,38 +335,27 @@ pub fn own_linear_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<u8
 priv fn own_linear_kind(lin: Vec<u8>, ty: u32) -> u8 { if ty.to_u64() < lin.len() { lin[ty.to_u64()] } else { 0u8 } }
 pub fn own_ty_borrows(tb: Vec<bool>, ty: u32) -> bool { ty.to_u64() < tb.len() && tb[ty.to_u64()] }
 
-/// Nominal types (`Struct` / `Enum`) that `compiler.reads_by_value` passes by value (explicit-`Copy`
-/// single-scalar newtypes and non-empty fieldless enums), keyed by `BirModule.types` index via
-/// `AbiMemo` so `own_reg_carries` and `s2_temp_carries` stay O(1) without scanning `m.structs`/`m.enums`.
-pub fn own_value_nominal_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<bool> {
-    let has_any = false
-    for s in m.structs {
-        if s.copy && !s.linear && !s.interior_mut && s.align == 0u32 && s.fields.len() == 1u64 { has_any = true; break }
-    }
-    if !has_any {
-        for e in m.enums {
-            if e.copy && !e.linear && e.group.len() == 0u64 && e.align == 0u32 && e.variants.len() > 0u64 { has_any = true; break }
+/// Types no borrow can live in: `Unit`, `Bool`, `Scalar`, `Simd`, and every struct, enum, tuple and
+/// array made of nothing else. A value of one is only bits, so it carries no loan wherever it was
+/// copied from: out of a lent place, a cell that holds a view, or an aggregate next to one. What a
+/// bound runtime handle of such a type lends is added by [[own_borrow_types_extend]], which callers
+/// ask first. Everything that can point somewhere is left out, and so are a recursive enum (its
+/// variants own a heap cell) and a nominal this module cannot resolve.
+pub fn own_plain_types(m: compiler.BirModule, memo: compiler.AbiMemo) -> Vec<bool> {
+    let points = [
+        match m.types[i] {
+            .Unit | .Bool | .Scalar(_) | .Simd { .. } | .Tuple(_) | .Array { .. } => false
+            .Struct(_) => own_type_shape(m, memo, .ByValue, i) is .Opaque
+            .Enum(_) => own_cell_enum(m, memo, i)
+            .View(_) | .Mut(_) | .Slice(_) | .Str | .Buf(_) | .RuntimeCell { .. } | .Closure { .. } | .Fn { .. } => true
         }
-    }
-    if !has_any { return [] }
-    let nt = m.types.len()
-    let out = Vec.filled(nt, false)
-    for i: u64 in 0..nt {
-        out[i] = match m.types[i] {
-            compiler.BirTypeNode.Struct { def } => compiler.reads_by_value_copy_struct(m, def, |cur: u32| -> Option<u64> {
-                match compiler.memo_struct_row(memo, cur) { Option.Some { value: si } => Option.Some(si.to_u64()), Option.None => Option.None }
-            })
-            compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(memo, def) {
-                Option.Some { value: ei } => compiler.bir_copy_fieldless_enum(m.enums[ei.to_u64()])
-                Option.None => false
-            }
-            _ => false
-        }
-    }
-    out
+        for i: u64 in 0..m.types.len()
+    ]
+    own_type_close(m, memo, .ByValue, true, mut points)
+    [!p for p in points]
 }
 
-pub fn own_ty_value_nominal(vn: Vec<bool>, ty: u32) -> bool { ty.to_u64() < vn.len() && vn[ty.to_u64()] }
+pub fn own_ty_plain(plain: Vec<bool>, ty: u32) -> bool { ty.to_u64() < plain.len() && plain[ty.to_u64()] }
 
 pub fn owns_or_linear(m: compiler.BirModule, mut memo: compiler.AbiMemo, lin: Vec<u8>, ty: u32) -> bool {
     ty.to_u64() < m.types.len() && (compiler.owns_buf(m, ty, mut memo) || own_linear_kind(lin, ty) == 1u8)
