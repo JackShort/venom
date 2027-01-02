@@ -343,7 +343,7 @@ priv fn sg_lent_by_place(b: blood.Binder) -> bool { b is blood.Binder.Mut || b i
 /// prefixes, so no inferred borrow is ever dropped.
 priv fn sg_declared_out_steps(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, rows: Vec<blood.ResultOrigin>) -> Vec<Vec<blood.PathStep>> {
     let memo = type_memo_new()
-    let (raw, cut) = collect_view_paths(g.header.hash, g.types, env, domains.type_own, mut memo, g.header.ret)
+    let (raw, cut) = collect_view_paths(g.header.hash, g.types, env, domains.type_own, mut memo, g.header.ret, g.evidence)
     if cut { return [Vec.new<blood.PathStep>()] }
     let minimal: Vec<Vec<blood.PathStep>> = []
     for p in mut raw {
@@ -387,7 +387,7 @@ priv fn sg_note_declared_held(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDo
     if !sg_ty_may_borrow(g, env, domains, p_row.ty) { return }
     let root_node = flow_ty_node(g, env, p_row.ty, [])
     let memo = type_memo_new()
-    let (raw_slots, cut) = collect_view_paths(g.header.hash, g.types, env, domains.type_own, mut memo, p_row.ty)
+    let (raw_slots, cut) = collect_view_paths(g.header.hash, g.types, env, domains.type_own, mut memo, p_row.ty, g.evidence)
     let extra: Vec<blood.OriginSource> = []
     if cut {
         extra.push(blood.OriginSource.Held { input: param, steps: [] })

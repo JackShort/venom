@@ -112,7 +112,7 @@ priv fn check_write_may_borrow(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains
     let key = own_project_key(g.header.hash, g.types, env, mut memo, ty, full) ?? return true
     let seen: Vec<u32> = []
     let visits: u64 = 0u64
-    sg_key_has_unstorable_param(g, env, mut memo, key, mut seen, 0u32, mut visits)
+    sg_key_has_unstorable_param(g.header.hash, g.types, env, g.evidence, mut memo, key, mut seen, 0u32, mut visits)
 }
 
 /// The rows a spliced call's arguments are judged by: each argument's base place (or temp)

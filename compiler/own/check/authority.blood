@@ -685,7 +685,7 @@ priv fn check_held_entry_slot_safe(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDom
     if flow_steps_cross_view(g, env, mut memo, ty, full) { return false }
     if !authorize && !check_type_reaches_handle_in(g, env, mut memo, ty, full) { return true }
     if d.catch_all_roots.contains(root) { return false }
-    if !view_paths_uncut(g.header.hash, g.types, env, d.type_own, mut memo, 0u32, ty) { return false }
+    if !view_paths_uncut(g.header.hash, g.types, env, d.type_own, mut memo, 0u32, ty, g.evidence) { return false }
     if !authorize {
         match flow_ty_node_in(g, env, mut memo, ty, full) {
             Option.Some { value: blood.TyNode.View { .. } } | Option.Some { value: blood.TyNode.Mut { .. } } | Option.None => return false,
