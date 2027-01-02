@@ -2254,7 +2254,7 @@ test "own types: in-place TyNode readers match oracle across Body and Sig tables
     let ctx = type_ctx_new(dh, types.clone(), env.clone(), [])
     let m_own = type_memo_new()
     let own = type_own_table(ctx, mut m_own)
-    let wctx = ViewWalkCtx { dh, types, env, type_own: own }
+    let wctx = ViewWalkCtx { dh, types, env, type_own: own, evidence: [] }
     for home in [0u32, sig_home] {
         let p_tup: Vec<blood.PathStep> = []; let s_tup: Vec<ViewVisit> = []; let o_tup: Vec<Vec<blood.PathStep>> = []
         assert !collect_view_paths_walk(wctx, mut m_check, ViewWalkPos { home, ty: blood.Ordinal.of(7), seen_elem: false, in_cl_own: true, depth: 0 }, mut p_tup, mut s_tup, mut o_tup)
