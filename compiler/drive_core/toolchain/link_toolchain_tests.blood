@@ -3245,3 +3245,24 @@ test "non-Windows AArch64 Clang floor matches unit_stack_probe_attrs and separat
         }
     }
 }
+
+test "link_libs_not_found reads each linker's words for a missing library" {
+    let libs = ["foo", "foobar", "z"]
+    let odd = ""
+    for (said, want) in [
+        ("ld.lld: error: unable to find library -lfoo\n", "foo"),
+        ("ld.lld: error: unable to find library -lfoo\nld.lld: error: unable to find library -lz\n", "foo z"),
+        ("wasm-ld: error: unable to find library -lfoobar", "foobar"),
+        ("/usr/bin/ld: cannot find -lfoo: No such file or directory\ncollect2: error: ld returned 1 exit status", "foo"),
+        ("ld: library 'foobar' not found\nclang: error: linker command failed with exit code 1", "foobar"),
+        ("ld: library not found for -lfoo\nclang: error: linker command failed", "foo"),
+        ("mold: fatal: library not found: z", "z"),
+        ("lld-link: error: could not open 'foo.lib': no such file or directory\r\n", "foo"),
+        ("ld: unknown file type in 'lib/libfoo.a'", ""),
+        ("Undefined symbols for architecture arm64:\n  \"_foo\", referenced from: main", ""),
+    ] {
+        let got = std.text.join(link_libs_not_found(said, libs), " ")
+        if got != want { odd.push("`$said` gives `$got`, not `$want`\n") }
+    }
+    assert odd == ""
+}

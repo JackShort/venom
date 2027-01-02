@@ -756,6 +756,26 @@ test "pkg_link_ok accepts operand-free wasm ld_flags and keeps file-taking or pl
     assert ffi.links[0].ld_flags == ["--export-memory", "--allow-undefined"]
 }
 
+test "a Link's made_by is one printable line, in a section and in links, and is written back" {
+    for link in ["common: Link { libs: [\"z\"], made_by: \"./tools/fetch.sh z\" }",
+        "links: [Link { target: \"linux\", libs: [\"z\"], made_by: \"./tools/fetch.sh z\" }]"] {
+        let m = pkg_decode("Package { name: \"w\", ffi: .Some { value: Ffi { $link } } }\n")?
+        let .Some(ffi) = m.ffi else { assert false; return }
+        assert ffi.links.len() == 1 && ffi.links[0].made_by == "./tools/fetch.sh z"
+        assert render_link_entry(ffi.links[0], .Inline).ends_with("libs: [\"z\"], made_by: \"./tools/fetch.sh z\" }")
+    }
+    for bad in ["\"\"", "\"  \"", "\"one\\ntwo\"", "\"\\u{1b}[2J\"", "[\"./a\"]"] {
+        let refused = try {
+            let _ = pkg_decode("Package { name: \"w\", ffi: .Some { value: Ffi { common: Link { made_by: $bad } } } }\n")?
+            false
+        } catch {
+            ManifestError.WrongShape { field, .. } => field == "made_by"
+            _ => ?
+        }
+        assert refused
+    }
+}
+
 test "pkg_link_ok accepts exact -Wl,/SUBSYSTEM:WINDOWS only in windows.ld_flags and rejects variants" {
     assert pkg_link_ok(.Os(.Windows), "ld_flags", WINDOWS_GUI_SUBSYSTEM_FLAG)
     let non_win: [(str, LinkTarget); 3] = [

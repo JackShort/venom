@@ -317,6 +317,8 @@ struct K2TestHost {
     /// On-demand `presentations-v2` loader for untouched files deferred by `.LazySource`.
     priv lazy_sites: Qv2LazySites = Qv2LazySites {}
     program: Option<blood.drive_core.PkgProgram> = .None
+    /// Why the native link of a package on a target can't work, found once for all of its tests.
+    priv link_refusals: Map<(str, str), str> = Map.new<(str, str), str>()
     lib: Option<QueryStd> = .None
     sealed_files: Option<Map<str, blood_core.ContentDigest>> = .None
     sites_restored: bool = false
@@ -412,6 +414,7 @@ fn k2_native_inputs(mut disk: blood.drive_core.Disk, root: str, target: str, ent
         blood.drive_core.WorkspaceFault.Unreadable { path } => fail HostRefusal { text: "cannot read $path" }
         blood.drive_core.WorkspaceFault.Malformed { path, at } => fail HostRefusal { text: "$path: $at" }
     }
+    if blood.emit.native_link_refusal(l, target, mut disk) is .Some(text) { fail HostRefusal { text } }
     blood.emit.native_link_from_spec(move l)
 }
 
@@ -470,7 +473,13 @@ fn k2_native_inputs_cached(mut disk: blood.drive_core.Disk, mut h: K2TestHost, t
     }
     let key = (pkg_key, target.clone())
     if memo.get_cloned(key) is .Some(found) { return found }
-    let built = k2_native_inputs(mut disk, h.root, target, path, k2_symbols_cache(h), k2_archive_fetch(h))?
+    if h.link_refusals.get_cloned(key) is .Some(text) { fail HostRefusal { text } }
+    let built = try { k2_native_inputs(mut disk, h.root, target, path, k2_symbols_cache(h), k2_archive_fetch(h))? } catch {
+        HostRefusal { text, reason } => {
+            h.link_refusals.insert(key, text.clone())
+            fail HostRefusal { text, reason }
+        }
+    }
     memo.insert(key, built.clone())
     built
 }
@@ -519,8 +528,11 @@ priv fn k2_native_callbacks_cached(
     if pkg_key_opt is .Some(pk) {
         let key = (pk.clone(), target.clone())
         cb_cache.cb_memo.insert(key.clone(), cbs.clone())
-        if !native_memo.contains(key) {
-            native_memo.insert(key, blood.emit.native_link_from_spec(move l))
+        if !native_memo.contains(key) && !h.link_refusals.contains(key) {
+            match blood.emit.native_link_refusal(l, target, mut disk) {
+                .Some(text) => h.link_refusals.insert(key, text)
+                .None => native_memo.insert(key, blood.emit.native_link_from_spec(move l))
+            }
         }
     }
     cbs

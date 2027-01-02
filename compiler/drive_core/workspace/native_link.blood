@@ -328,7 +328,13 @@ priv fn pkg_link_add(mut disk: Disk, mut into: LinkSpec, from: LinkSpec, root: s
         if !into.c_flags.contains(f) { into.c_flags.push(f) }
     }
     if at < into.units.len() { into.units[at] = unit } else if unit.sources.len() + unit.include_dirs.len() + unit.c_flags.len() > 0 { into.units.push(unit) }
-    for x in from.libs { pkg_push_lib_last(mut into.libs, x) }
+    for x in from.libs {
+        pkg_push_lib_last(mut into.libs, x)
+        into.lib_askers.push(NativeLibAsker {
+            lib: x.clone(), pkg: name.clone(), made_by: from.made_by.clone(),
+            lib_dirs: [pkg_link_path(phys_root, phys_dir, p) for p in from.lib_dirs],
+        })
+    }
     for x in from.frameworks { if !into.frameworks.contains(x) { into.frameworks.push(x.clone()) } }
     for x in from.ld_flags {
         into.ld_flags.push(pkg_flag_at(phys_root, phys_dir, x))

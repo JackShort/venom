@@ -1527,7 +1527,7 @@ priv fn k2_build_cohort_groups(
     let pkg_modes = Map.new<(bool, str, str), K2CohortScopeMode>()
     let scope_indices = Map.new<(bool, str, str), K2PkgScopeIndex>()
     for i in 0..r.choices.len() {
-        if r.choices[i].cached { continue }
+        if !k2_still_to_run(r.choices[i]) { continue }
         let hit = selection.plan.picks[i]
         let .Some(info) = root_info.get_view(hit.id) else {
             missing_picks.push(i)
@@ -2071,6 +2071,28 @@ priv fn refuse_unrun_picks(mut r: K2Receipt, indices: [u64], message: str) {
     }
 }
 
+/// Whether `c` has neither a cached verdict nor a refusal yet.
+priv fn k2_still_to_run(c: K2Choice) -> bool { !c.cached && c.refusal is .None }
+
+/// Refuse every test whose package links a library that isn't there, before anything is checked or
+/// compiled for it. Only for a policy that runs each test natively: elsewhere the VM may take a
+/// test, which links nothing, and the first native test of the package brings the same refusal.
+priv fn k2_refuse_unlinkable(
+    mut disk: blood.drive_core.Disk, selection: K2Selection,
+    root_info: Map<blood_core.DefId, K2CohortRoot>, mut h: K2TestHost, mut r: K2Receipt,
+    mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, mut cb_cache: K2NativeCbCache,
+) needs { std.os.Libc } {
+    for i in 0..r.choices.len() {
+        if !k2_still_to_run(r.choices[i]) { continue }
+        let .Some(info) = root_info.get_view(selection.plan.picks[i].id) else { continue }
+        let path = info.path.clone()
+        let _ = k2_native_callbacks_cached(mut disk, mut h, h.target, path, mut native_memo, mut cb_cache)
+        let .Some(pkg) = k2_native_pkg_key(mut disk, mut h, path) else { continue }
+        let .Some(text) = h.link_refusals.get_cloned((pkg, h.target.clone())) else { continue }
+        refuse_unrun_picks(mut r, [i], text)
+    }
+}
+
 priv fn k2_refuse_unrun_superseded(mut r: K2Receipt, indices: [u64]) {
     refuse_unrun_picks(mut r, indices, K2_SUPERSEDED_EXEC_MSG)
 }
@@ -2278,9 +2300,12 @@ fn k2_execute(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, se
             test_timings_save_for_db(h.db, h.timings.updates)
         }
     }
+    if !r.listing && h.policy.forces_native() {
+        k2_refuse_unlinkable(mut disk, selection, root_info, mut h, mut r, mut native_memo, mut cb_cache)
+    }
     let cohort_enabled = k2_test_cohort_enabled()
     if !cohort_enabled {
-        let all_picks: Vec<u64> = [i for i in 0..r.choices.len() if !r.choices[i].cached]
+        let all_picks: Vec<u64> = [i for i in 0..r.choices.len() if k2_still_to_run(r.choices[i])]
         k2_execute_singleton(
             mut disk, owner, pin, selection, move q, mut h, mut r, mut native_memo,
             mut cb_cache, root_info, files_len, move all_picks, mut prof, mut phase,
@@ -2289,8 +2314,8 @@ fn k2_execute(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, se
         if !k2_live(owner, pin) { k2_notice(mut r, "selection", K2_SUPERSEDED_RUN_MSG) }
         return
     }
-    let has_uncached = for i in 0..r.choices.len() { if !r.choices[i].cached { break true } } else { false }
-    if !has_uncached {
+    let has_work = for c in r.choices { if k2_still_to_run(c) { break true } } else { false }
+    if !has_work {
         if !k2_live(owner, pin) { k2_notice(mut r, "selection", K2_SUPERSEDED_RUN_MSG) }
         return
     }
@@ -2314,8 +2339,8 @@ fn k2_execute(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, se
     }
     if create_cohort {
         if (try check_store_path_under(h.db, cohort_cache, .CreateMissing)) is .Err(refusal) {
-            let uncached: Vec<u64> = [i for i in 0..r.choices.len() if !r.choices[i].cached]
-            refuse_unrun_picks(mut r, uncached.view_of(), refusal.text)
+            let unrun: Vec<u64> = [i for i in 0..r.choices.len() if k2_still_to_run(r.choices[i])]
+            refuse_unrun_picks(mut r, unrun.view_of(), refusal.text)
             return
         }
     }

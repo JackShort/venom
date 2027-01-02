@@ -3733,7 +3733,7 @@ test "K2 native link wrapper retains spawn, native, missing-input and I/O diagno
     }
 }
 
-test "K2 native link failures keep the missing library diagnostic in human and JSON output" {
+test "K2 native link failures keep the linker's diagnostic in human and JSON output" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let saved_env = bp_save_env([
             "BLOOD_DEV_BACKEND", "BLOOD_NO_VERDICT_CACHE", "BLOOD_OBJ_CACHE", "BLOOD_QUERY_V2_COLD", "BLOOD_TEST_COHORT",
@@ -3744,14 +3744,16 @@ test "K2 native link failures keep the missing library diagnostic in human and J
         blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
         blood.drive_core.host_setenv("BLOOD_TEST_COHORT", "0")
 
-        let missing_lib = "nonexistent_blood_test_lib_1615"
+        let broken_lib = "broken_blood_test_lib_1615"
         let dir = std.os.temp_dir(sse_tmp(), "k2-native-link-error")?
         defer { std.os.remove_all(dir) ?? () }
         assert qv2_std_source(dir, KF_ASSERTS_SHIM)? == 0u8
         let root = "$dir/app"
         std.os.mkdir_all("$root/src")?
-        let manifest = "Package { name: \"probe\", ffi: .Some { value: Ffi { symbols: [], common: Link { libs: [\"$missing_lib\"] } } } }\n"
+        // The file is there but no archive, so only the link of the test itself can find the fault.
+        let manifest = "Package { name: \"probe\", ffi: .Some { value: Ffi { symbols: [], common: Link { lib_dirs: [\".\"], libs: [\"$broken_lib\"] } } } }\n"
         std.sys.Fs.write("$root/package.blood", std.bytes.of_str(manifest))?
+        std.sys.Fs.write("$root/lib$broken_lib.a", std.bytes.of_str("no archive\n"))?
         std.sys.Fs.write("$root/src/main.blood", std.bytes.of_str("namespace probe;\ntest \"varint\" { assert 1u64 == 1u64 }\n"))?
 
         let disk = blood.drive_core.system_disk()
@@ -3765,7 +3767,7 @@ test "K2 native link failures keep the missing library diagnostic in human and J
             let r = k2_test_checkout(mut disk, inv, req, root, root, mut lib, id, mut prof)?
             assert !r.ok && r.refused == 1u64 && r.executed == 0u64 && r.choices.len() == 1u64
             let why = r.choices[0].refusal.clone() ?? fail NotFound {}
-            assert why.contains(missing_lib) && why.contains("link exit") && !why.contains("cannot link native test")
+            assert why.contains(broken_lib) && why.contains("link exit") && !why.contains("cannot link native test")
 
             let compact = k2_render(r, .Compact).text
             let tty_rendered = k2_render(r, .Tty)
@@ -3774,13 +3776,13 @@ test "K2 native link failures keep the missing library diagnostic in human and J
             let json_rendered = k2_render(r, .Json)
             let json_out = json_rendered.text.clone()
             let terminal_json = terminal_output(move json_rendered, .Json, true, ColorStreams { stdout: true, use_scalpel: true })
-            assert compact.contains(missing_lib) && !compact.contains("cannot link native test")
-            assert tty.contains(missing_lib) && !tty.contains("cannot link native test")
-            assert scalpel_tty.contains("1 refused of 1") && scalpel_tty.contains(missing_lib) && !scalpel_tty.contains("cannot link native test")
-            assert json_out.contains(missing_lib) && !json_out.contains("cannot link native test")
+            assert compact.contains(broken_lib) && !compact.contains("cannot link native test")
+            assert tty.contains(broken_lib) && !tty.contains("cannot link native test")
+            assert scalpel_tty.contains("1 refused of 1") && scalpel_tty.contains(broken_lib) && !scalpel_tty.contains("cannot link native test")
+            assert json_out.contains(broken_lib) && !json_out.contains("cannot link native test")
             assert terminal_json == json_out
             let row = std.json.decode<K2ReceiptRow>(json_out)?
-            assert row.choices.len() == 1u64 && row.choices[0].refusal.contains(missing_lib)
+            assert row.choices.len() == 1u64 && row.choices[0].refusal.contains(broken_lib)
         }
     }
 }
