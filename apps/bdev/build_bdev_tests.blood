@@ -1,0 +1,54 @@
+/// `tools/build-bdev.sh` clears its work folders before it fills them. It may only clear what an
+/// earlier run of it made: every other folder is refused with a plain sentence and stays as it was.
+namespace bdev
+
+test "build-bdev clears only the work folders that it made" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let script: str = "${resolve_release_repo_root()?}/tools/build-bdev.sh"
+        let assert .Ok(work) = ci_make_temp_dir("build-bdev")
+        defer ci_remove_tree_quiet(work)
+        for m in ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] { pkg_test_write("${work}/repo/$m/package.blood", "")? }
+        // Stands in for the compiler: writes a store file and the program it was asked for.
+        pkg_test_write("${work}/cc.sh", "#!/bin/sh\necho kept > \"$$2/k2-objects\"\nfor out; do :; done\necho built > \"$$out\"\n")?
+        let run = |src: str, db: str, out: str| -> CiRun {
+            ci_exec("/bin/sh", ["-c", "chmod +x \"$$1/cc.sh\" && sh \"$$2\" \"$$1/cc.sh\" \"$$3\" \"$$4\" \"$$5\" \"$$1/repo\"", "probe", work.clone(), script.clone(), src.clone(), db.clone(), out.clone()], "", .None)
+        }
+        let (src, db, out) = ("${work}/src", "${work}/db", "${work}/blood-dev")
+
+        // New folders, then the same ones again: what the first run left is cleared.
+        for round in 0..2 {
+            let made = run(src, db, out)
+            std.test.assert_msg(made.code == 0u64, "round $round: ${made.stderr}")
+            assert std.sys.Fs.read_text(out)? == "built\n" && std.sys.Fs.read_text("${src}/apps/bdev/package.blood")? == ""
+            assert !(std.sys.Fs.exists("${src}/std/old.blood")?)
+            pkg_test_write("${src}/std/old.blood", "left by an earlier run")?
+        }
+
+        // Each of these holds something that is not the script's: nothing at all is cleared.
+        let odd = ""
+        for (name, file, says) in [
+            ("checkout", "work.blood", "did not make it"),
+            ("repository", ".git", "is a Git checkout"),
+            ("marked-repository", ".git", "is a Git checkout"),
+        ] {
+            let dir: str = "${work}/$name"
+            pkg_test_write("$dir/$file", "not committed yet")?
+            if name == "marked-repository" { pkg_test_write("$dir/.build-bdev", "")? }
+            for (as_src, as_db) in [(dir.clone(), db.clone()), (src.clone(), dir.clone())] {
+                let no = run(as_src, as_db, out)
+                if no.code != 2u64 || !no.stderr.contains(says) || !no.stderr.contains("nothing was cleared") { odd.push("$name: ${no.code} ${no.stderr}\n") }
+                if std.sys.Fs.read_text("$dir/$file")? != "not committed yet" { odd.push("$name: its file is gone\n") }
+                if !(std.sys.Fs.exists("${src}/std/old.blood")?) || !(std.sys.Fs.exists(out)?) { odd.push("$name: the other paths were cleared\n") }
+            }
+        }
+        pkg_test_write("${src}/apps/mine/notes.txt", "mine")?
+        let stray = run(src, db, out)
+        if stray.code != 2u64 || !stray.stderr.contains("holds apps/mine") { odd.push("stray: ${stray.code} ${stray.stderr}\n") }
+        if std.sys.Fs.read_text("${src}/apps/mine/notes.txt")? != "mine" { odd.push("stray: its file is gone\n") }
+        let folder = run("${work}/new-src", "${work}/new-db", "${work}/repo")
+        if folder.code != 2u64 || !folder.stderr.contains("is a folder, not a program") { odd.push("folder: ${folder.code} ${folder.stderr}\n") }
+        if !(std.sys.Fs.exists("${work}/repo/std/package.blood")?) { odd.push("folder: it was cleared\n") }
+        assert odd == ""
+    }
+}
