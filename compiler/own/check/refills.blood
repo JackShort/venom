@@ -906,6 +906,7 @@ priv fn check_exit(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, flow: Flo
     } else { Option<blood.cfg.TempId>.None }
     let ops = g.blocks.rows[bi].ops
     let id: blood.cfg.OpId = if ops.len() > 0 { ops[ops.len() - 1] } else { blood.Ordinal.of(0) }
+    if is_exit { for v in cur.vacancies { check_element_gone(g, d, flow, v, mut out) } }
     let base = out.diags.len()
     let escaping: Vec<(ViewSlotId, Vec<u64>)> = []
     let lent_copies = flow_lent_copy_loans(g, d, mode, flow.loans)
@@ -943,8 +944,7 @@ priv fn check_exit(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, flow: Flo
     }
     if is_exit {
         check_package_loans(g, d, flow, id, escaping, [], mut out)
-        if cur.vacancies.len() > 0 { check_note(g, mut out, id, blood.Code.MutPlaceEmpty, Option<OwnPathId>.None, d) }
-        if d.has_element_take {
+        if d.has_element_take && cur.vacancies.len() == 0 {
             let off = flow_elem_words_off(g.locals.rows.len(), d.leaves.len())
             for i in 0..g.locals.rows.len() {
                 if own_bit(cur.leaves, off, i) { check_note(g, mut out, id, blood.Code.MutPlaceEmpty, Option<OwnPathId>.None, d); break }

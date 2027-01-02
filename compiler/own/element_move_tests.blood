@@ -1,0 +1,75 @@
+/// An element can't leave its list: the list would free it again, or be freed with a hole in it. A move
+/// out of `list[i]` that nothing puts back is refused where it happens (`move_from_index`), whatever
+/// takes the element and wherever the list stands.
+namespace blood.own;
+
+priv const EM_HEAD: str = "struct Named { name: str, n: u64 }\nfn join(a: str, b: str) -> u64 { a.len + b.len }\nfn keep(move s: str) -> u64 { s.len }\n"
+
+priv fn em(body: str) -> ProbeBody fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    compile_probe_closed("${STRICT_STD}${P0_STD}${EM_HEAD}$body", ".probed")?
+}
+
+test "an element moved into a value is refused where it leaves the list" {
+    let odd = ""
+    for body in [
+        "fn probed(k: u64) -> u64 { let t = (HERE, 1u64); t.1 }",
+        "fn probed(k: u64) -> u64 { let t = (HERE, if k == 0u64 { \"p\" } else { \"q\" }); t.1.len }",
+        "fn probed(k: u64) -> u64 { let (slot, skin) = (HERE, if k == 0u64 { \"p\" } else { \"q\" }); slot.len + skin.len }",
+        "fn probed(k: u64) -> u64 { let b = Named { name: HERE, n: 1u64 }; if k == 7u64 { return 0u64 }; b.n }",
+    ] {
+        for place in ["[\"x\", \"y\", \"z\"][k]", "list[k]"] {
+            let src = body.replace("HERE", place).replace("{ let ", "{ let list = [\"a\", \"b\", \"c\"]; let ")
+            let p = em(src)?
+            let at = if p.diags.len() == 0 { -1 } else if p.diags[0].site is .Expr { id } { id.to_i64() } else { -1 }
+            if p.verdict != "move_from_index" || p.diags.len() != 1 || at < 0 { odd.push("${p.verdict}, ${p.diags.len()} at $at: $src\n") }
+        }
+    }
+    assert odd == ""
+}
+
+test "an element that is only read, copied or put back stays allowed" {
+    let odd = ""
+    for body in [
+        "fn probed(k: u64) -> u64 { let name = [\"a\", \"b\"][k]; name.len }",
+        "fn probed(k: u64) -> u64 { join([\"a\", \"b\"][k], if k == 0u64 { \"p\" } else { \"q\" }) }",
+        "fn probed(k: u64) -> u64 { let t = ([\"a\", \"b\"][k].clone(), 1u64); keep(move t.0) }",
+        "fn probed(k: u64) -> u64 { let t = ([1u64, 2u64][k], if k == 0u64 { \"p\" } else { \"q\" }); t.0 }",
+    ] {
+        let verdict = em(body)?.verdict
+        if verdict != "accepted" { odd.push("$verdict: $body\n") }
+    }
+    assert odd == ""
+}
+
+test "an element moved out in a body that never ends is refused too" {
+    let odd = ""
+    for body in [
+        "fn probed(k: u64) { while true { let t = (HERE, 1u64); let n = t.1 } }",
+        "fn probed(k: u64) { { let t = (HERE, 1u64); let n = t.1 }; while true { let m = k } }",
+        "fn probed(k: u64) { let t = (HERE, 1u64); while true { let m = t.1 } }",
+    ] {
+        for place in ["[\"x\", \"y\", \"z\"][k]", "list[k]"] {
+            let src = body.replace("HERE", place).replace("{ let t", "{ let list = [\"a\", \"b\", \"c\"]; let t")
+            let p = em(src)?
+            if p.verdict != "move_from_index" || p.diags.len() != 1 { odd.push("${p.verdict}, ${p.diags.len()}: $src\n") }
+        }
+    }
+    assert odd == ""
+}
+
+test "a slot that is filled again on every way is no hole" {
+    let head = "fn probed(k: u64) -> u64 { let list = [\"a\", \"b\"]; let t = (list[k], 1u64); "
+    assert em("${head}list[k] = \"n\"; t.1 }")?.verdict == "accepted"
+    let p = em("${head}if k == 0u64 { list[k] = \"n\" }; t.1 }")?
+    assert p.verdict == "move_from_index" && p.diags.len() == 1
+}
+
+test "a list with a hole in it is not said to be borrowed" {
+    let odd = ""
+    for after in ["for one in list { join(one, one) }; list[k] = \"n\"", "join(list[0], list[1]); list[k] = \"n\"", "let all = list.clone(); list[k] = \"n\""] {
+        let src = "fn probed(k: u64) -> u64 { let list = [\"a\", \"b\"]; let t = (list[k], 1u64); $after; t.1 }"
+        let p = em(src)?
+        if p.verdict != "move_from_index" || p.diags.len() != 1 { odd.push("${p.verdict}, ${p.diags.len()}: $src\n") }
+    }
+    assert odd == ""
+}

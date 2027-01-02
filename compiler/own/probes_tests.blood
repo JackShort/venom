@@ -957,7 +957,7 @@ test "own: kept formals are transitive and call results are text origins" {
 }
 test "own: a parameter written in the body is a new value at every read" {
     let p = compile_probe("namespace p; struct Row { s: str }\nfn bump(mut r: Row) { r.s = std.text.concat(r.s, \"!\") }\nfn bad(mut rows: [Row], mut i: u64) { let r = rows[i]; bump(mut r); i = i + 1u64; rows[i] = r }", ".bad")?
-    assert probe_actual(p) == "live_view"
+    assert probe_actual(p) == "move_from_index"
 }
 
 /// Demand each variant's payload on parameter 0 itself, so the enum splits into variant leaves.

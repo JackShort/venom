@@ -1267,7 +1267,7 @@ priv fn check_use(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, site:
         }
     }
     for v in cur.vacancies {
-        if own_path_overlaps(ctx.domains.tree, flow_holder_base(ctx.domains, v.path), path) { check_note(ctx.g, mut out, id, blood.Code.LiveView, Option.Some(path), ctx.domains); break }
+        if own_path_overlaps(ctx.domains.tree, flow_holder_base(ctx.domains, v.path), path) { check_element_gone(ctx.g, ctx.domains, ctx.flow, v, mut out); break }
     }
     let own = ctx.domains.type_own[blood.Ordinal.index(ctx.g.places.rows[blood.Ordinal.index(u.place)].ty)]
     if ctx.flow.has_opaque && (own.holds_ref || own.has_param) {
