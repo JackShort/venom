@@ -1,0 +1,127 @@
+/// What a generic callee hands on of its own `T`, told apart at the call (`CalleeOracle.open_values`).
+///
+/// A callee that knows nothing of its `T` can only pass one on as it is, and its summary says so of the
+/// whole `T`: what `v.view_of_mut()` lends holds in `[]` what `v.items[]` held. At the call `T` is a type
+/// with fields. Read as one, two fields of it would seem to share whatever either holds, and a loan on
+/// what lies in an element would cover the plain fields beside it. So each reference in such a `T` gets a
+/// row of its own there: `[].name` holds what `v.items[].name` held.
+namespace blood.own;
+
+/// Gives the calls in `g` whose callee hands on a whole `T` of its own a summary with a row for each
+/// reference in it, and notes where those values lie.
+priv fn sg_open_values(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, mut oracle: CalleeOracle) {
+    // Two calls of one function with one result type have the same `T` in it. Each key has the summary of
+    // such a call and its op, or `std.u32.MAX` where nothing is to be told apart.
+    let known: Map<u64, (u32, u64)> = Map.new()
+    for oi in 0..g.ops.rows.len() {
+        let .Call { dst, callee: .Slot { slot }, evidence, .. } = g.ops.rows[oi] else { continue }
+        let si = oracle_sig_idx(oracle, oi)
+        if si == std.u32.MAX { continue }
+        let sig = oracle.summaries[si.to_u64()]
+        if sig.result_origins.len() == 0 || !sig.result_origins[0].any({ r => r.sources.any({ s => s is .Held }) }) { continue }
+        // The elements of a slice that is the argument's own are read where they lie (`flow_lend_held`).
+        if sg_direct_slice(sig) is .Some((_, ri, sri))
+            && (sig.result_origins[0][ri].kind is .View || sig.result_origins[0][ri].sources[sri] is .Storage) { continue }
+        let ty = g.temp_ty(dst)
+        if !own_may_hold_view(domains.type_own[blood.Ordinal.index(ty)]) { continue }
+        let key = (slot.to_u64() << 32u64) | blood.Ordinal.index(ty)
+        if !known.contains(key) {
+            if sg_open_value_rows(g, env, domains, slot, evidence, ty, sig.result_origins[0]) is .Some((rows, places)) {
+                let own = sig.clone()
+                own.result_origins[0] = move rows
+                known.insert(key, (oracle.summaries.len().to_u32(), oi))
+                oracle.summaries.push(move own)
+                if oracle.open_values.len() == 0 { oracle.open_values = Vec.filled(g.ops.rows.len(), Vec.new<Vec<blood.PathStep>>()) }
+                oracle.open_values[oi] = move places
+            } else {
+                known.insert(key, (std.u32.MAX, oi))
+            }
+        }
+        let (at, from) = known.get(key) ?? continue
+        if at == std.u32.MAX { continue }
+        oracle.op_sig_idx[oi] = at
+        if from != oi { oracle.open_values[oi] = oracle.open_values[from].clone() }
+    }
+}
+
+/// The result rows of the function at `slot` with those that hand on a whole `T` told apart, and the places
+/// of these values. None where nothing is to be told apart.
+priv fn sg_open_value_rows(
+    g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, slot: u16, evidence: Vec<blood.EvidenceId>,
+    ty: blood.TyId, rows: Vec<blood.ResultOrigin>,
+) -> Option<(Vec<blood.ResultOrigin>, Vec<Vec<blood.PathStep>>)> {
+    let row = blood.row_at(env, blood.SlotPath { slots: [slot] }) ?? return .None
+    if row.to_u64() >= env.sig_count() { return .None }
+    let sig = env.sig_view(row.to_u64())
+    let .Fn { params, ret, from, .. } = sig.node else { return .None }
+    // A written `from` states its lenders for all that lies in a place, not part by part.
+    if sig.generics.len() == 0 || flow_has_result_from(from) { return .None }
+    if !evidence.all({ e => sg_marker_evidence(g, env, e) }) || !flow_fn_is_parametric(g, env, slot, evidence.len()) { return .None }
+    let memo = type_memo_new()
+    let home = intern_sig_self_frame(env, mut memo, row, ret)
+    if !view_paths_uncut(g.header.hash, g.types, env, Vec.new<TypeOwn>(), mut memo, home, ret) { return .None }
+    let out: Vec<blood.ResultOrigin> = []
+    let places: Vec<Vec<blood.PathStep>> = []
+    for r in rows {
+        let whole = r.sources.len() != 0 && sg_open_param(g, env, mut memo, home, ret, r.out_steps) is .Some(index)
+            && r.sources.all({ s => s is .Held { input, steps } && input.to_u64() < params.len()
+                && sg_open_param(g, env, mut memo, home, params[input.to_u64()].ty, steps) == .Some(index) })
+        let found: Vec<(Vec<blood.PathStep>, blood.LoanKind)> = if whole { sg_value_parts(g, env, domains, mut memo, ty, r.out_steps) ?? [] } else { [] }
+        if found.len() == 0 { out.push(r.clone()); continue }
+        for (part, kind) in found {
+            let sources = [sg_source_below(s, part) for s in r.sources]
+            let steps = r.out_steps.clone()
+            steps.append_copy(part)
+            out.push(blood.ResultOrigin { out_steps: move steps, kind: if kind == .View { .View } else { r.kind }, sources: move sources })
+        }
+        places.push(r.out_steps.clone())
+    }
+    if places.len() == 0 { .None } else { .Some((move out, move places)) }
+}
+
+/// The type parameter of its own that a signature, whose own frame is `home`, has at `steps` of `ty`.
+priv fn sg_open_param(
+    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, home: u32, ty: blood.TyId, steps: Vec<blood.PathStep>,
+) -> Option<u32> {
+    let at = ArgKey { home, ty }
+    for step in steps { at = own_project_step(g.header.hash, g.types, env, mut memo, at, step) ?? return .None }
+    let last = own_unwrap_refined(g.header.hash, g.types, env, mut memo, at) ?? return .None
+    if last.home != home { return .None }
+    let node = try { tm_node(g.header.hash, g.types, env, 0, memo, last.home, last.ty)? } catch { blood.Unsupported => return .None }
+    if node is .Param { index } { .Some(index) } else { .None }
+}
+
+/// The places of the references in the value at `steps` of `ty`, seen from that value, and what a loan on
+/// each allows. None where the value hides one.
+priv fn sg_value_parts(
+    g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, mut memo: TypeMemo, ty: blood.TyId, steps: Vec<blood.PathStep>,
+) -> Option<Vec<(Vec<blood.PathStep>, blood.LoanKind)>> {
+    let dh = g.header.hash
+    let at = own_project_key(dh, g.types, env, mut memo, ty, steps) ?? return .None
+    let found: Vec<Vec<blood.PathStep>> = []
+    let prefix: Vec<blood.PathStep> = []
+    let stack: Vec<ViewVisit> = []
+    let ctx = ViewWalkCtx { dh, types: g.types, env, type_own: domains.type_own, stop_on_cut: true }
+    // Below an element the places of the body keep no second `Element` step.
+    let inside = steps.any({ s => s is .Element })
+    let pos = ViewWalkPos { home: at.home, ty: at.ty, seen_elem: inside, in_cl_own: false, depth: 0 }
+    if collect_view_paths_walk(ctx, mut memo, pos, mut prefix, mut stack, mut found) || found.len() == 0 || found.len() >= MAX_VIEW_PATHS { return .None }
+    let out: Vec<(Vec<blood.PathStep>, blood.LoanKind)> = []
+    for part in found {
+        let key = at
+        for step in part { key = own_project_step(dh, g.types, env, mut memo, key, step) ?? return .None }
+        let bare = own_unwrap_refined(dh, g.types, env, mut memo, key) ?? return .None
+        let node = try { tm_node(dh, g.types, env, 0, memo, bare.home, bare.ty)? } catch { blood.Unsupported => return .None }
+        // A bare `fn` catches nothing; what a closure caught its type does not say.
+        if node is .Closure { return .None }
+        out.push((part.clone(), if node is .View { blood.LoanKind.View } else { blood.LoanKind.Mut }))
+    }
+    .Some(move out)
+}
+
+priv fn sg_source_below(source: blood.OriginSource, part: Vec<blood.PathStep>) -> blood.OriginSource {
+    let .Held { input, steps } = source else { return source.clone() }
+    let at = steps.clone()
+    at.append_copy(part)
+    .Held { input, steps: move at }
+}
