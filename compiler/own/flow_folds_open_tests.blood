@@ -1826,7 +1826,7 @@ test "flow_folds_target and check_slot_reach_in: reused TypeMemo and FoldMemos m
         for ti in 0u64..pr.cfg.types.nodes.len() {
             let ty: blood.TyId = blood.Ordinal.of(ti)
             let fm = type_memo_new()
-            let want_u = view_paths_uncut(pr.cfg.header.hash, pr.cfg.types, pr.env, d.type_own, mut fm, 0u32, ty)
+            let want_u = view_paths_uncut(pr.cfg.header.hash, pr.cfg.types, pr.env, d.type_own, mut fm, 0u32, ty, pr.cfg.evidence)
             assert root_view_paths_uncut(pr.cfg, pr.env, d, mut shared, mut uncut_tys, ty) == want_u
         }
     }

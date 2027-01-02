@@ -355,33 +355,35 @@ priv fn sg_ty_may_borrow(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains
     let memo = type_memo_new()
     let seen: Vec<u32> = []
     let visits: u64 = 0u64
-    sg_key_has_unstorable_param(g, env, mut memo, ArgKey { home: 0u32, ty }, mut seen, 0u32, mut visits)
+    sg_key_has_unstorable_param(g.header.hash, g.types, env, g.evidence, mut memo, ArgKey { home: 0u32, ty }, mut seen, 0u32, mut visits)
 }
 /// Fail-closed reachability walk for `sg_ty_may_borrow`: true if `start` reaches any reference,
 /// closure, scope-bound origin, unresolved/refused nominal, budget limit, or generic parameter
-/// without a `std.Storable` bound in `g`.
-priv fn sg_key_has_unstorable_param(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, start: ArgKey, mut seen: Vec<u32>, depth: u32, mut visits: u64) -> bool {
+/// without a `std.Storable` bound in `evidence`, the body's own.
+priv fn sg_key_has_unstorable_param(
+    dh: blood.Hash, types: blood.Types, env: blood.Sigs, evidence: Vec<blood.Evidence>,
+    mut memo: TypeMemo, start: ArgKey, mut seen: Vec<u32>, depth: u32, mut visits: u64,
+) -> bool {
     if depth >= MAX_TYPE_DEPTH || visits >= ORIGIN_VISIT_LIMIT { return true }
     visits += 1u64
-    let dh = g.header.hash
-    let raw_opt: Option<ArgKey> = try { .Some(tm_arg(dh, g.types, env, 0, memo, start.home, start.ty)?) } catch { blood.Unsupported { .. } => .None }
+    let raw_opt: Option<ArgKey> = try { .Some(tm_arg(dh, types, env, 0, memo, start.home, start.ty)?) } catch { blood.Unsupported { .. } => .None }
     let .Some(raw) = raw_opt else { return true }
-    let .Some(a) = own_unwrap_refined(dh, g.types, env, mut memo, raw) else { return true }
-    let node_opt: Option<blood.TyNode> = try { .Some(tm_node(dh, g.types, env, 0, memo, a.home, a.ty)?) } catch { blood.Unsupported { .. } => .None }
+    let .Some(a) = own_unwrap_refined(dh, types, env, mut memo, raw) else { return true }
+    let node_opt: Option<blood.TyNode> = try { .Some(tm_node(dh, types, env, 0, memo, a.home, a.ty)?) } catch { blood.Unsupported { .. } => .None }
     let .Some(node) = node_opt else { return true }
     match node {
         .Unit | .Never | .Bool | .Int | .Float | .Str | .Fn => false
-        blood.TyNode.Param { index } => !(a.home == 0u32 && type_param_storable(g.types, env, g.evidence, index))
+        blood.TyNode.Param { index } => !(a.home == 0u32 && type_param_storable(types, env, evidence, index))
         .View | .Mut | .Slice | .Closure | .Infer => true
         blood.TyNode.Buf { elem } | blood.TyNode.Array { elem, .. } =>
-            sg_key_has_unstorable_param(g, env, mut memo, ArgKey { home: a.home, ty: elem }, mut seen, depth + 1u32, mut visits)
+            sg_key_has_unstorable_param(dh, types, env, evidence, mut memo, ArgKey { home: a.home, ty: elem }, mut seen, depth + 1u32, mut visits)
         blood.TyNode.Simd { lane, .. } =>
-            sg_key_has_unstorable_param(g, env, mut memo, ArgKey { home: a.home, ty: lane }, mut seen, depth + 1u32, mut visits)
+            sg_key_has_unstorable_param(dh, types, env, evidence, mut memo, ArgKey { home: a.home, ty: lane }, mut seen, depth + 1u32, mut visits)
         blood.TyNode.Tuple { items } => for item in items {
-            if sg_key_has_unstorable_param(g, env, mut memo, ArgKey { home: a.home, ty: item }, mut seen, depth + 1u32, mut visits) { break true }
+            if sg_key_has_unstorable_param(dh, types, env, evidence, mut memo, ArgKey { home: a.home, ty: item }, mut seen, depth + 1u32, mut visits) { break true }
         } else { false }
         blood.TyNode.Named | blood.TyNode.Variant => {
-            let id_opt: Option<u32> = try { .Some(tm_open(dh, g.types, env, 0, mut memo, a)?) } catch { blood.Unsupported { .. } => .None }
+            let id_opt: Option<u32> = try { .Some(tm_open(dh, types, env, 0, mut memo, a)?) } catch { blood.Unsupported { .. } => .None }
             let .Some(id) = id_opt else { return true }
             if seen.contains(id) { return false }
             let fk = id.to_u64()
@@ -400,7 +402,7 @@ priv fn sg_key_has_unstorable_param(g: blood.cfg.Cfg, env: blood.Sigs, mut memo:
                 blood.SigNode.Struct { origin, fields, .. } => {
                     if scope is VariantScope.One || is_scope_ref_origin(origin) { return true }
                     for f in fields {
-                        if sg_key_has_unstorable_param(g, env, mut memo, ArgKey { home: id, ty: f.ty }, mut seen, depth + 1u32, mut visits) { break true }
+                        if sg_key_has_unstorable_param(dh, types, env, evidence, mut memo, ArgKey { home: id, ty: f.ty }, mut seen, depth + 1u32, mut visits) { break true }
                     } else { false }
                 }
                 blood.SigNode.Enum { origin, variants, .. } => {
@@ -409,14 +411,14 @@ priv fn sg_key_has_unstorable_param(g: blood.cfg.Cfg, env: blood.Sigs, mut memo:
                     for vi in 0..variants.len() {
                         if !(scope is VariantScope.Any || (scope is VariantScope.One { index: v } && v == vi)) { continue }
                         let hit = for f in variants[vi].fields {
-                            if sg_key_has_unstorable_param(g, env, mut memo, ArgKey { home: id, ty: f.ty }, mut seen, depth + 1u32, mut visits) { break true }
+                            if sg_key_has_unstorable_param(dh, types, env, evidence, mut memo, ArgKey { home: id, ty: f.ty }, mut seen, depth + 1u32, mut visits) { break true }
                         } else { false }
                         if hit { break true }
                     } else { false }
                 }
                 blood.SigNode.Refined { base } => {
                     if scope is VariantScope.One { return true }
-                    sg_key_has_unstorable_param(g, env, mut memo, ArgKey { home: id, ty: base }, mut seen, depth + 1u32, mut visits)
+                    sg_key_has_unstorable_param(dh, types, env, evidence, mut memo, ArgKey { home: id, ty: base }, mut seen, depth + 1u32, mut visits)
                 }
                 _ => true
             }

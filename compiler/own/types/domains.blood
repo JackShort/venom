@@ -517,7 +517,7 @@ priv fn register_view_slots(ctx: DomainCtx, flags: EnvOriginFlags, locals: Local
         let ty: blood.TyId = blood.Ordinal.of(ti)
         let may_hold = own_may_hold_view(own)
         let (paths, cut) = if may_hold {
-            let vp = collect_view_paths_with(dh, ctx.g.types, ctx.env, ctx.type_own, mut m, ty)
+            let vp = collect_view_paths_with(dh, ctx.g.types, ctx.env, ctx.type_own, mut m, ty, ctx.g.evidence)
             if is_closure_own_root(own) && own.kind_refused is .None && vp.uncut_cl.len() > 0 {
                 if ty_uncut_cl.len() == 0 { ty_uncut_cl = Vec.filled(nt, Vec.new<Vec<blood.PathStep>>()) }
                 ty_uncut_cl[ti] = vp.uncut_cl

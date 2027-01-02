@@ -762,7 +762,7 @@ priv fn check_folded_subplace(
     // directly before collecting view paths: a borrow-free generic holds no handles to alias.
     if !sg_ty_may_borrow(g, env, d, ty) { return false }
     let memo = type_memo_new()
-    let vp = collect_view_paths_with(g.header.hash, g.types, env, d.type_own, mut memo, ty)
+    let vp = collect_view_paths_with(g.header.hash, g.types, env, d.type_own, mut memo, ty, g.evidence)
     let allow_plain = match to {
         .Caller => true
         .Closure => false

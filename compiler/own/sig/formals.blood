@@ -342,11 +342,19 @@ priv fn sg_mut_mark_truncated(types: blood.Types, env: blood.Sigs, m: TypeMemo, 
 /// `mut` or `view` handle, a callable or a scope reference (`TypeQ.Reference`), or a generic `T`
 /// (`TypeQ.HasParam`). Owned data alone (`Vec`, `Option`, `str`, scalars) lends nothing. A walk
 /// that cannot answer (an unopenable nominal, an arity mismatch, past `MAX_TYPE_DEPTH`) says yes.
-priv fn sg_mut_may_lend(dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, home: u32, ty: blood.TyId) -> bool {
+/// With the body's own `evidence`, a `T` it bounds by `std.Storable` is owned data too.
+priv fn sg_mut_may_lend(
+    dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, home: u32, ty: blood.TyId,
+    evidence: Vec<blood.Evidence> = [],
+) -> bool {
     let grants = TypeGrants { def_hash: dh, copy_params: [], clone_params: [], linear_params: [] }
     let stack: Vec<StackFrame> = []
     if tm_is_or(grants, types, env, mut m, TypeQ.Reference, mut stack, home, ty, 1, true) { return true }
-    tm_is_or(grants, types, env, mut m, TypeQ.HasParam, mut stack, home, ty, 1, true)
+    if !tm_is_or(grants, types, env, mut m, TypeQ.HasParam, mut stack, home, ty, 1, true) { return false }
+    if evidence.len() == 0 { return true }
+    let seen: Vec<u32> = []
+    let visits: u64 = 0
+    sg_key_has_unstorable_param(dh, types, env, evidence, mut m, ArgKey { home, ty }, mut seen, 0, mut visits)
 }
 /// Walks `ty` in `m.keys[home]` with generic argument substitution. Returns `true` if the path
 /// cap (`SG_MUT_PATHS`) was hit so the caller marks the root fail-closed; hitting `SG_MUT_DEPTH`
