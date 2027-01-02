@@ -1021,6 +1021,18 @@ priv fn flow_held_words(d: BodyDomains, sc: OriginScratch, read: OwnPathId) -> V
     out
 }
 
+/// What the handle that `path` lies behind borrows. The entry loan of a parameter that is that handle
+/// is left out: a loan on `path` names its place in the parameter itself, and more exactly.
+priv fn flow_lent_behind(d: BodyDomains, loans: LoanTable, sc: OriginScratch, path: OwnPathId) -> Vec<u64> {
+    let out = flow_inherited_words(d, sc, flow_holder_base(d, path))
+    for li in own_bits(out, loans.metas.len()) {
+        let meta = loans.metas[li]
+        if meta.role is .Entry && meta.lender_len == 1u16
+            && own_path_covers(d.tree, loans.lender_pool[meta.lender_off.to_u64()], path) { own_clear(mut out, 0, li) }
+    }
+    out
+}
+
 priv fn flow_sigma(
     g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, oracle: CalleeOracle, loans: LoanTable,
     mut cur: StateCursor, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>,
@@ -1079,6 +1091,12 @@ priv fn flow_sigma(
             } else {
                 let p = out.clone()
                 if moved_anc { live_or(mut p, 0, anc, 0, p.len()) }
+                // What lies behind a handle is the handle's to lend, and where the place holds borrows of
+                // its own (`s[0]` of a `[Name]`), `out` names those alone. A reference that lies there
+                // (`s[0].text`) lends what it borrows itself, and only its own slot is the handle's.
+                if !held && (want_slot || path_handle(d, path) is .Storage) && flow_behind_handle(d, path) {
+                    live_or(mut p, 0, flow_lent_behind(d, loans, cur.origins, path), 0, p.len())
+                }
                 p
             }
             // A concrete `Storage` argument that can hold no reference, open generic, scope frame,

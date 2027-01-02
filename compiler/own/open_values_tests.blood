@@ -161,3 +161,14 @@ test "a reference that a function hands on keeps what it looks into, for one use
         std.test.assert_eq(what, p.verdict, want)
     }
 }
+
+test "what a call takes out of an element keeps the container of the slice" {
+    // `T` has a slot for what it holds, apart from the slice's own. What `f` hands out may be a part of
+    // the element itself, which goes with the container.
+    for (binder, arg) in [("mut T", "mut d[0]"), ("T", "d[0]")] {
+        let head = "<T>(mut b: std.Vec<T>, f: fn($binder) -> [u64], grow: fn(mut std.Vec<T>) -> ())"
+        std.test.assert_eq("$arg, grown before the last read", ov("$head -> u64", "T", "let d = CUT\n let r = f($arg)\n grow(mut b)\n r[0]")?, "live_view")
+        std.test.assert_eq("$arg, grown after it", ov("$head -> u64", "T", "let d = CUT\n let r = f($arg)\n let n = r[0]\n grow(mut b)\n n")?, "accepted")
+        std.test.assert_eq("$arg, handed back", ov("$head -> [u64] from { b }", "T", "let d = CUT\n f($arg)")?, "accepted")
+    }
+}
