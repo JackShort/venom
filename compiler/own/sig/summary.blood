@@ -98,7 +98,7 @@ priv fn sg_static_publishes_ro(
         return true
     }
     let memo = type_memo_new()
-    !view_paths_uncut(g.header.hash, g.types, e, domains.type_own, mut memo, 0u32, rty)
+    !view_paths_uncut(g.header.hash, g.types, e, domains.type_own, mut memo, 0u32, rty, g.evidence)
 }
 
 /// Caller-visible sources of the loans in `words`: an `External` loan's own origin, a frame

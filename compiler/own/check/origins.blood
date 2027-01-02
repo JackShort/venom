@@ -140,7 +140,7 @@ priv fn check_mut_refill_origin(
     if own.has_closure || pown.has_closure || type_has_scope_frame(d, ty) || type_has_scope_frame(d, pty) { return false }
     if g.type_node(pty) is .Some(.Closure | .Fn) | .None { return false }
     let memo = type_memo_new()
-    view_paths_uncut(g.header.hash, g.types, env, d.type_own, mut memo, 0, pty)
+    view_paths_uncut(g.header.hash, g.types, env, d.type_own, mut memo, 0, pty, g.evidence)
 }
 
 /// A loan a callable formal's call lent its result (`flow_callback_captures`): what the closure

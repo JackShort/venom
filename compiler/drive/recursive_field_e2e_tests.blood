@@ -9,6 +9,9 @@ namespace recfield
 enum Tree { Leaf { n: u64 }, Many { items: Vec<Tree> } }
 struct Deep<W> { w: W, tree: Tree, now: u64 }
 struct Json<W> { w: W, tree: std.json.Value, now: u64 }
+enum Of<W> { Leaf(W), Many(Vec<Of<W>>) }
+struct Bag<W> { own: Vec<W>, more: Vec<Bag<W>> }
+struct Kept<W> { tree: Of<W>, bag: Bag<W>, now: u64 }
 
 fn Deep.mark<W: std.Storable>(mut d: Deep<W>) {
     d.now += 1
@@ -18,6 +21,18 @@ fn Deep.mark<W: std.Storable>(mut d: Deep<W>) {
 fn Json.mark<W: std.Storable>(mut d: Json<W>) {
     d.now += 1
     d.tree = std.json.Value.from_u64(d.now)
+}
+fn Kept.add<W: std.Storable>(mut k: Kept<W>, move w: W) {
+    k.now += 1
+    let old = std.mem.replace(mut k.tree, Of.Many([]))
+    k.tree = Of.Many([old, Of.Leaf(move w)])
+}
+/// Keeps a copy of `w` two levels down, where the walk over the type has ended.
+fn Kept.plant<W: std.Storable + std.Clone>(mut k: Kept<W>, w: W) { k.bag.more[0].more[0].own.push(w.clone()) }
+fn add_kept<W: std.Storable>(mut b: std.Box<Kept<W>>, move w: W) { let d = b.view_of_mut(); Kept.add(mut d[0], move w) }
+fn plant_kept<W: std.Storable + std.Clone>(mut b: std.Box<Kept<W>>, w: W) { let d = b.view_of_mut(); Kept.plant(mut d[0], w) }
+fn last<W: std.Storable + std.Clone>(t: Of<W>) -> Option<W> {
+    match t { .Leaf(w) => .Some(w.clone()), .Many(items) => if items.len() == 0 { .None } else { last(items[items.len() - 1]) } }
 }
 fn mark_deep<W: std.Storable>(mut b: std.Box<Deep<W>>) { let d = b.view_of_mut(); Deep.mark(mut d[0]) }
 fn mark_json<W: std.Storable>(mut b: std.Box<Json<W>>) { let d = b.view_of_mut(); Json.mark(mut d[0]) }
@@ -35,6 +50,19 @@ fn wrong() -> u8 {
     let list = [Deep { w: k, tree: Tree.Leaf { n: k }, now: k } for k in 0u64..3u64]
     mark_all(mut list)
     if list[2].now != 3 || !(list[2].tree is .Many { items: a } && a[0] is .Leaf(n) && n == 2) { return 4 }
+    let kept = std.Box.new(Kept {
+        tree: Of.Leaf("the first text lies on the heap too"), now: 1,
+        bag: Bag<str> { own: [], more: [Bag<str> { own: [], more: [Bag<str> { own: [], more: [] }] }] },
+    })
+    add_kept(mut kept, "the second text lies on the heap too".clone())
+    add_kept(mut kept, "the third text lies on the heap too".clone())
+    for k in 0u64..3u64 {
+        let text = "text number $$k, built here and gone after this turn"
+        plant_kept(mut kept, text)
+    }
+    if kept.view().now != 3 || (last(kept.view().tree) ?? "") != "the third text lies on the heap too" { return 5 }
+    let low = kept.view().bag.more[0].more[0].own.clone()
+    if low.len() != 3 || low[0] != "text number 0, built here and gone after this turn" || low[2] != "text number 2, built here and gone after this turn" { return 6 }
     0
 }
 
@@ -51,6 +79,10 @@ struct Json<W> { w: W, tree: std.json.Value, now: u64 }
 fn Json.mark<W: std.Storable>(mut d: Json<W>) { d.now += 1 }
 fn through_box<W: std.Storable>(b: std.Box<Json<W>>) { let d = b.view_of(); Json.mark(mut d[0]) }
 fn through_list<W: std.Storable>(mut b: Vec<Json<W>>) { let d = b.view_of(); Json.mark(mut d[0]) }
+enum Of<W> { Leaf(W), Many(Vec<Of<W>>) }
+struct Kept<W> { tree: Of<W>, now: u64 }
+fn Kept.mark<W: std.Storable>(mut k: Kept<W>) { k.now += 1 }
+fn through_tree<W: std.Storable>(b: std.Box<Kept<W>>) { let d = b.view_of(); Kept.mark(mut d[0]) }
 pub fn main() -> u8 { 0 }
 """
 
@@ -76,7 +108,7 @@ test "e2e: a boxed generic struct with a recursive field is edited in place, nev
             CliInvocation { format: .Compact, ..tgt_inv(ro_db, .Check { names: [] }) }, ro_root, mut ro_lib, ro_id,
         )?
         assert refused.code != 0
-        for name in ["through_box", "through_list"] {
+        for name in ["through_box", "through_list", "through_tree"] {
             assert refused.text.lines().any(|l| l.contains("cannot_mutate_immutable_borrow") && l.contains("recread.$name"))
         }
     }

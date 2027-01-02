@@ -200,3 +200,68 @@ test "a recursive field that holds views still keeps them" {
     let cut = [d.unslotted_cut_roots.contains(blood.Ordinal.of(d.tree.local_roots[i].to_u64())) for i in 0u64..4u64]
     assert cut == [false, false, false, true]
 }
+
+/// Recursive types that hold the type parameter itself, a callable, or both parameters.
+priv const VP_TREE_OF: str = """
+enum TreeOf<W> { Leaf { w: W }, Many { items: std.Vec<TreeOf<W>> } }
+enum Calls<W> { Leaf { w: W }, Call { f: fn(u64) -> u64 }, Many { items: std.Vec<Calls<W>> } }
+struct ListOf<W> { w: W, next: buf<ListOf<W>> }
+struct Bag<W> { own: std.Vec<W>, more: std.Vec<Bag<W>> }
+struct GTree<W> { tree: TreeOf<W>, now: u64 }
+struct GList<W> { list: ListOf<W>, now: u64 }
+struct GCalls<W> { calls: Calls<W>, now: u64 }
+struct GBoth<W, U> { a: TreeOf<W>, b: TreeOf<U>, now: u64 }
+struct GView<W> { tree: TreeOf<W>, name: view str, now: u64 }
+fn mark_tree<W>(mut d: GTree<W>) { d.now += 1u64 }
+fn mark_list<W>(mut d: GList<W>) { d.now += 1u64 }
+fn mark_calls<W>(mut d: GCalls<W>) { d.now += 1u64 }
+fn mark_both<W, U>(mut d: GBoth<W, U>) { d.now += 1u64 }
+fn mark_view<W>(mut d: GView<W>) { d.now += 1u64 }
+fn plant<W>(mut d: GTree<W>, move w: W) { d.tree = TreeOf<W>.Leaf { w } }
+"""
+
+test "a recursive type of a storable T hides no view, one of an open T may" {
+    for (name, mark) in [("GTree", "mark_tree"), ("GList", "mark_list"), ("GView", "mark_view")] {
+        for (bound, want) in [("W: std.Storable", "accepted"), ("W: std.Copy + std.Storable", "accepted"), ("W", "cannot_mutate_immutable_borrow"), ("W: std.Copy", "cannot_mutate_immutable_borrow")] {
+            let got = vp_tree("${VP_TREE_OF}fn run<${bound}>(mut b: std.Vec<${name}<W>>) { let d = vom(mut b); ${mark}(mut d[0u64]) }", ".run")?
+            assert "$name $bound: $got" == "$name $bound: $want"
+        }
+    }
+    for (src, want) in [
+        ("fn run<W: std.Storable>(mut b: std.Vec<GTree<W>>, move w: W) { let d = vom(mut b); plant(mut d[0u64], move w) }", "accepted"),
+        ("fn run<W: std.Storable>(move b: std.Vec<GTree<W>>) -> std.Vec<GTree<W>> { let d = vom(mut b); d[0u64].now = 1u64; b }", "accepted"),
+        // A bare `fn` in the recursion catches nothing, so it hides no view.
+        ("fn run<W: std.Storable>(mut b: std.Vec<GCalls<W>>) { let d = vom(mut b); mark_calls(mut d[0u64]) }", "accepted"),
+        // One open `U` beside it is enough to hide one.
+        ("fn run<W: std.Storable, U>(mut b: std.Vec<GBoth<W, U>>) { let d = vom(mut b); mark_both(mut d[0u64]) }", "cannot_mutate_immutable_borrow"),
+        ("fn run<W: std.Storable, U: std.Storable>(mut b: std.Vec<GBoth<W, U>>) { let d = vom(mut b); mark_both(mut d[0u64]) }", "accepted"),
+        // Nothing of it makes a read-only borrow writable, or ends a lend early.
+        ("fn run<W: std.Storable>(b: std.Vec<GTree<W>>) { let d = vo(b); mark_tree(mut d[0u64]) }", "cannot_mutate_immutable_borrow"),
+        ("fn run<W: std.Storable>(mut b: std.Vec<GTree<W>>) { let d = vo(b); d[0u64].now = 1u64 }", "cannot_mutate_immutable_borrow"),
+        ("fn see<W>(t: view TreeOf<W>) {}\nfn run<W: std.Storable>(mut b: std.Vec<GTree<W>>, move w: W) { let d = vom(mut b); let t: view TreeOf<W> = d[0u64].tree; plant(mut d[0u64], move w); see(t) }", "live_view"),
+    ] {
+        let got = vp_tree("${VP_TREE_OF}${src}", ".run")?
+        assert "$src: $got" == "$src: $want"
+    }
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${VP_TREE}${VP_TREE_OF}fn at<W: std.Storable, U>(a: GTree<W>, b: GList<W>, c: GTree<U>, d: GCalls<W>, e: GBoth<W, U>, f: GTree<view u64>, g: GTree<std.Option<W>>, h: GTree<(W, U)>) {}", ".at")?
+    assert p.verdict == "accepted"
+    let d = build_body_domains_with(p.cfg, p.env, p.callees)?
+    let cut = [d.unslotted_cut_roots.contains(blood.Ordinal.of(d.tree.local_roots[i].to_u64())) for i in 0u64..8u64]
+    assert cut == [false, false, true, false, true, true, false, true]
+}
+
+test "a copy kept deep in a recursive type still counts as kept" {
+    // An instance may fill a storable `W` with a `str`, whose copy shares the caller's text: wherever
+    // the copy of `x` goes, `x` is no argument that the call gives back.
+    for src in [
+        "fn keep<W: std.Copy + std.Storable>(mut t: std.Vec<W>, x: W) { std.buf_push<W>(mut t.items, x) }",
+        "fn keep<W: std.Copy + std.Storable>(mut t: TreeOf<W>, x: W) { t = TreeOf<W>.Leaf { w: x } }",
+        "fn keep<W: std.Copy + std.Storable>(mut t: Bag<W>, x: W) { std.buf_push<W>(mut t.more.items[0u64].more.items[0u64].own.items, x) }",
+        "fn keep<W: std.Copy + std.Storable>(mut t: ListOf<W>, x: W) { t.next[0u64].next[0u64].w = x }",
+    ] {
+        let p = compile_probe_closed("${STRICT_STD}${P0_STD}${VP_TREE}${VP_TREE_OF}${src}", ".keep")?
+        assert "$src: ${p.verdict}" == "$src: accepted"
+        let sig = check_body_full(p.cfg.clone(), p.env, p.callees, .None)?.facts.sig
+        assert "$src: ${sig.transient.contains(1u32)}" == "$src: false"
+    }
+}

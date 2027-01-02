@@ -941,7 +941,7 @@ priv fn root_view_paths_uncut(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains,
     if ti >= g.types.nodes.len() { return false }
     if cache.len() == 0 { cache = Vec.filled(g.types.nodes.len(), .None) }
     if cache[ti] is .Some(cached) { return cached }
-    let open = view_paths_uncut(g.header.hash, g.types, env, d.type_own, mut memo, 0, rty)
+    let open = view_paths_uncut(g.header.hash, g.types, env, d.type_own, mut memo, 0, rty, g.evidence)
     cache[ti] = .Some(open)
     open
 }
@@ -1014,7 +1014,7 @@ priv fn row_keeps(g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, mut cac
     let .Some(at) = own_project_key(dh, g.types, env, mut memo, ty, row.into_steps) else { return .Callback }
     let seen: Vec<u32> = []
     let visits: u64 = 0
-    if !sg_key_has_unstorable_param(g, env, mut memo, at, mut seen, 0, mut visits) { return .Nothing }
+    if !sg_key_has_unstorable_param(dh, g.types, env, g.evidence, mut memo, at, mut seen, 0, mut visits) { return .Nothing }
     if sg_key_may_be_scope_frame(dh, g.types, env, mut memo, mut cache, at)
         || key_has_origin(dh, g.types, env, mut memo, mut cache, at, .Task) { .Callback } else { .Borrows }
 }

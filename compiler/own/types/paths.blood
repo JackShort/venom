@@ -193,7 +193,7 @@ priv fn tm_view_node(nodes: Vec<blood.TyNode>, i: u64) -> ViewNode {
 
 /// Shared read-only tables passed across recursive `collect_view_paths_walk` frames.
 @derive(Copy)
-priv struct ViewWalkCtx { priv dh: view blood.Hash, priv types: view blood.Types, priv env: view blood.Sigs, priv type_own: view Vec<TypeOwn>, priv stop_on_cut: bool = false }
+priv struct ViewWalkCtx { priv dh: view blood.Hash, priv types: view blood.Types, priv env: view blood.Sigs, priv type_own: view Vec<TypeOwn>, priv evidence: view Vec<blood.Evidence>, priv stop_on_cut: bool = false }
 
 /// Per-frame type coordinate and traversal flags for `collect_view_paths_walk`.
 @derive(Copy)
@@ -229,13 +229,14 @@ priv fn ElemFold.direct_cut(fold: ElemFold) -> WalkCut {
     if fold is .BehindView { .Slotted } else { .Unslotted }
 }
 
-/// Outcome of opening one nominal view node: cut, scope-reference leaf, or a readable row.
+/// Outcome of opening one nominal view node: cut, a type the walk is already in, scope-reference
+/// leaf, or a readable row.
 @derive(Copy)
-priv enum OpenNominal { Cut, ScopeRef, Ready { id: u32, row: u32 } }
+priv enum OpenNominal { Cut, Again, ScopeRef, Ready { id: u32, row: u32 } }
 
 priv fn open_view_nominal(ctx: ViewWalkCtx, mut m: TypeMemo, a: ArgKey, pos: ViewWalkPos, stack: Vec<ViewVisit>) -> OpenNominal {
     let id = try { tm_open(ctx.dh, ctx.types, ctx.env, 0, mut m, a)? } catch { blood.Unsupported => return .Cut }
-    if view_visited(stack, id, pos.seen_elem) { return .Cut }
+    if view_visited(stack, id, pos.seen_elem) { return .Again }
     let ki = id.to_u64()
     let row = match m.keys[ki].table {
         .Sig(row) => row
@@ -360,6 +361,11 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
         ViewNode.Nominal => {
             match open_view_nominal(ctx, mut m, a, pos, stack) {
                 .Cut => cut = pos.fold.direct_cut()
+                // A `Tree<W>` of `W: std.Storable` owns all it reaches: the places below its recursion
+                // hide no view that a slot above them would have to keep.
+                .Again => if sg_mut_may_lend(ctx.dh, ctx.types, ctx.env, mut m, a.home, a.ty, ctx.evidence) {
+                    cut = pos.fold.direct_cut()
+                }
                 .ScopeRef => { out.push(prefix.clone()); return .Clean }
                 .Ready { id, row } => {
                     let scope = m.keys[id.to_u64()].scope
@@ -430,14 +436,15 @@ priv struct ViewPaths {
 /// Like `collect_view_paths`, also recording non-root, non-element closure-own concrete
 /// aggregate prefixes whose own subtree completed uncut (before any `MAX_VIEW_PATHS` cutoff or
 /// refusal), cut/collapsed `Slice`/`Mut` prefixes, whether the walk was cut, and whether an
-/// unslotted non-`view` cut reached the root.
-priv fn collect_view_paths_with(dh: blood.Hash, types: blood.Types, env: blood.Sigs, type_own: Vec<TypeOwn>, mut m: TypeMemo, ty: blood.TyId) -> ViewPaths {
+/// unslotted non-`view` cut reached the root. `evidence` is the body's own, whose `std.Storable`
+/// bounds let a recursive type of such a `T` end the walk clean; without it every `T` may hold a view.
+priv fn collect_view_paths_with(dh: blood.Hash, types: blood.Types, env: blood.Sigs, type_own: Vec<TypeOwn>, mut m: TypeMemo, ty: blood.TyId, evidence: Vec<blood.Evidence> = []) -> ViewPaths {
     let out: Vec<Vec<blood.PathStep>> = []
     let uncut_cl: Vec<Vec<blood.PathStep>> = []
     let cut_slots: Vec<Vec<blood.PathStep>> = []
     let prefix: Vec<blood.PathStep> = []
     let stack: Vec<ViewVisit> = []
-    let ctx = ViewWalkCtx { dh, types, env, type_own }
+    let ctx = ViewWalkCtx { dh, types, env, type_own, evidence }
     let wc = collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: 0, ty, seen_elem: false, in_cl_own: true, depth: 0 }, false, mut prefix, mut stack, mut out, mut uncut_cl, mut cut_slots)
     let cut = !(wc is .Clean)
     let root_cut = wc is .Unslotted && out.len() < MAX_VIEW_PATHS
@@ -449,18 +456,18 @@ priv fn collect_view_paths_with(dh: blood.Hash, types: blood.Types, env: blood.S
 }
 
 /// Returns the collected view paths for `ty` and whether the walk was cut (matching `!view_paths_uncut`).
-priv fn collect_view_paths(dh: blood.Hash, types: blood.Types, env: blood.Sigs, type_own: Vec<TypeOwn>, mut m: TypeMemo, ty: blood.TyId) -> (Vec<Vec<blood.PathStep>>, bool) {
-    let vp = collect_view_paths_with(dh, types, env, type_own, mut m, ty)
+priv fn collect_view_paths(dh: blood.Hash, types: blood.Types, env: blood.Sigs, type_own: Vec<TypeOwn>, mut m: TypeMemo, ty: blood.TyId, evidence: Vec<blood.Evidence> = []) -> (Vec<Vec<blood.PathStep>>, bool) {
+    let vp = collect_view_paths_with(dh, types, env, type_own, mut m, ty, evidence)
     (vp.paths, vp.cut)
 }
 
 /// Whether `collect_view_paths` visits `ty` at `home` without cutting at `MAX_VIEW_PATHS`,
 /// `MAX_TYPE_DEPTH`, a recursive nominal, or an unreadable type node.
-priv fn view_paths_uncut(dh: blood.Hash, types: blood.Types, env: blood.Sigs, type_own: Vec<TypeOwn>, mut m: TypeMemo, home: u32, ty: blood.TyId) -> bool {
+priv fn view_paths_uncut(dh: blood.Hash, types: blood.Types, env: blood.Sigs, type_own: Vec<TypeOwn>, mut m: TypeMemo, home: u32, ty: blood.TyId, evidence: Vec<blood.Evidence> = []) -> bool {
     let out: Vec<Vec<blood.PathStep>> = []
     let prefix: Vec<blood.PathStep> = []
     let stack: Vec<ViewVisit> = []
-    let ctx = ViewWalkCtx { dh, types, env, type_own, stop_on_cut: true }
+    let ctx = ViewWalkCtx { dh, types, env, type_own, evidence, stop_on_cut: true }
     !collect_view_paths_walk(ctx, mut m, ViewWalkPos { home, ty, seen_elem: false, in_cl_own: true, depth: 0 }, mut prefix, mut stack, mut out) && out.len() < MAX_VIEW_PATHS
 }
 

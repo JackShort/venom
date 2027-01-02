@@ -101,7 +101,7 @@ priv fn sg_value_parts(
     let found: Vec<Vec<blood.PathStep>> = []
     let prefix: Vec<blood.PathStep> = []
     let stack: Vec<ViewVisit> = []
-    let ctx = ViewWalkCtx { dh, types: g.types, env, type_own: domains.type_own, stop_on_cut: true }
+    let ctx = ViewWalkCtx { dh, types: g.types, env, evidence: g.evidence, type_own: domains.type_own, stop_on_cut: true }
     // Below an element the places of the body keep no second `Element` step.
     let inside = steps.any({ s => s is .Element })
     let pos = ViewWalkPos { home: at.home, ty: at.ty, seen_elem: inside, in_cl_own: false, depth: 0 }
