@@ -1048,6 +1048,44 @@ priv fn flow_seed_inside(ctx: FlowLoanCtx, defs: Vec<Option<blood.cfg.OpId>>, oi
     }
 }
 
+/// One row of a call's summary that lends a slice to write: where the slice lies, and its lenders.
+priv struct LentSliceRow {
+    /// `std.u32.MAX` for an escape row, `0` for a row of the result (`SlotSeedKey.group`).
+    priv group: u32
+    priv row: u32
+    priv base: OwnPathId
+    priv ty: blood.TyId
+    priv steps: view Vec<blood.PathStep>
+    priv sources: view Vec<blood.OriginSource>
+}
+
+/// Notes the sources of row `at` whose place holds nothing the slice itself could be
+/// (`LoanTable.elem_held`). The callee's signature cannot tell a handle it found in an element from
+/// the cells it cut the slice from: `fn all<T>(mut v: Vec<T>) -> [T]` says both of a `T`. The
+/// caller's types can: no `view str` leads to a `[Name]`. An element of plain bits is left out, as
+/// std reads the same cells as other numbers, and so is a slice whose elements have no slot of their
+/// own to keep the loans on.
+priv fn flow_seed_elem_held(ctx: FlowLoanCtx, mut memo: TypeMemo, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, at: LentSliceRow, mut loans: LoanTable) {
+    let (g, env, d) = (ctx.g, ctx.env, ctx.d)
+    let into = flow_extend(d, at.base, at.steps) ?? return
+    if path_handle(d, into) != HandleKind.Slice || d.path_view_slot[blood.Ordinal.index(into)] is .None
+        || flow_path_folded(d, into) || !flow_path_slice_elem_can_hold(d, g, into)
+        || !d.tree.child_lists[blood.Ordinal.index(into)].any({ c => flow_has_slot(d, c) }) { return }
+    let elem = at.steps.to_owned()
+    elem.push(blood.PathStep.Element)
+    let want = own_project_key(g.header.hash, g.types, env, mut memo, at.ty, elem) ?? return
+    for si in 0..at.sources.len() {
+        // What the slice is cut from is lent by the place itself, above whatever lies in it.
+        let .Some(p) = at.sources[si].param() else { continue }
+        if !at.sources.any({ s => s is .Storage { input, steps } && input == p.input && sg_steps_prefix(steps, p.steps) }) { continue }
+        let .Path { input, steps, .. } = resolve_param_source_path(g, d, loans, id, args, at.sources[si]) else { continue }
+        let from = own_project_key(g.header.hash, g.types, env, mut memo, sg_arg_ty(g, args[input]), steps) ?? continue
+        if flow_ty_leads_to(g, env, mut memo, from, want) { continue }
+        if loans.elem_held.len() == 0 { loans.elem_held = Vec.filled(g.ops.rows.len(), Vec.new<SlotSeedKey>()) }
+        loans.elem_held[blood.Ordinal.index(id)].push(SlotSeedKey { group: at.group, row: at.row, src: si.to_u32() })
+    }
+}
+
 /// Seeds `result_origins` and `escapes` loans (plus `slot_row_exact`, `slot_sources`,
 /// `esc_trunc_rows`, `esc_folded`, `esc_open_rows`, `esc_bare_rows`, and `esc_inside`) from `sig`
 /// for `op`.
@@ -1087,6 +1125,25 @@ priv fn flow_seed_op_summary_loans(ctx: FlowLoanCtx, defs: Vec<Option<blood.cfg.
         }
     }
     let args = oracle_op_args(ctx.g, ctx.oracle, oi)
+    if op is .Call { dst, args: raw, .. } {
+        let call_args = oracle_call_args(ctx.oracle, oi, raw)
+        if sig.result_origins.len() > 0 && flow_root(ctx.d, blood.cfg.Root.Temp { temp: dst }) is .Some(base) {
+            for ri in 0..sig.result_origins[0].len() {
+                let row = sig.result_origins[0][ri]
+                if row.kind is .Mut {
+                    flow_seed_elem_held(ctx, mut esc_memo, id, call_args, LentSliceRow { group: 0, row: ri.to_u32(), base, ty: ctx.g.temp_ty(dst), steps: row.out_steps, sources: row.sources }, mut loans)
+                }
+            }
+        }
+        for ri in 0..sig.escapes.len() {
+            let row = sig.escapes[ri]
+            if !(row.kind is .Mut) || !(row.transfer is .Borrow | .StoreBehind) || row.into_param.to_u64() >= call_args.len() { continue }
+            let into = call_args[row.into_param.to_u64()]
+            if flow_arg_path(ctx.g, ctx.d, into) is .Some(base) {
+                flow_seed_elem_held(ctx, mut esc_memo, id, call_args, LentSliceRow { group: std.u32.MAX, row: ri.to_u32(), base, ty: sg_arg_ty(ctx.g, into), steps: row.into_steps, sources: row.sources }, mut loans)
+            }
+        }
+    }
     let cut_mut = match op {
         blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.SliceSub, args: cut } => cut.len() > 0 && flow_cut_mut(ctx.g, loans, defs, cut[0])
         _ => false

@@ -757,6 +757,11 @@ priv struct HandleReach {
     priv inner_elems: Vec<ArgKey> = []
     priv inner_text: bool = false
     priv inner_bytes: bool = false
+    /// A callable, whose type names nothing of what it caught.
+    priv callable: bool = false
+    /// A `std.Storable` type parameter of the body's own: it owns what it reaches, but an instance
+    /// may fill it with a `str`.
+    priv storable: bool = false
     priv cut: bool = false
 }
 /// Whether `key` may be `u8` (after unwrapping refinements), failing closed on unreadable nodes.
@@ -800,7 +805,9 @@ priv fn flow_handle_reach_step(
     let behind = !(stage is .Outer)
     if stage is .Inside { out.inner.push(ut) }
     match node {
-        .Unit | .Never | .Bool | .Int | .Float | .Simd | .Fn => ()
+        .Unit | .Never | .Bool | .Int | .Float | .Simd => ()
+        .Fn => out.callable = true
+        .Param { index } if ut.home == 0 && type_param_storable(g.types, env, g.evidence, index) => out.storable = true
         .Param | .Infer | .Closure => return false
         .Str => {
             if behind {
@@ -857,7 +864,7 @@ priv fn flow_ty_looks_inside(
     if !(held_stage is .Outer) {
         flow_handle_reach(g, env, mut memo, ty, held_stage, mut reach)
     }
-    if reach.cut || (reach.text && reach.inner_text) { return true }
+    if reach.cut || reach.storable || (reach.text && reach.inner_text) { return true }
     let dh = g.header.hash
     for s in reach.slices {
         if (reach.inner_bytes || reach.text) && flow_ty_may_be_u8(dh, g.types, env, mut memo, s) {
@@ -878,6 +885,22 @@ priv fn flow_ty_looks_inside(
             if flow_ty_match(dh, g.types, env, mut memo, r, e, .May, 0) { return true }
         }
     }
+    false
+}
+/// Whether a handle in a value of type `from` may lead to a `want`, wherever one lies behind it: a
+/// `[Node]` in a `Node` does, a `view str` in a `Name` leads to no `Name`. Yes for a callable and
+/// where the walk gives up.
+priv fn flow_ty_leads_to(
+    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, from: ArgKey, want: ArgKey,
+) -> bool {
+    let reach = HandleReach {}
+    flow_handle_reach(g, env, mut memo, from, .Outer, mut reach)
+    if reach.cut || reach.callable { return true }
+    let dh = g.header.hash
+    for at in reach.slices { if flow_ty_match(dh, g.types, env, mut memo, at, want, .May, 0) { return true } }
+    for at in reach.refs { if flow_ty_match(dh, g.types, env, mut memo, at, want, .May, 0) { return true } }
+    for at in reach.inner { if flow_ty_match(dh, g.types, env, mut memo, at, want, .May, 0) { return true } }
+    for at in reach.inner_elems { if flow_ty_match(dh, g.types, env, mut memo, at, want, .May, 0) { return true } }
     false
 }
 /// What `targets` (at `target_steps`) can hold besides another copy of the handle at
