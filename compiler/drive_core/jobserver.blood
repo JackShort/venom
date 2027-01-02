@@ -659,10 +659,15 @@ pub fn jobserver_try_acquire_fd(pool: JobPool) -> JobAcquire needs { std.os.Libc
     if saw_busy { .Busy } else { .Unsupported }
 }
 
-/// Releases one slot descriptor returned by [[jobserver_try_acquire_fd]].
+/// Releases one slot descriptor returned by [[jobserver_try_acquire_fd]]. It unlocks before it closes:
+/// the lock belongs to the open file, and a child that is just starting, or that failed to start and
+/// isn't gone yet, has a copy of the descriptor that would hold the slot for a moment longer.
 pub fn jobserver_release_fd(raw_fd: i32) needs { std.os.Libc } {
     if raw_fd >= 0i32 {
-        std.os.close_quiet(std.os.from_raw(raw_fd))
+        let fd = std.os.from_raw(raw_fd)
+        // Where this fails, closing is what gives the lock back.
+        std.os.flock(fd, .Unlock) ?? ()
+        std.os.close_quiet(move fd)
     }
 }
 

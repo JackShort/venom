@@ -415,10 +415,11 @@ test "jobserver: SIGKILL on separate holder process releases slot immediately (z
         let reclaimed = js_test_fd(jobserver_try_acquire_fd(pool))
         assert reclaimed >= 0i32
         // Verify O_CLOEXEC with a live exec'd child blocked on stdin: spawn /bin/cat while holding
-        // `reclaimed`, release it, reacquire the slot, then write "ok" + close stdin and confirm
+        // `reclaimed`, close it (`jobserver_release_fd` would also unlock what a child had
+        // inherited), reacquire the slot, then write "ok" + close stdin and confirm
         // exit 0 with exact echoed stdout (proving the child stayed alive and read the payload).
         let sleeper = std.sys.spawn_stdin(std.sys.command("/bin/cat"))?
-        jobserver_release_fd(reclaimed)
+        std.os.close_quiet(std.os.from_raw(reclaimed))
         let while_alive = js_test_fd(jobserver_try_acquire_fd(pool))
         let wrote_ok = (try std.sys.PipeChild.write_all(mut sleeper, "ok")).is_ok()
         let s_out = (try std.sys.PipeChild.close(move sleeper)).ok()
@@ -428,6 +429,30 @@ test "jobserver: SIGKILL on separate holder process releases slot immediately (z
         }
         assert wrote_ok && child_ok && while_alive >= 0i32
         jobserver_release_fd(while_alive)
+    }
+}
+
+test "jobserver: a released slot is free at once, also right after a child that failed to start" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let base = std.os.temp_dir(js_test_temp_root(), "blood-js-release")?
+        defer { std.os.remove_all(base) ?? () }
+        let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+        let pool = jobserver_open_in("${base}${sep}slots", 1u64)
+        defer jobserver_close(pool)
+        let missing = "${base}${sep}no-such-program"
+        let still_taken = 0u64
+        for _ in 0u64..1_500u64 {
+            let fd = js_test_fd(jobserver_try_acquire_fd(pool))
+            if fd < 0i32 {
+                still_taken = still_taken + 1u64
+                continue
+            }
+            let started = try std.sys.Process.run_status(std.sys.command(missing))
+            jobserver_release_fd(fd)
+            assert started is .Err(_)
+        }
+        std.test.assert_msg(still_taken == 0u64, "slot still taken after $still_taken of 1500 releases")
     }
 }
 
