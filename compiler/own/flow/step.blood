@@ -275,11 +275,11 @@ priv fn flow_call_errors(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, id:
 /// A `T` of the callee's own behind one (`LoanTable.open_behind`) takes what the source's place holds
 /// instead of the loan on that place, as behind a local reference (`flow_lend_held`): a copy made of
 /// it then borrows nothing of the container. Only shared lenders can stand in for that loan, as for a
-/// `Held` source (`flow_sigma`).
+/// `Held` source (`flow_sigma`). One whose references have rows of their own takes theirs alone.
 priv fn flow_lay_result(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut cur: StateCursor, id: blood.cfg.OpId, args: Vec<blood.cfg.Arg>, source: blood.OriginSource, want_slot: bool, into: OwnPathId, bits: Vec<u64>) {
     let oi = blood.Ordinal.index(id)
     if oi >= loans.open_behind.len() || loans.open_behind[oi].len() == 0 || !(source is .Storage) {
-        flow_path_add_tree(d, mut cur.origins, into, bits)
+        flow_add_result_tree(d, loans, mut cur, oi, into, bits)
         return
     }
     let n = loans.metas.len()
@@ -297,7 +297,7 @@ priv fn flow_lay_result(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut 
     }
     let held = if place is .Some(path) { flow_held_words(d, cur.origins, flow_read_path(d, path)) } else { [] }
     if !held.any(|x| x != 0) || !flow_all_shared(loans, held) {
-        flow_path_add_tree(d, mut cur.origins, into, bits)
+        flow_add_result_tree(d, loans, mut cur, oi, into, bits)
         return
     }
     live_or(mut kept, 0, held, 0, kept.len())
@@ -306,8 +306,38 @@ priv fn flow_lay_result(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut 
         flow_path_add_tree(d, mut cur.origins, into, kept)
         return
     }
-    flow_path_add_tree(d, mut cur.origins, into, bits, .Slot, open)
+    flow_add_result_tree(d, loans, mut cur, oi, into, bits, open)
     for at in open { if own_path_covers(d.tree, into, at) { flow_path_add_tree(d, mut cur.origins, at, kept) } }
+}
+/// Every view slot of the result of call `oi` at or under `into`, but for those at or under a place in
+/// `except` and those that have rows of their own (`LoanTable.open_values`).
+priv fn flow_add_result_tree(d: BodyDomains, loans: LoanTable, mut cur: StateCursor, oi: u64, into: OwnPathId, bits: Vec<u64>, except: Vec<OwnPathId> = []) {
+    if oi >= loans.open_values.len() || loans.open_values[oi].len() == 0 {
+        flow_path_add_tree(d, mut cur.origins, into, bits, .Slot, except)
+        return
+    }
+    let skip = except.clone()
+    for at in loans.open_values[oi] { if !own_path_covers(d.tree, at, into) { skip.push(at) } }
+    flow_path_add_tree(d, mut cur.origins, into, bits, .Slot, skip)
+}
+/// A write in place to what a reference in a told value (`LoanTable.open_values`) looks at goes through
+/// the slice or `mut` above that value as well, so that one holds the writable loans of call `oi` in
+/// `bits` too. Without them a plain field beside the reference (`d[0].count` by `d[0].name`) would seem
+/// to be reached past them.
+priv fn flow_lend_through(d: BodyDomains, loans: LoanTable, mut cur: StateCursor, oi: u64, into: OwnPathId, bits: Vec<u64>) {
+    if oi >= loans.open_values.len() { return }
+    for at in loans.open_values[oi] {
+        if !own_path_covers(d.tree, at, into) { continue }
+        let above = flow_holder_base(d, at)
+        if above == at || path_handle(d, above) == HandleKind.Storage { return }
+        let own = Vec.filled(bits.len(), 0u64)
+        for lid in loans.op_loans[oi] {
+            let li = blood.Ordinal.index(lid)
+            if own_bit(bits, 0, li) && loans.metas[li].kind is .Mut { own_set(mut own, 0, li) }
+        }
+        flow_path_add(d, mut cur.origins, above, own)
+        return
+    }
 }
 priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: LoanTable, oracle: CalleeOracle, mut cur: StateCursor, id: blood.cfg.OpId, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>) {
     // A plain-bits result holds no borrow, whatever the callee's generic `T` result may hold
@@ -398,10 +428,11 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
                             }
                             let held = flow_read_words(d, cur.origins, flow_read_path(d, arg))
                             live_or(mut held, 0, flow_inherited_words(d, cur.origins, arg), 0, held.len())
-                            flow_path_add_tree(d, mut cur.origins, deref, held)
+                            flow_add_result_tree(d, loans, mut cur, oi, deref, held)
                         } else {
                             flow_lay_result(g, d, loans, mut cur, id, args, source, want_slot, into, bits)
                         }
+                        flow_lend_through(d, loans, mut cur, oi, into, bits)
                     }
                 }
             }
