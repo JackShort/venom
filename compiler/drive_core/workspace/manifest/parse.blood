@@ -145,6 +145,11 @@ pub struct LinkSpec {
     lib_dirs: Vec<str> = []
     frameworks: Vec<str> = []
     ld_flags: Vec<str> = []
+    /// The command that makes this section's `libs`. Nothing runs it: the refusal that names a
+    /// library no directory holds prints it (`native_link_refusal`).
+    made_by: str = ""
+    /// Which package asked for each of a merged link's `libs`. Never written in a manifest.
+    lib_askers: Vec<NativeLibAsker> = []
     units: Vec<NativeUnitGroup> = []
     /// Packages whose FFI symbols this link checked, including those with no C sources.
     ffi_packages: Vec<str> = []
@@ -189,6 +194,15 @@ pub struct WinResMeta {
 /// may reference Blood `@c_fn`/`@export` symbols directly by C name.
 pub fn LinkSpec.has_native_code(l: LinkSpec) -> bool {
     l.c_sources.len() != 0 || l.libs.len() != 0 || l.frameworks.len() != 0 || l.ld_flags.len() != 0
+}
+
+/// The package section that put `lib` into a merged link: where it says the library lies and the
+/// command it says makes it.
+pub struct NativeLibAsker {
+    lib: str
+    pkg: str
+    lib_dirs: Vec<str> = []
+    made_by: str = ""
 }
 
 /// One package's share of a merged native link: the `c_sources` it declares and the only
@@ -724,10 +738,11 @@ priv fn pkg_link_entry(
     let allow: Vec<str> = match mode {
         .Entry => [
             "target", "c_sources", "include_dirs", "c_flags",
-            "libs", "lib_dirs", "frameworks", "ld_flags",
+            "libs", "lib_dirs", "frameworks", "ld_flags", "made_by",
         ]
         .Section => [
-            "c_sources", "include_dirs", "c_flags", "libs", "lib_dirs", "frameworks", "ld_flags",
+            "c_sources", "include_dirs", "c_flags",
+            "libs", "lib_dirs", "frameworks", "ld_flags", "made_by",
         ]
     }
     let link = pkg_fields(tree, id, "Link", allow, .Some(field.clone()))?
@@ -747,7 +762,22 @@ priv fn pkg_link_entry(
         lib_dirs: pkg_link_strs(tree, link, target, "lib_dirs")?,
         frameworks: pkg_link_strs(tree, link, target, "frameworks")?,
         ld_flags: pkg_link_strs(tree, link, target, "ld_flags")?,
+        made_by: pkg_link_made_by(tree, link)?,
     }
+}
+
+/// A `Link`'s `made_by`: one line without control bytes, since a refusal prints it as it stands.
+priv fn pkg_link_made_by(tree: blood.Surface, fields: Vec<blood.SurfaceExprField>) -> str fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, "made_by") else { return "" }
+    let v = pkg_text(tree, id, "made_by")?
+    let plain = for i in 0..v.len() { let b = v.byte(i); if b < 32 || b == 127 { break false } } else { true }
+    if v.trim() == "" || !plain {
+        fail .WrongShape {
+            at: tree.exprs[id.index()].span, field: "made_by",
+            want: "one line: the command that makes the libraries",
+        }
+    }
+    v
 }
 
 /// One `Link` list, every entry accepted by `pkg_link_ok` for `name` under `target`.

@@ -174,8 +174,12 @@ priv fn requires_native(tier: blood.query.TestTier, process: bool, abi: blood.qu
 
 /// Whether `p`, `tier`, `process`, and `abi` require native execution (forbidding VM execution).
 pub fn must_run_native(p: TestPolicy, tier: blood.query.TestTier, process: bool, abi: blood.query.TestCasePlan) -> bool {
-    requires_native(tier, process, abi) ||
-        p.sanitized ||
+    requires_native(tier, process, abi) || p.forces_native()
+}
+
+/// Whether `p` runs every test natively, whatever the test is.
+pub fn TestPolicy.forces_native(p: TestPolicy) -> bool {
+    p.sanitized ||
         p.sanitizer.is_enabled() ||
         p.effective_release() ||
         p.effective_guard().enabled() ||

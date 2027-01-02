@@ -1,0 +1,55 @@
+/// End-to-end coverage for a native library that isn't there. A build and a test run name it, its
+/// package and the command that makes it before they check or compile anything.
+namespace blood.drive
+
+/// Whoever checks this program reports its type error, so a refusal for the library came first.
+priv const MISSING_LIBRARY_MAIN: str = """
+namespace nolib
+
+fn wrong() -> u64 { "not a number" }
+pub fn main() -> u8 { wrong().to_u8() }
+test "never checked" { assert wrong() == 0u64 }
+"""
+
+priv fn missing_library_manifest(link: str) -> str {
+    "Package { name: \"nolib\", entry: \"nolib.main\", ffi: Ffi { symbols: [], common: Link { $link } } }\n"
+}
+
+test "e2e: a missing native library is named before anything is checked or compiled" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-missing-library")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let (root, db, std_lib, std_id) = sc_stage(dir, "nolib", MISSING_LIBRARY_MAIN)?
+        b2b_put(root, "package.blood", missing_library_manifest(
+            "lib_dirs: [\"lib\"], libs: [\"pthread\", \"no_such_lib_a\", \"no_such_lib_b\"], made_by: \"./tools/fetch.sh\"",
+        ))
+        std.os.mkdir_all("$root/lib")?
+        let build = CliInvocation { format: .Compact, ..tgt_inv(db, .Build { entry: "nolib.main", out: "$dir/out", dev: true }) }
+        let refused = tgt_run_with_std(build, root, mut std_lib, std_id)?
+        assert refused.code != 0
+        for lib in ["no_such_lib_a", "no_such_lib_b"] {
+            assert refused.text.lines().any(|l| l.contains("package `nolib` links `$lib`, but there is no such library in ") && l.contains("lib; `./tools/fetch.sh` makes it"))
+        }
+        assert !refused.text.contains("pthread") && !refused.text.contains("not a number")
+
+        // A release run links every test, so it refuses before the check. So does a second one.
+        let disk = blood.drive_core.system_disk()
+        let req = TestRequest { engine: .Native, release: true }
+        for _ in 0..2u64 {
+            let inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: req.clone() } }
+            let prof = blood.drive_core.RunProfile.off()
+            let r = k2_test_checkout(mut disk, inv, req, root, root, mut std_lib, std_id, mut prof)?
+            assert r.choices.len() == 1 && r.refused == 1 && r.executed == 0 && r.exec_checks == 0
+            let why = r.choices[0].refusal.clone() ?? ""
+            assert why.contains("no_such_lib_a") && why.contains("no_such_lib_b") && why.contains("`./tools/fetch.sh` makes it")
+        }
+
+        // With a file of each name in place nothing is missing, and the program's own mistake shows.
+        for lib in ["no_such_lib_a", "no_such_lib_b"] { b2b_put(root, "lib/lib$lib.a", "!<arch>\n") }
+        let checked = tgt_run_with_std(build, root, mut std_lib, std_id)?
+        assert checked.code != 0 && !checked.text.contains("no_such_lib") && checked.text.contains("nolib.wrong")
+    }
+}

@@ -126,11 +126,7 @@ priv fn lp_preflight(
     }
     if !apple && eff_spec.inputs.frameworks.len() > 0 { return .None }
     if !windows && eff_spec.inputs.win_res is .Some { return .None }
-    let lib_os: NativeLibOs = match parsed_target.obj_format() {
-        .MachO => .Apple
-        .Coff => .Windows
-        .Elf | .Wasm => .Elf
-    }
+    let lib_os = lp_lib_os(parsed_target)
 
     let nplan_opt: Option<NativePlan> = if eff_spec.c_sources.len() > 0 {
         // Only flags the shared `c_flags` allowlist admits earn a proof: one list decides what a
@@ -696,20 +692,33 @@ priv fn lp_resolve_search_dirs(
     } else {
         .None
     }
-    let sys_dirs: Vec<str> = if pf.apple {
-        match apple_sdk {
+    lp_extend_unique(mut ldirs, lp_system_lib_dirs(pf.parsed_target, apple_sdk))
+    LpSearchDirs { win_sys_ldirs, ldirs, apple_sdk }
+}
+
+/// How a linker for `target` names the file of a `-l<name>`.
+priv fn lp_lib_os(target: blood.drive_core.Target) -> NativeLibOs {
+    match target.obj_format() {
+        .MachO => .Apple
+        .Coff => .Windows
+        .Elf | .Wasm => .Elf
+    }
+}
+
+/// The directories a linker for `target` searches on its own, in its order.
+priv fn lp_system_lib_dirs(target: blood.drive_core.Target, apple_sdk: Option<str>) -> Vec<str> {
+    if target.is_apple() {
+        return match apple_sdk {
             .Some(sr) => ["$sr/usr/local/lib", "$sr/usr/lib", "/usr/lib"]
             .None => ["/usr/lib"]
         }
-    } else if !pf.elf {
-        []
-    } else if pf.parsed_target.arch() is compiler.TargetArch.Aarch64 {
+    }
+    if !target.is_elf() { return [] }
+    if target.arch() is compiler.TargetArch.Aarch64 {
         ["/usr/local/lib", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib/aarch64-linux-gnu", "/lib64", "/lib"]
     } else {
         ["/usr/local/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib/x86_64-linux-gnu", "/lib64", "/lib"]
     }
-    lp_extend_unique(mut ldirs, sys_dirs)
-    LpSearchDirs { win_sys_ldirs, ldirs, apple_sdk }
 }
 
 priv fn lp_hash_libraries(

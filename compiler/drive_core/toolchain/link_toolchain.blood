@@ -798,6 +798,25 @@ priv fn line_mentions_missing_lib(orig_line: str, low_line: str, lib: str) -> bo
     false
 }
 
+/// The libraries of `libs` that a failed link's `stderr` says weren't found. LLD and GNU `ld` name
+/// `-lfoo`, Apple's linker `'foo'` (older ones `-lfoo`), mold `foo`, and `lld-link` the file `foo.lib`.
+pub fn link_libs_not_found(stderr: str, libs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for lib in libs {
+        let file = if ascii_ends_with_ignore_case(lib, ".lib") { lib.clone() } else { "$lib.lib" }
+        let said = for line in stderr.lines() {
+            let text = line.trim_end()
+            if line_mentions_missing_lib(text, ascii_lower(text), lib)
+                || text.ends_with("library not found for -l$lib")
+                || text.contains("library '$lib' not found")
+                || text.ends_with("library not found: $lib")
+                || text.contains("could not open '$file'") { break true }
+        } else { false }
+        if said && !out.contains(lib) { out.push(lib.clone()) }
+    }
+    out
+}
+
 /// Toolchain artifact family matched by [[low_line_missing_artifact]].
 @derive(Copy)
 priv enum MissingArtifactKind {

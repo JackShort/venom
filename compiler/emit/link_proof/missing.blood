@@ -1,0 +1,98 @@
+/// Which library of a link isn't there, asked before anything is compiled.
+namespace blood.emit;
+
+/// The refusal for a link that won't find all of its libraries, or `.None` when nothing says so.
+/// A library is there when a directory the linker searches holds a file of its name. About any
+/// other the linker itself is asked with an empty program, since only it knows the directories of
+/// its own setup. So a link whose libraries lie where the manifests say costs a few file lookups.
+pub fn native_link_refusal(l: blood.drive_core.LinkSpec, target: str, mut disk: blood.drive_core.Disk) -> Option<str> needs { std.os.Libc } {
+    if !disk.is_system() || l.libs.len() == 0 { return .None }
+    let parsed = (try blood.drive_core.Target.parse_or_host(target)).ok() ?? return .None
+    let unseen = libs_unseen(l, parsed)
+    if unseen.len() == 0 { return .None }
+    let missing = libs_linker_misses(l, parsed, move unseen, mut disk)
+    if missing.len() == 0 { return .None }
+    .Some(std.text.join([missing_lib_line(l, lib) for lib in missing], "\n"))
+}
+
+/// The libraries of `l` with no file in its own, the environment's or the system's directories.
+priv fn libs_unseen(l: blood.drive_core.LinkSpec, target: blood.drive_core.Target) -> Vec<str> needs { std.os.Libc } {
+    let os = lp_lib_os(target)
+    let dirs = l.lib_dirs.clone()
+    for flag in l.ld_flags {
+        if flag.starts_with("-L") && flag.len() > 2 { dirs.push(flag[2..flag.len()].clone()) }
+    }
+    let _ = lp_push_env_search_dirs(if os is .Windows { "LIB" } else { "LIBRARY_PATH" }, mut dirs)
+    // The host's system libraries say nothing about a link for another target.
+    if target == blood.drive_core.physical_host_target() {
+        let sdk: Option<str> = if os is .Apple { np_default_macos_sdk_dir() } else { .None }
+        lp_extend_unique(mut dirs, lp_system_lib_dirs(target, sdk))
+    }
+    [lib.clone() for lib in l.libs if blood.drive_core.link_optional_lib_name(lib) is .None && !lib_seen(lp_lib_cands(lib, os), dirs)]
+}
+
+priv fn lib_seen(names: Vec<str>, dirs: Vec<str>) -> bool needs { std.os.Libc } {
+    provide { std.sys.SystemFs } {
+        for dir in dirs {
+            for name in names {
+                if std.sys.Fs.exists(blood.drive_core.path_join_sep(dir, name)) ?? true { return true }
+            }
+        }
+    }
+    false
+}
+
+/// The libraries of `unseen` that the linker for `target` says it can't find. A linker names only
+/// the first or all of them, so it is asked again without those it named. When it stops for
+/// another reason, or can't be started at all, nothing is known and the build itself will say.
+priv fn libs_linker_misses(l: blood.drive_core.LinkSpec, target: blood.drive_core.Target, move unseen: Vec<str>, mut disk: blood.drive_core.Disk) -> Vec<str> needs { std.os.Libc } {
+    let missing: Vec<str> = []
+    let cc_path = (try blood.drive_core.cc_program_for_link(target, .Executable, .None)).ok() ?? return missing
+    let info = (try emit_cc_digest(cc_path, target.triple(), .Dev)).ok() ?? return missing
+    let cc = cc_identity_from_digest(info)
+    let dir = (try std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-link-probe")).ok() ?? return missing
+    defer { std.os.remove_all(dir) ?? () }
+    let source = blood.drive_core.path_join_sep(dir, "empty.c")
+    provide { std.sys.SystemFs } {
+        if (try std.sys.Fs.write(source, std.bytes.of_str("int main(void) { return 0; }\n"))) is .Err(_) { return missing }
+    }
+    while unseen.len() != 0 {
+        let plan = blood.drive_core.LinkPlan {
+            objects: [], out_path: blood.drive_core.path_join_sep(dir, "empty"), purpose: .Dev, target,
+        }
+        let spec = NativeLinkSpec {
+            inputs: blood.drive_core.LinkInputs { libs: unseen.clone(), lib_dirs: l.lib_dirs.clone(), ld_flags: l.ld_flags.clone() },
+            c_sources: [source.clone()],
+        }
+        let said: Option<str> = try {
+            let _ = link_package(plan, spec, dir, cc_path, cc, mut disk)?
+            .None
+        } catch {
+            blood.drive_core.LinkFault.Cc { stderr, .. } => .Some(stderr)
+            // None of these names a library, and the build runs into each of them itself.
+            blood.drive_core.LinkFault.Spawn { .. } => .None
+            NativeFault.Spawn { .. } | NativeFault.Cc { .. } | NativeFault.Io { .. } => .None
+            std.os.Errno { .. } | std.NotFound {} | blood.drive_core.IoFailed { .. } => .None
+        }
+        let .Some(said) = said else { break }
+        let named = blood.drive_core.link_libs_not_found(said, unseen)
+        if named.len() == 0 { break }
+        unseen = [lib.clone() for lib in unseen if !named.contains(lib)]
+        for lib in named { missing.push(lib.clone()) }
+    }
+    missing
+}
+
+/// One missing library: who links it, where it was to be, and what makes it.
+priv fn missing_lib_line(l: blood.drive_core.LinkSpec, lib: str) -> str {
+    let asker: Option<blood.drive_core.NativeLibAsker> = .None
+    for a in l.lib_askers {
+        if a.lib == lib && (asker is .None || a.made_by != "") { asker = .Some(a.clone()) }
+    }
+    let .Some(a) = asker else { return "the linker finds no library `$lib`" }
+    let place = if a.lib_dirs.len() == 0 { "the linker finds no such library" } else {
+        "there is no such library in ${std.text.join(a.lib_dirs, ", ")}"
+    }
+    let maker = if a.made_by == "" { "" } else { "; `${a.made_by}` makes it" }
+    "package `${a.pkg}` links `$lib`, but $place$maker"
+}
