@@ -339,6 +339,20 @@ priv fn flow_lend_through(d: BodyDomains, loans: LoanTable, mut cur: StateCursor
         return
     }
 }
+/// What of `bits`, lent by source `src` of summary row `(group, row)` of call `id`, the lent slice
+/// itself holds where the rest lies on its elements alone (`LoanTable.elem_held`): the loans the
+/// call takes. A write through the slice then asks only for the cells it writes, and a write
+/// through a handle in an element still for what that handle looks at. None where all of `bits`
+/// lies on both.
+priv fn flow_slice_own_bits(loans: LoanTable, id: blood.cfg.OpId, key: SlotSeedKey, source: blood.OriginSource, bits: Vec<u64>) -> Option<Vec<u64>> {
+    let oi = blood.Ordinal.index(id)
+    if oi >= loans.elem_held.len() || !loans.elem_held[oi].contains(key) { return .None }
+    let taken = bits.clone()
+    for li in own_bits(bits, loans.metas.len()) {
+        if loans.metas[li].site != id || loans.metas[li].role != LoanRole.Result { own_clear(mut taken, 0, li) }
+    }
+    if source is .Storage && !taken.any(|x| x != 0) { .None } else { .Some(taken) }
+}
 priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: LoanTable, oracle: CalleeOracle, mut cur: StateCursor, id: blood.cfg.OpId, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>) {
     // A plain-bits result holds no borrow, whatever the callee's generic `T` result may hold
     // (`apply<u64>(x, |n| n + 1)` returned as is), as binding it to a local already says.
@@ -429,6 +443,12 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
                             let held = flow_read_words(d, cur.origins, flow_read_path(d, arg))
                             live_or(mut held, 0, flow_inherited_words(d, cur.origins, arg), 0, held.len())
                             flow_add_result_tree(d, loans, mut cur, oi, deref, held)
+                        } else if flow_slice_own_bits(loans, id, SlotSeedKey { group: 0, row: ri.to_u32(), src: sri.to_u32() }, source, bits) is .Some(own) {
+                            flow_path_add(d, mut cur.origins, into, own)
+                            for c in d.tree.child_lists[blood.Ordinal.index(into)] {
+                                if oi < loans.open_values.len() && loans.open_values[oi].contains(c) { continue }
+                                flow_lay_result(g, d, loans, mut cur, id, args, source, want_slot, c, bits)
+                            }
                         } else {
                             flow_lay_result(g, d, loans, mut cur, id, args, source, want_slot, into, bits)
                         }
@@ -547,7 +567,13 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
                             escape_ctx, mut cur, ri.to_u32(), source, row.kind, want_slot, transfer,
                         )
                         let store_kind = flow_call_store_kind(g, oi)
-                        if stage_escapes {
+                        if stage_escapes && !cut_row && folded.len() == 0 && targets is .Exact
+                            && flow_slice_own_bits(loans, id, SlotSeedKey { group: std.u32.MAX, row: ri.to_u32(), src: sri.to_u32() }, source, bits) is .Some(own) {
+                            stage_open_store(g, d, loans, mut cur, into, .Exact { behind: [], synth: [] }, own, store_kind, store_mode, mut staged)
+                            for c in d.tree.child_lists[blood.Ordinal.index(into)] {
+                                stage_open_store(g, d, loans, mut cur, c, targets, bits, store_kind, store_mode, mut staged)
+                            }
+                        } else if stage_escapes {
                             stage_open_store(
                                 g, d, loans, mut cur, into, targets, bits, store_kind,
                                 store_mode, mut staged,

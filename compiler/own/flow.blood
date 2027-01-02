@@ -151,6 +151,10 @@ pub struct LoanTable {
     /// Per call op (when any has one): the places in its result whose references have rows of their own
     /// (`CalleeOracle.open_values`), so that a row above one says nothing of them.
     priv open_values: Vec<Vec<OwnPathId>> = []
+    /// Per call op (when any has one): which `(group, row, src)` summary entries (`slot_sources`) lend
+    /// a slice to write from a place that holds nothing the slice itself could be, so that what it
+    /// holds lies on the elements alone (`flow_seed_elem_held`).
+    priv elem_held: Vec<Vec<SlotSeedKey>> = []
     /// Per call op (when any `Storage` source is seeded as `slot_addr`): which `(group, row, src)`
     /// summary entries carry `slot_addr = true` (`group = exit` for `result_origins`, `std.u32.MAX`
     /// for `escapes`), so `flow_sigma` and `flow_escape_source` never mix slot-address and referent
