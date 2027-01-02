@@ -4,7 +4,7 @@ namespace blood.own;
 
 /// A slice of `v` straight from its buffer, out of one generic function, and out of two.
 priv const OV_CUTS: [str; 3] = ["std.buf.slice_mut<E>(mut b.items, 0u64, 2u64)", "once(mut b)", "twice(mut b)"]
-priv const OV_TYPES: str = "fn once<T>(mut v: std.Vec<T>) -> [T] { std.buf.slice_mut<T>(mut v.items, 0u64, 2u64) }\nfn twice<T>(mut v: std.Vec<T>) -> [T] { once(mut v) }\nstruct Xs { xs: [u64], now: u64 }\nstruct Ys { xs: [u64], ys: [u64], now: u64 }\nstruct Pair<W, U> { w: W, u: U, now: u64 }\nfn m_ys(mut d: Ys) { d.now += 1u64 }\nfn m_pair<W, U>(mut d: Pair<W, U>) { d.now += 1u64 }\nfn two(mut a: [u64], mut b: [u64]) { a[0] = 1u64\n b[0] = 2u64 }\n"
+priv const OV_TYPES: str = "fn once<T>(mut v: std.Vec<T>) -> [T] { std.buf.slice_mut<T>(mut v.items, 0u64, 2u64) }\nfn twice<T>(mut v: std.Vec<T>) -> [T] { once(mut v) }\nstruct Xs { xs: [u64], now: u64 }\nstruct Ys { xs: [u64], ys: [u64], now: u64 }\nstruct Pair<W, U> { w: W, u: U, now: u64 }\nstruct Call<W> { w: W, f: fn(u64) -> u64, now: u64 }\nfn m_ys(mut d: Ys) { d.now += 1u64 }\nfn m_call<W>(mut d: Call<W>) { let g = d.f\n d.now = g(1u64) }\nfn m_pair<W, U>(mut d: Pair<W, U>) { d.now += 1u64 }\nfn two(mut a: [u64], mut b: [u64]) { a[0] = 1u64\n b[0] = 2u64 }\n"
 
 /// The verdict on a body that takes its slices of `b: Vec<elem>` with `CUT`, the same for every way to
 /// take them, or what each way gives.
@@ -32,6 +32,14 @@ test "an element with two references goes to a function by mut" {
     std.test.assert_eq("a slice and an open field", ov("<W>(mut b: std.Vec<Pair<[u64], W>>)", "Pair<[u64], W>", "let d = CUT\n m_pair(mut d[0])")?, "accepted")
 }
 
+test "a bare fn beside an open field is a reference like any other" {
+    for (head, elem) in [("<W: std.Storable>(mut b: std.Vec<Call<W>>)", "Call<W>"), ("<W>(mut b: std.Vec<Call<W>>)", "Call<W>"), ("(mut b: std.Vec<Call<[u64]>>)", "Call<[u64]>")] {
+        std.test.assert_eq("$head to a function", ov(head, elem, "let d = CUT\n m_call(mut d[0])")?, "accepted")
+        std.test.assert_eq("$head a plain field", ov(head, elem, "let d = CUT\n let g = d[0].f\n d[0].now = g(1u64)")?, "accepted")
+    }
+    std.test.assert_eq("a read-only handle beside it", ov("(mut b: std.Vec<Call<[u64]>>, ro: [u64])", "Call<[u64]>", "let d = CUT\n d[0].w = ro\n d[0].w[0] = 1u64")?, "cannot_mutate_immutable_borrow")
+}
+
 test "two writable handles to one place in the slice of a wrapper stay refused" {
     let of = "(mut b: std.Vec<Ys>)"
     std.test.assert_eq("one field twice", ov(of, "Ys", "let d = CUT\n two(mut d[0].xs, mut d[0].xs)")?, "aliased_call_arguments")
@@ -53,4 +61,15 @@ test "the slice of a wrapper neither outlives its container nor lifts a read-onl
     std.test.assert_eq("a slice of a local", ov("() -> [Ys]", "Ys", "let b = std.Vec<Ys> { items: std.buf_new<Ys>() }\n CUT")?, "view_escapes")
     std.test.assert_eq("a read-only handle put in", ov("(mut b: std.Vec<Ys>, ro: [u64])", "Ys", "let d = CUT\n d[0].xs = ro\n d[0].xs[0] = 1u64")?, "cannot_mutate_immutable_borrow")
     std.test.assert_eq("a read-only container", ov("(b: std.Vec<Ys>)", "Ys", "let d = CUT\n d[0].now = 1u64")?, "check:cannot_mutate_immutable_borrow")
+}
+
+test "what a call takes out of an element keeps the container of the slice" {
+    // `T` has a slot for what it holds, apart from the slice's own. What `f` hands out may be a part of
+    // the element itself, which goes with the container.
+    for (binder, arg) in [("mut T", "mut d[0]"), ("T", "d[0]")] {
+        let head = "<T>(mut b: std.Vec<T>, f: fn($binder) -> [u64], grow: fn(mut std.Vec<T>) -> ())"
+        std.test.assert_eq("$arg, grown before the last read", ov("$head -> u64", "T", "let d = CUT\n let r = f($arg)\n grow(mut b)\n r[0]")?, "live_view")
+        std.test.assert_eq("$arg, grown after it", ov("$head -> u64", "T", "let d = CUT\n let r = f($arg)\n let n = r[0]\n grow(mut b)\n n")?, "accepted")
+        std.test.assert_eq("$arg, handed back", ov("$head -> [u64] from { b }", "T", "let d = CUT\n f($arg)")?, "accepted")
+    }
 }

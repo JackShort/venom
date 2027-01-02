@@ -230,7 +230,9 @@ test "a recursive type of a storable T hides no view, one of an open T may" {
     for (src, want) in [
         ("fn run<W: std.Storable>(mut b: std.Vec<GTree<W>>, move w: W) { let d = vom(mut b); plant(mut d[0u64], move w) }", "accepted"),
         ("fn run<W: std.Storable>(move b: std.Vec<GTree<W>>) -> std.Vec<GTree<W>> { let d = vom(mut b); d[0u64].now = 1u64; b }", "accepted"),
-        // One open `U` beside it is enough to hide a view, and so is a callable in the recursion.
+        // A bare `fn` in the recursion catches nothing, so it hides no view.
+        ("fn run<W: std.Storable>(mut b: std.Vec<GCalls<W>>) { let d = vom(mut b); mark_calls(mut d[0u64]) }", "accepted"),
+        // One open `U` beside it is enough to hide one.
         ("fn run<W: std.Storable, U>(mut b: std.Vec<GBoth<W, U>>) { let d = vom(mut b); mark_both(mut d[0u64]) }", "cannot_mutate_immutable_borrow"),
         ("fn run<W: std.Storable, U: std.Storable>(mut b: std.Vec<GBoth<W, U>>) { let d = vom(mut b); mark_both(mut d[0u64]) }", "accepted"),
         // Nothing of it makes a read-only borrow writable, or ends a lend early.
@@ -245,7 +247,7 @@ test "a recursive type of a storable T hides no view, one of an open T may" {
     assert p.verdict == "accepted"
     let d = build_body_domains_with(p.cfg, p.env, p.callees)?
     let cut = [d.unslotted_cut_roots.contains(blood.Ordinal.of(d.tree.local_roots[i].to_u64())) for i in 0u64..8u64]
-    assert cut == [false, false, true, true, true, true, false, true]
+    assert cut == [false, false, true, false, true, true, false, true]
 }
 
 test "a copy kept deep in a recursive type still counts as kept" {

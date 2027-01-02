@@ -92,7 +92,7 @@ priv fn sg_open_param(
 }
 
 /// The places of the references in the value at `steps` of `ty`, seen from that value, and what a loan on
-/// each allows. None where the value hides one or may run code.
+/// each allows. None where the value hides one.
 priv fn sg_value_parts(
     g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, mut memo: TypeMemo, ty: blood.TyId, steps: Vec<blood.PathStep>,
 ) -> Option<Vec<(Vec<blood.PathStep>, blood.LoanKind)>> {
@@ -112,7 +112,8 @@ priv fn sg_value_parts(
         for step in part { key = own_project_step(dh, g.types, env, mut memo, key, step) ?? return .None }
         let bare = own_unwrap_refined(dh, g.types, env, mut memo, key) ?? return .None
         let node = try { tm_node(dh, g.types, env, 0, memo, bare.home, bare.ty)? } catch { blood.Unsupported => return .None }
-        if node is .Fn | .Closure { return .None }
+        // A bare `fn` catches nothing; what a closure caught its type does not say.
+        if node is .Closure { return .None }
         out.push((part.clone(), if node is .View { blood.LoanKind.View } else { blood.LoanKind.Mut }))
     }
     .Some(move out)

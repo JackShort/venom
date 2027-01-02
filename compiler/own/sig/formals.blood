@@ -339,7 +339,7 @@ priv fn sg_mut_mark_truncated(types: blood.Types, env: blood.Sigs, m: TypeMemo, 
     if !out.contains(p) { out.push(p) }
 }
 /// Whether a value of `ty` in `m.keys[home]` may lend anything a callee writes past it: a slice,
-/// `mut` or `view` handle, a callable or a scope reference (`TypeQ.Reference`), or a generic `T`
+/// `mut` or `view` handle, a closure or a scope reference (`TypeQ.Reference`), or a generic `T`
 /// (`TypeQ.HasParam`). Owned data alone (`Vec`, `Option`, `str`, scalars) lends nothing. A walk
 /// that cannot answer (an unopenable nominal, an arity mismatch, past `MAX_TYPE_DEPTH`) says yes.
 /// With the body's own `evidence`, a `T` it bounds by `std.Storable` is owned data too.
