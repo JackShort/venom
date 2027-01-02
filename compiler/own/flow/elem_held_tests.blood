@@ -36,7 +36,7 @@ fn graft(mut v: std.Vec<Mixed>, s: [u64]) -> [Mixed] from { v, s } { let d = pla
 fn lent(mut l: Lent) -> [Name] from { l } { l.rows }
 fn kids(mut v: std.Vec<Node>) -> [Node] { vom(mut v)[0u64].kids }
 fn kids_said(mut v: std.Vec<Node>) -> [Node] from { v } { vom(mut v)[0u64].kids }
-fn through<T>(mut v: std.Vec<T>, f: fn(mut T) -> [u64]) -> [u64] from { v } { f(mut vom(mut v)[0u64]) }
+fn through<T>(mut v: std.Vec<T>, f: fn(mut T) -> [u64]) -> [u64] from { v } { let d = vom(mut v); f(mut d[0u64]) }
 fn read_said<T>(v: std.Vec<T>) -> [T] from { v } { read(v) }
 fn m_name(mut d: Name) { d.now += 1u64 }
 fn m_num(mut d: Num) { d.now += 1u64 }
@@ -119,8 +119,8 @@ test "a handle that may be the lent slice itself still counts for it" {
         // A read-only slice stored by the callee stays one, and so does what its elements hold.
         "fn bad(mut a: std.Vec<Name>, b: std.Vec<Name>) { let o = Out<Name> { s: vom(mut a), n: 0u64 }; o.s = read(b); m_name(mut o.s[0u64]) }",
         "fn bad(s: [u64], mut a: std.Vec<Xs>) { let b: std.Vec<Xs> = std.Vec { items: std.buf_new<Xs>() }; std.buf_push<Xs>(mut b.items, Xs { xs: s, now: 0u64 }); let o = Out<Xs> { s: vom(mut a), n: 0u64 }; put(mut o, mut b); w_xs(mut o.s[0u64]) }",
-        // A callable tells nothing of what it caught.
-        "fn bad(mut b: std.Vec<Hook>) { let d = said(mut b); m_hook(mut d[0u64]) }",
+        // A callable tells nothing of what it may hand out.
+        "fn bad(n: view str, f: fn(u64) -> [Hook]) { let b: std.Vec<Hook> = std.Vec { items: std.buf_new<Hook>() }; std.buf_push<Hook>(mut b.items, Hook { f: f, name: n, now: 0u64 }); let d = said(mut b); m_hook(mut d[0u64]) }",
         // Nor does an open `W`, which may be a struct with a `[Gen<W>]` in it.
         "fn bad<W>(mut b: std.Vec<Gen<W>>) { let d = said(mut b); m_gen(mut d[0u64]) }",
         // A read-only lend of the same cells is no lend to write.
@@ -142,5 +142,21 @@ test "the elements keep their lenders and the slice its container" {
         assert "$lend: $gone" == "$lend: view_escapes"
         let grown = eh("fn bad(mut b: std.Vec<Num>, x: view u64) -> u64 { let d = $lend(mut b); std.buf_push<Num>(mut b.items, Num { v: x, now: 0u64 }); d[0u64].now }", ".bad")?
         assert "$lend: $grown" == "$lend: live_view"
+    }
+}
+
+test "a borrow taken through an element keeps the slice's container" {
+    // `T` has a slot for what it holds, apart from the slice's. What `f` hands out may be a part of
+    // the element itself, which goes with the container.
+    for lend in ["vom(mut v)", "said(mut v)", "plain(mut v)", "twice(mut v)", "std.buf.slice_mut<T>(mut v.items, 0u64, 2u64)"] {
+        for (binder, arg) in [("mut T", "mut s[0u64]"), ("T", "s[0u64]")] {
+            let head = "<T>(mut v: std.Vec<T>, f: fn($binder) -> [u64], grow: fn(mut std.Vec<T>) -> ())"
+            let gone = eh("fn bad$head -> u64 { let s = $lend; let r = f($arg); grow(mut v); r[0u64] }", ".bad")?
+            assert "$lend $arg: $gone" == "$lend $arg: live_view"
+            let done = eh("fn ok$head -> u64 { let s = $lend; let r = f($arg); let n = r[0u64]; grow(mut v); n }", ".ok")?
+            assert "$lend $arg: $done" == "$lend $arg: accepted"
+            let out = eh("fn ok$head -> [u64] from { v } { let s = $lend; f($arg) }", ".ok")?
+            assert "$lend $arg: $out" == "$lend $arg: accepted"
+        }
     }
 }

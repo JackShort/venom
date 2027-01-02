@@ -1079,6 +1079,11 @@ priv fn flow_sigma(
             } else {
                 let p = out.clone()
                 if moved_anc { live_or(mut p, 0, anc, 0, p.len()) }
+                // What lies behind a handle is the handle's to lend. Where the place holds borrows of
+                // its own (`s[0]` of a `[Name]`), `out` names those alone.
+                if !held && flow_behind_handle(d, path) {
+                    live_or(mut p, 0, flow_inherited_words(d, cur.origins, flow_holder_base(d, path)), 0, p.len())
+                }
                 p
             }
             // A concrete `Storage` argument that can hold no reference, open generic, scope frame,
