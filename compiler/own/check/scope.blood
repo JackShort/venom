@@ -401,6 +401,14 @@ priv fn check_mark_escaped(flow: FlowResult, w: u64, li: u64, mut out: CheckResu
         if pi < out.scope_escaped.len() && own_bit(flow.loans.parent_words, li * w, pi) { out.scope_escaped[pi] = true }
     }
 }
+/// An element that left its list and that nothing put back (`v`), where the list ends or the body does.
+/// Said once, at the operation that took it, and never as an escape of the loan that guards the hole.
+priv fn check_element_gone(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, v: Vacancy, mut out: CheckResult) {
+    let li = blood.Ordinal.index(v.guard_loan)
+    if li < out.scope_escaped.len() && out.scope_escaped[li] { return }
+    check_note(g, mut out, v.take_op, .MoveFromIndex, .Some(v.path), d)
+    check_mark_escaped(flow, flow.slabs.loan_words_stride.to_u64(), li, mut out)
+}
 /// Whether every loan entry, lender span, path/local/place target, parent edge, origin stride,
 /// and `OriginScratch` slot/word backing read when rendering escape `Why` (`check_loan_lender`,
 /// `check_loan_holder_transitive`, `check_escape_why`) is in bounds.
@@ -504,6 +512,9 @@ priv fn check_scope_end(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, in_p
     let .Some(base) = check_live_row_base(live.before_op_active, oi, w) else { return }
     let nw = (n - 1) / 64 + 1
     if nw > w { return }
+    for v in cur.vacancies {
+        if d.tree.paths[blood.Ordinal.index(v.path)].root is .Local { local } && locals.contains(local) { check_element_gone(g, d, flow, v, mut out) }
+    }
     let has_res = check_live_row_base(live.before_op_reserved, oi, w) is .Some
     let said = false
     for wi in 0..nw {
