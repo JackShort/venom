@@ -81,7 +81,7 @@ pub fn main() -> u8 { wrong() }
 test "each call gives its answer" { assert wrong() == 0u8 }
 """
 
-/// Calls whose function takes, changes, keeps or gives back its `T`, and one that copies a linear value.
+/// Calls whose function takes, changes, keeps or gives back its `T`, and two that copy what has no copy.
 priv const VIEW_CALLS_REFUSED: str = """
 namespace viewkept
 
@@ -93,6 +93,7 @@ fn lists<T: Ops>(x: T) -> Vec<T> { [Ops.twin(x)] }
 fn among<T: Ops>(x: T, xs: Vec<T>) -> u64 { Ops.size(x) + xs.len() }
 fn calls<T: Ops>(x: T, f: |T| -> u64) -> u64 { f(x) }
 fn clones<T: Ops + std.Clone>(x: T) -> u64 { let y = x.clone(); Ops.size(y) }
+fn copies<T: Ops + std.Copy>(x: T) -> u64 { let y = x; Ops.size(y) }
 
 fn r_changes(mut d: view Doc) { changes(mut d) }
 fn r_takes(move d: view Doc) -> u64 { takes(move d) }
@@ -102,6 +103,7 @@ fn r_among(d: view Doc) -> u64 { let all: Vec<view Doc> = [d]; among(d, all) }
 fn r_calls(d: view Doc) -> u64 { calls(d, |x| x.n) }
 fn r_direct(mut d: view Doc) { Ops.bump(mut d) }
 fn r_clones(h: view Handle) -> u64 { clones(h) }
+fn r_copies(d: view Doc) -> u64 { copies(d) }
 pub fn main() -> u8 { 0 }
 """
 
@@ -131,6 +133,7 @@ test "e2e: a generic function that only borrows runs for a view, and no other re
             assert refused.text.lines().any(|l| l.contains("viewkept.r_$name)") && l.contains("trait_impl") && l.contains("a `view viewkept.Doc` can only be read, but `"))
         }
         assert refused.text.lines().any(|l| l.contains("viewkept.r_clones)") && l.contains("found a linear type"))
+        assert refused.text.lines().any(|l| l.contains("viewkept.r_copies)") && l.contains("Copy"))
         assert refused.text.contains("`bump` of `viewkept.Ops` changes its `Self`")
         for line in ["`f<viewkept.Doc>(x)`", "`mut x: viewkept.Doc`", "`let own = x.to_owned()`"] { assert refused.text.contains(line) }
         assert !refused.text.contains("invalid BIR")
