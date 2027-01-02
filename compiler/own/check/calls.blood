@@ -558,9 +558,12 @@ priv fn check_call(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, actu
         }
         // A single mut operand can resolve to its header, elements and lenders.
         // Permission on every projection precedes exclusivity on any one of them.
+        let lent: Option<(OwnPathId, blood.TyId)> = if binder is .Mut && flow_arg_path(ctx.g, ctx.domains, args[ai]) is .Some(base) {
+            .Some((base, sg_arg_ty(ctx.g, args[ai])))
+        } else { .None }
         for k in 0..named[ai] {
             check_call_authority(
-                ctx.g, ctx.env, ctx.domains, ctx.mode, ctx.flow, cur, id, args[ai], writes[ai][k], mut memo, mut out,
+                ctx.g, ctx.env, ctx.domains, ctx.mode, ctx.flow, cur, id, args[ai], writes[ai][k], mut memo, mut out, lent,
             )
         }
         if binder is .Mut && args[ai] is .Temp(temp) && flow_root(ctx.domains, .Temp(temp)) is .Some(tpath) {

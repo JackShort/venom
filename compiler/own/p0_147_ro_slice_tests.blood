@@ -531,6 +531,85 @@ test "R10.4: a handle behind a `view` a value holds is never written through it 
     // The same read slice held as a plain `[u64]` field stays refused (R7.2).
     assert p0("${P0_W}struct VS { p: [u64], n: u64 }\nfn feed<T>(f: fn(mut T) -> (), move x: T) { f(mut x) }\nfn bad(f: fn(mut VS) -> (), items: [u64]) { let v: VS = VS { p: items, n: 0u64 }\n feed<VS>(f, move v) }", ".bad")? == "cannot_mutate_immutable_borrow"
 }
+/// Types that hold a slice behind a `view`, and the same slice held plainly (`Rw`).
+priv const P0_HELD: str = """
+struct Rw { t: [u64], n: u64 }
+struct Ro { t: view [u64], n: u64 }
+struct RoIn { r: Ro }
+struct RoList { t: std.Vec<view [u64]>, n: u64 }
+struct Behind { v: view Rw, n: u64 }
+struct BehindList { v: view std.Vec<[u64]>, n: u64 }
+struct Of<T> { v: view T, n: u64 }
+enum RoEnum { Has(view [u64]), No }
+trait Sk { fn on(mut s: Self); fn take(move s: Self); }
+impl Sk for Ro { fn on(mut s: Ro) { s.n = 1u64 } fn take(move s: Ro) { } }
+impl Sk for Rw { fn on(mut s: Rw) { s.n = 1u64 } fn take(move s: Rw) { } }
+fn take_slice(move s: [u64]) { s[0] = 1u64 }
+fn keep(mut w: Rw, s: [u64]) { w.t = s }
+fn ident<T>(move x: T) -> T { x }
+fn give(a: Ro) -> [u64] { a.t }
+"""
+test "R10.5: a slice behind a `view` in a mut or moved argument of an unseen body is never written" {
+    let made = ["Ro|Ro { t: items, n: 0u64 }", "RoIn|RoIn { r: Ro { t: items, n: 0u64 } }", "Behind|Behind { v: w, n: 0u64 }", "BehindList|BehindList { v: l, n: 0u64 }", "Of<[u64]>|Of<[u64]> { v: items, n: 0u64 }", "Of<Rw>|Of<Rw> { v: w, n: 0u64 }", "(view [u64], u64)|(items, 0u64)"]
+    for row in made {
+        let (ty, value) = row.split_once("|") ?? fail NotFound {}
+        let head = "${P0_W}${P0_HELD}fn ok(items: [u64], w: Rw, l: std.Vec<[u64]>, f: "
+        for call in ["|mut $ty| -> ()) { let x: $ty = $value; f(mut x) }", "|mut $ty| -> ()) { let x: $ty = $value; f(mut x); f(mut x) }", "|mut $ty| -> ()) { let x: $ty = $value; for k in 0u64..3u64 { f(mut x) } }", "|mut $ty| -> ()) { for k in 0u64..3u64 { let x: $ty = $value; f(mut x) } }", "fn(mut $ty) -> ()) { let x: $ty = $value; f(mut x); f(mut x) }", "|move $ty| -> ()) { let x: $ty = $value; f(move x) }"] {
+            let got = p0("$head$call", ".ok")?
+            std.r#test.assert_msg(got == "accepted", "$got: $ty $call")
+        }
+    }
+    assert p0("${P0_W}${P0_HELD}fn ok(items: [u64]) { let x = Ro { t: items, n: 0u64 }; Sk.on(mut x); Sk.take(move x) }", ".ok")? == "accepted"
+    assert p0("${P0_W}${P0_HELD}fn ok(mut x: Ro, f: |mut Ro| -> ()) { f(mut x); f(mut x) }", ".ok")? == "accepted"
+    assert p0("${P0_W}${P0_HELD}fn ok(mut x: std.Vec<view [u64]>, f: |mut std.Vec<view [u64]>| -> ()) { f(mut x); f(mut x) }", ".ok")? == "accepted"
+    // The same slice held plainly is written, whoever holds it.
+    for call in ["f: |mut Rw| -> ()) { let x = Rw { t: items, n: 0u64 }; f(mut x) }", "f: fn(mut Rw) -> ()) { let x = Rw { t: items, n: 0u64 }; f(mut x) }", "f: |move Rw| -> ()) { f(move Rw { t: items, n: 0u64 }) }", "f: |mut ([u64], u64)| -> ()) { let x = (items, 0u64); f(mut x) }", "n: u64) { let x = Rw { t: items, n }; Sk.on(mut x) }", "n: u64) { Sk.take(move Rw { t: items, n }) }"] {
+        let got = p0("${P0_W}${P0_HELD}fn bad(items: [u64], $call", ".bad")?
+        std.r#test.assert_msg(got == "cannot_mutate_immutable_borrow", "$got: $call")
+    }
+}
+test "R10.5a: a body that moves such a slice to where it can be written answers for it" {
+    let head = "${P0_W}${P0_HELD}struct Mix { ro: view [u64], rw: [u64] }\nfn lend<T>(mut m: T, f: |mut T| -> ()) { f(mut m) }\nfn lend_fn<T>(mut m: T, f: fn(mut T) -> ()) { f(mut m) }\nfn set(mut v: Rw, s: [u64]) { v.t = s }\nstruct Deep { ro: view [u64], rw: Rw }\nfn shift(mut m: Deep) { set(mut m.rw, m.ro) }\n"
+    // Into another argument: that one holds the lender's read-only loan from then on.
+    assert p0("${head}fn bad(items: [u64], mut w: Rw, f: |mut Ro, mut Rw| -> ()) { let x = Ro { t: items, n: 0u64 }; f(mut x, mut w); w.t[0] = 1u64 }", ".bad")? == "cannot_mutate_immutable_borrow"
+    assert p0("${head}fn bad(mut c: std.Vec<u64>, mut w: Rw, f: fn(mut Ro, mut Rw) -> ()) { let x = Ro { t: std.buf.slice_mut<u64>(mut c.items, 0u64, 1u64), n: 0u64 }; f(mut x, mut w); w.t[0] = 1u64 }", ".bad")? == "cannot_mutate_immutable_borrow"
+    // Inside one argument: refused where the callable is made, so no call has to ask.
+    assert p0("${head}fn bad(mut m: Mix) { lend(mut m, |mut s: Mix| { s.rw = s.ro }) }", ".bad")? == "view_escapes"
+    assert p0("${head}fn bad(mut m: Deep) { lend_fn(mut m, shift) }", ".bad")? == "view_escapes"
+    assert p0("${head}impl Sk for Deep { fn on(mut s: Deep) { shift(mut s) } fn take(move s: Deep) { } }\nfn bad(items: [u64]) { }", ".Sk_for_Deep")? == "view_escapes"
+}
+test "R10.5b: a second closure call may write a slice the first one left, so only the first is taken" {
+    let head = "${P0_W}${P0_HELD}"
+    // One closure that leaves a read-only slice of its capture is fine by itself, and so is one that
+    // writes what it is lent. Called one after the other, the second would write the capture.
+    assert p0("${head}fn once(mut own: Rw, work: |mut Rw| -> ()) { work(mut own) }\nfn ok(mut own: Rw, kept: std.Vec<u64>) { once(mut own, |mut r: Rw| { r.t = std.buf.slice<u64>(kept.items, 0u64, 1u64) }) }", ".ok")? == "accepted"
+    assert p0("${head}fn once(mut own: Rw, work: |mut Rw| -> ()) { work(mut own) }\nfn ok(mut own: Rw) { once(mut own, |mut r: Rw| { r.t[0] = 9u64 }) }", ".ok")? == "accepted"
+    assert p0("${head}fn bad(mut own: Rw, a: |mut Rw| -> (), b: |mut Rw| -> ()) { a(mut own); b(mut own) }", ".bad")? == "cannot_mutate_immutable_borrow"
+    assert p0("${head}fn bad(mut own: Rw, work: |mut Rw| -> ()) { work(mut own); work(mut own) }", ".bad")? == "cannot_mutate_immutable_borrow"
+    assert p0("${head}fn bad(mut own: std.Vec<[u64]>, work: |mut std.Vec<[u64]>| -> ()) { for k in 0u64..3u64 { work(mut own) } }", ".bad")? == "cannot_mutate_immutable_borrow"
+    // The closure's captures still bound what it was lent.
+    assert p0("${head}fn twice(mut own: Ro, work: |mut Ro| -> ()) { work(mut own); work(mut own) }\nfn bad(items: [u64]) -> Ro { let own = Ro { t: items, n: 0u64 }; let kept: std.Vec<u64> = std.Vec { items: std.buf_new<u64>() }; twice(mut own, |mut r: Ro| { r.t = std.buf.slice<u64>(kept.items, 0u64, 0u64) }); own }", ".bad")? == "view_escapes"
+}
+test "R10.5c: no body writes through a slice it finds behind a `view`" {
+    let copied = [
+        "s[0] = 1u64", "put(mut s)", "put(mut s[0..1])", "take_slice(s)", "let b = (s, 1u64); b.0[0] = 1u64",
+        "let b = Rw { t: s, n: 0u64 }; b.t[0] = 1u64", "let q = ident(s); q[0] = 1u64", "let q = ident<[u64]>(s); put(mut q)",
+        "let o: std.Option<[u64]> = std.Option<[u64]>.Some { value: s }; if o is std.Option.Some { value } { value[0] = 1u64 }",
+        "let l: [[u64]; 1] = [s]; l[0][0] = 1u64", "for e in mut s { e = 1u64 }", "w.t = s; w.t[0] = 1u64", "keep(mut w, s); w.t[0] = 1u64",
+    ]
+    let found = ["a: Ro|a.t", "a: RoIn|a.r.t", "a: Behind|a.v.t", "a: Of<[u64]>|a.v", "a: Of<Rw>|a.v.t", "a: (view [u64], u64)|a.0", "a: Ro|give(a)", "a: view [u64]|a"]
+    for row in found {
+        let (formal, from) = row.split_once("|") ?? fail NotFound {}
+        for how in ["mut", "move"] {
+            for use in copied {
+                let got = p0("${P0_W}${P0_HELD}fn bad($how $formal, mut w: Rw) { let s: [u64] = $from; $use }", ".bad")?
+                std.r#test.assert_msg(got == "cannot_mutate_immutable_borrow", "$got: $how $formal: $use")
+            }
+        }
+    }
+    assert p0("${P0_W}${P0_HELD}fn bad(mut a: RoEnum) { if a is .Has(q) { let s: [u64] = q; s[0] = 1u64 } }", ".bad")? == "cannot_mutate_immutable_borrow"
+    assert p0("${P0_W}${P0_HELD}fn run(f: |mut Ro| -> (), mut a: Ro) { f(mut a) }\nfn bad(mut a: Ro) { run(|mut b: Ro| { let s: [u64] = b.t; s[0] = 1u64 }, mut a) }", ".bad")? == "cannot_mutate_immutable_borrow"
+}
 /// `struct W` with `n` slice fields before `tail`: past `MAX_VIEW_PATHS` view slots, the rest
 /// fold into the value's catch-all root slot (`collect_view_paths`).
 priv fn p0_wide(head: str, n: u64, tail: str) -> str {

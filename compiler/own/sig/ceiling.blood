@@ -327,7 +327,7 @@ priv fn sg_may_return_ro_handle(g: blood.cfg.Cfg, env: blood.Sigs, domains: Body
     let prefix: Vec<blood.PathStep> = []
     let stack: Vec<ViewVisit> = []
     let out: Vec<blood.ParamPath> = []
-    sg_mut_walk(g.header.hash, g.types, env, 0u32, mut memo, 0u32, ty, mut prefix, mut stack, false, mut out) || out.len() > 0
+    sg_mut_walk(g.header.hash, g.types, env, 0u32, mut memo, 0u32, ty, mut prefix, mut stack, false, mut out, true) || out.len() > 0
 }
 
 /// A callback formal whose actual's own place is lent for the call alone (`mut`) or is the

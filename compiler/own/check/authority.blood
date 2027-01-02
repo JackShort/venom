@@ -302,14 +302,19 @@ priv fn check_note_ro_write(g: blood.cfg.Cfg, mut out: CheckResult, id: blood.cf
 /// Emits `CannotMutateImmutableBorrow` when `path` lacks write authority at any handle it crosses,
 /// recording `Why.ReadOnlyGeneric` when only an unbounded generic parameter's read-only bound
 /// failed and no non-generic refusal is recorded for the same root or local in this op (later
-/// concrete refusals in the same op downgrade pending rows in `check_finish_ro_gen`).
+/// concrete refusals in the same op downgrade pending rows in `check_finish_ro_gen`). A refusal below
+/// `lent`, the place a call argument lends `mut`, names the slice the value holds (`check_held_slice`).
 priv fn check_note_handle_write(
     g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, flow: FlowResult, cur: StateCursor,
     id: blood.cfg.OpId, path: OwnPathId, mut memo: Option<TypeMemo>, mut out: CheckResult,
+    lent: Option<(OwnPathId, blood.TyId)> = .None,
 ) {
     match check_handles_writable(g, env, d, flow, cur, path, mut memo) {
         .Ok => ()
-        .ReadOnly => check_note_ro_write(g, mut out, id, path, d)
+        .ReadOnly => if lent is .Some((base, ty)) && check_held_slice(g, env, d, base, ty, path) is .Some(why) {
+            check_mark_ro_root(g, d, id, path, mut out)
+            out.diags.push(CheckDiag { code: .CannotMutateImmutableBorrow, site: g.op_site(id), why })
+        } else { check_note_ro_write(g, mut out, id, path, d) }
         .ReadOnlyGeneric { param } => {
             let local = check_handle_write_local(g, d, path, mut out)
             let root = d.tree.paths[blood.Ordinal.index(path)].root
@@ -329,6 +334,21 @@ priv fn check_note_handle_write(
             })
         }
     }
+}
+/// Names the slice a value of `ty` at `base` holds when `path` is its elements and the value is no
+/// slice itself: the value's own `mut` would change nothing, and a `view [T]` in its place would. A
+/// private field (`Vec.items`) is no name its user can act on, so it is left out.
+priv fn check_held_slice(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, base: OwnPathId, ty: blood.TyId, path: OwnPathId) -> Option<Why> {
+    let at = d.tree.paths[blood.Ordinal.index(path)]
+    let .Some(up) = at.up else { return .None }
+    let from = d.tree.paths[blood.Ordinal.index(base)].steps.len()
+    if up == base || !own_path_covers(d.tree, base, up) || !(path_handle(d, up) is .Slice) { return .None }
+    let field: Option<str> = match at.steps[from] {
+        .Field { index } | .UnionField { index } => check_public_field(g, env, ty, .None, index)
+        .VariantField { variant, index } => check_public_field(g, env, ty, .Some(variant), index)
+        _ => .None
+    }
+    .Some(.HeldReadOnly { local: check_path_local(d, base), field })
 }
 /// Whether a write to `path` has authority at every handle it goes through: none is a `view`,
 /// and each `mut` or slice handle holds loans, all `mut`. An owned buffer or array is no handle.

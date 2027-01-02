@@ -90,6 +90,16 @@ test "ownership clauses spell real param and local names, guard shifted slots, a
     assert diag_row_message(cm_gen_rval_none) == "rejected cannot_mutate_immutable_borrow: cannot mutate through this value because `T` may hold a read-only borrow"
     assert cm_gen_rval_none.fix is Option.None
 
+    // A slice the value holds: its field is named, never the value's own `mut`.
+    let held = |args: Vec<blood.DiagArg>| -> str {
+        ws_message_pres(blood.Diag { code: .CannotMutateImmutableBorrow, site: .Expr { id: 7u32 }, args: args.clone() }, pres.clone())
+    }
+    let named = held([.Num { n: 1 }, .Word { text: "param" }, .Num { n: 1 }, .Word { text: "held_slice" }, .Word { text: "text" }])
+    assert named.contains("cannot lend `key` as `mut` here: its field `text` may hold a read-only slice") && named.contains("declare the field `view [T]`")
+    assert !named.contains("read parameter") && !named.contains("held_slice")
+    let unnamed = held([.Word { text: "held_slice" }, .Word { text: "" }])
+    assert unnamed.contains("cannot lend this value as `mut` here: a slice it holds may be read-only") && !unnamed.contains("``")
+
     let ve = blood.Diag {
         code: blood.Code.ViewEscapes, site: blood.Site.Expr { id: 8u32 },
         args: [blood.DiagArg.Word { text: "borrowed view" }, blood.DiagArg.Word { text: "borrow_expr" }, blood.DiagArg.Num { n: 3 }],
@@ -1045,7 +1055,7 @@ test "is_access_cause_tag recognizes every AccessCause tag including capture" {
         "borrow_expr", "move_expr", "bind_expr", "arg_expr", "other_expr", "binder", "copied_from",
         "overwrite", "overwrite_part", "overwrite_in_place", "overwrite_partial",
         "moved_field", "overwritten_field", "capture",
-        "move_param", "linear_field", "linear_field_shape",
+        "move_param", "linear_field", "linear_field_shape", "held_slice",
     ] {
         assert is_access_cause_tag(tag)
     }

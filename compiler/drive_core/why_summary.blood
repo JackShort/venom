@@ -819,6 +819,8 @@ priv struct AccessCause {
     binder: Option<u64> = Option<u64>.None
     /// The parameter `lender` is a copy of a value from.
     copied_from: Option<u64> = .None
+    /// The field of a value lent `mut` whose slice may be read-only, empty when it has no name to give.
+    pub held_slice: Option<str> = .None
 }
 
 @derive(Copy)
@@ -827,7 +829,7 @@ priv enum AccessCauseTag {
     BorrowExpr, MoveExpr, BindExpr, ArgExpr, OtherExpr, Binder, CopiedFrom,
     Overwrite, OverwritePart, OverwriteInPlace, OverwritePartial,
     MovedField, OverwrittenField, Capture,
-    MoveParam, LinearField, LinearFieldShape,
+    MoveParam, LinearField, LinearFieldShape, HeldSlice,
 }
 
 priv fn parse_access_cause_tag(w: str) -> Option<AccessCauseTag> {
@@ -855,6 +857,7 @@ priv fn parse_access_cause_tag(w: str) -> Option<AccessCauseTag> {
         "move_param" => .Some(.MoveParam)
         "linear_field" => .Some(.LinearField)
         "linear_field_shape" => .Some(.LinearFieldShape)
+        "held_slice" => .Some(.HeldSlice)
         _ => .None
     }
 }
@@ -964,7 +967,7 @@ pub fn decode_access_cause(d: blood.Diag) -> AccessCause {
                     4 => .Some(.NestedMulti)
                     _ => .None
                 }
-                .Some(.MovedField | .OverwrittenField | .Capture | .LinearField) | .None => ()
+                .Some(.MovedField | .OverwrittenField | .Capture | .LinearField | .HeldSlice) | .None => ()
             }
             continue(i + 2)
         } else if d.args[i] is .Word { text: tag } && d.args[i + 1] is .Word { text: field } {
@@ -975,6 +978,10 @@ pub fn decode_access_cause(d: blood.Diag) -> AccessCause {
                 }
                 .Some(.OverwrittenField) => {
                     if field != "" { overwritten_field = .Some(field.clone()) }
+                    continue(i + 2)
+                }
+                .Some(.HeldSlice) => {
+                    c.held_slice = .Some(field.clone())
                     continue(i + 2)
                 }
                 .Some(.LinearField) => {
@@ -1158,6 +1165,13 @@ priv fn access_causal_clause(d: blood.Diag, pres: Option<blood.Presentation>) ->
                 .Some(loc) => .Some("cannot mutate through ${cause_local_word(c, loc, pres)} because `$ty` may hold a read-only borrow")
                 .None => .Some("cannot mutate through this value because `$ty` may hold a read-only borrow")
             }
+        } else if c.held_slice is .Some(field) {
+            let what = match c.local { .Some(loc) => cause_local_word(c, loc, pres), .None => "this value" }
+            .Some(if field != "" {
+                "cannot lend $what as `mut` here: its field `$field` may hold a read-only slice, and the callee could write through it — declare the field `view [T]` if nothing writes through it, or fill it only with slices lent `mut`"
+            } else {
+                "cannot lend $what as `mut` here: a slice it holds may be read-only, and the callee could write through it — let it hold `view [T]` if nothing writes through them, or only slices lent `mut`"
+            })
         } else {
             match c.local {
                 Option.Some(loc) => if c.param is Option.Some(p) && p == loc {

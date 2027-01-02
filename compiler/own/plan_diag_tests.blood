@@ -446,6 +446,28 @@ test "generic borrow hints explain std.Storable for owned state and copied local
     assert !blood.diag.diag_hint(borrowed, names).contains("std.Storable")
 }
 
+test "a read-only slice in a value lent mut is named by its field, and the value's own mut is not asked for" {
+    let hdr = "${STRICT_STD}${P0_STD}namespace p\nstruct Frame { text: [u64], n: u64 }\n"
+    let names = blood.drive_core.slot_names_of(.Some(blood.Presentation { name: "p.bad", docs: "", locals: ["own", "work"], slots: [], type_params: [] }))
+    let cases = [
+        ("fn bad(mut own: Frame, work: |mut Frame| -> ()) { work(mut own); work(mut own) }", "cannot lend `own` as `mut` here: its field `text` may hold a read-only slice"),
+        ("fn bad(mut own: std.Vec<[u64]>, work: |mut std.Vec<[u64]>| -> ()) { work(mut own); work(mut own) }", "cannot lend `own` as `mut` here: a slice it holds may be read-only"),
+    ]
+    for (src, want) in cases {
+        let pb = compile_probe_closed("$hdr$src", ".bad")?
+        assert pb.verdict == "cannot_mutate_immutable_borrow"
+        let d = pd_reject(pb.cfg, pb.env, pb.callees)?
+        let msg = blood.drive_core.diag_row_message(blood.drive_core.diag_row(blood.drive.Why.Rejected { diags: [d.clone()] }, names))
+        std.r#test.assert_msg(msg.contains(want) && msg.contains("view [T]") && !msg.contains("change it to"), msg)
+        assert blood.diag.diag_hint(d, names).contains("never through a `view [T]`")
+    }
+    // A slice lent by itself keeps its own words.
+    let pb = compile_probe_closed("${hdr}fn put(mut c: [u64]) { c[0] = 1u64 }\nfn bad(own: [u64]) { let s: [u64] = own; put(mut s) }", ".bad")?
+    let d = pd_reject(pb.cfg, pb.env, pb.callees)?
+    let msg = blood.drive_core.diag_row_message(blood.drive_core.diag_row(blood.drive.Why.Rejected { diags: [d] }, names))
+    std.r#test.assert_msg(msg.contains("through an immutable borrow"), msg)
+}
+
 test "generic borrow hints cover move callbacks, rvalues, destructured bindings, and wrappers" {
     let hdr = "${STRICT_STD}${P0_STD}namespace p\n"
     let pres_p = blood.Presentation { name: "p.run", docs: "", locals: [], slots: [], type_params: ["P"] }

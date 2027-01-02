@@ -77,6 +77,10 @@ pub enum Why {
     /// A write or `move` handover through a value whose body-own type parameter `param` carries a
     /// read-only bound (`check_generic_writable`).
     ReadOnlyGeneric { local: Option<u32>, param: u32 }
+    /// A value lent `mut` to a call that holds a slice the callee may write through, where the slice
+    /// may be read-only: the value's local, and the field the slice lies in when its type writes one
+    /// (`check_held_slice`).
+    HeldReadOnly { local: Option<u32>, field: Option<str> }
     /// An overwriting `Op.Fill` that would discard a live `linear` value before it is consumed:
     /// the root local, whether `dst` projects into a sub-place, its dotted field/tuple path when
     /// every step is directly spellable (`p.a` -> `"a"`), and how the old value can be extracted.

@@ -109,7 +109,8 @@ priv fn diag_why_local(w: Why) -> Option<u32> {
         | .Loan { local, .. }
         | .Escape { local, .. }
         | .Overwrite { local, .. }
-        | .ReadOnlyGeneric { local, .. } => local
+        | .ReadOnlyGeneric { local, .. }
+        | .HeldReadOnly { local, .. } => local
         _ => Option<u32>.None
     }
 }
@@ -211,10 +212,14 @@ priv fn render_diag_in(g: blood.cfg.Cfg, op_g: blood.cfg.Cfg, from_closure: bool
             args.push(blood.DiagArg.Num { n: first.to_u64() })
             args.push(blood.DiagArg.Num { n: second.to_u64() })
         }
-        blood.Code.CannotMutateImmutableBorrow => if local is .Some(raw_p) {
-            if pres_local is .Some(p) {
+        blood.Code.CannotMutateImmutableBorrow => {
+            if local is .Some(raw_p) && pres_local is .Some(p) {
                 args.push(blood.DiagArg.Num { n: p.to_u64() })
                 if raw_p < g.header.param_count && !(d.why is .ReadOnlyGeneric) { diag_tag(mut args, "param", p) }
+            }
+            if d.why is .HeldReadOnly { field, .. } {
+                args.push(.Word { text: "held_slice" })
+                args.push(.Word { text: field ?? "" })
             }
         }
         blood.Code.AliasedLoopSource => {
@@ -473,10 +478,10 @@ priv fn diag_linear_field_escape(
         cur = up_i
     }
     let .Some((up_ty, field_ix, nested)) = found else { return }
-    let .Some((slot, name, count)) = check_named_field_info(g, env, up_ty, .None, field_ix) else {
+    let .Some((slot, field, count)) = check_named_field_info(g, env, up_ty, .None, field_ix) else {
         return
     }
-    if name == "" { return }
+    if field.name == "" { return }
     let shape: u32 = match (nested, count == 1) {
         (false, true) => 1
         (false, false) => 2
@@ -484,7 +489,7 @@ priv fn diag_linear_field_escape(
         (true, false) => 4
     }
     args.push(.Word { text: "linear_field" })
-    args.push(.Word { text: name })
+    args.push(.Word { text: field.name })
     diag_tag(mut args, "linear_field_shape", shape)
     args.push(.Def { slot })
 }

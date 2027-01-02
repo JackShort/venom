@@ -10,6 +10,9 @@ namespace blood.own;
 /// trailing `Deref` on a non-`view`/`mut` place fails closed by checking every handle under it.
 /// A subtree of owned data alone (`sg_mut_may_lend`, up to `MAX_TYPE_DEPTH`) lends nothing, so it
 /// names no step and avoids failing closed at `SG_MUT_DEPTH`: `mut m: Mutex<Vec<Option<S>>>` changes `m` alone.
+/// Neither does anything behind a `view`: no body writes through one, however it copies what it finds
+/// there, so a `view [T]` field may look at read-only memory (`check_value_slot_writable` says the same
+/// of a generic `T`'s instance).
 priv fn mut_formal_changes(g: blood.cfg.Cfg, env: blood.Sigs, input: u64, ty: blood.TyId) -> Vec<blood.ParamPath> {
     let memo = type_memo_new()
     sg_mut_formal_changes(g, env, mut memo, input, ty)
@@ -57,7 +60,7 @@ priv fn mut_formal_node(g: blood.cfg.Cfg, env: blood.Sigs, ty: blood.TyId) -> Op
 }
 /// What a bodiless callee may write through a `move` formal: every handle the value reaches,
 /// since a moved slice copies its header and leaves the caller's elements (`move h: Holder`'s
-/// `h.s` elements, a moved `view S`'s field, an instance of a generic `T`). The whole-value
+/// `h.s` elements, an instance of a generic `T`), but none behind a `view`. The whole-value
 /// path is no handle, and a bodied callee's summary is its own body's (`param_changes`).
 priv fn move_formal_handle_paths(g: blood.cfg.Cfg, env: blood.Sigs, input: u64, ty: blood.TyId) -> Vec<blood.ParamPath> {
     let out: Vec<blood.ParamPath> = []
@@ -359,8 +362,10 @@ priv fn sg_mut_may_lend(
 /// Walks `ty` in `m.keys[home]` with generic argument substitution. Returns `true` if the path
 /// cap (`SG_MUT_PATHS`) was hit so the caller marks the root fail-closed; hitting `SG_MUT_DEPTH`
 /// or an unopenable nominal marks the current `prefix` fail-closed directly. A subtree that lends
-/// nothing (`sg_mut_may_lend`) is skipped before the depth cap (up to `MAX_TYPE_DEPTH`).
-priv fn sg_mut_walk(dh: blood.Hash, types: blood.Types, env: blood.Sigs, input: u32, mut m: TypeMemo, home: u32, ty: blood.TyId, mut prefix: Vec<blood.PathStep>, mut stack: Vec<ViewVisit>, seen_elem: bool, mut out: Vec<blood.ParamPath>) -> bool {
+/// nothing (`sg_mut_may_lend`) is skipped before the depth cap (up to `MAX_TYPE_DEPTH`). `past_views`
+/// names the handles behind a `view` as well, for a caller that asks what a value reaches and not what
+/// is written through it.
+priv fn sg_mut_walk(dh: blood.Hash, types: blood.Types, env: blood.Sigs, input: u32, mut m: TypeMemo, home: u32, ty: blood.TyId, mut prefix: Vec<blood.PathStep>, mut stack: Vec<ViewVisit>, seen_elem: bool, mut out: Vec<blood.ParamPath>, past_views: bool = false) -> bool {
     if out.len() >= SG_MUT_PATHS { return true }
     if !sg_mut_may_lend(dh, types, env, mut m, home, ty) { return false }
     if prefix.len() >= SG_MUT_DEPTH {
@@ -379,30 +384,30 @@ priv fn sg_mut_walk(dh: blood.Hash, types: blood.Types, env: blood.Sigs, input: 
         blood.TyNode.Slice { elem } => {
             prefix.push(blood.PathStep.Element)
             out.push(blood.ParamPath { input, steps: prefix.clone() })
-            let hit = sg_mut_walk(dh, types, env, input, mut m, a.home, elem, mut prefix, mut stack, true, mut out)
+            let hit = sg_mut_walk(dh, types, env, input, mut m, a.home, elem, mut prefix, mut stack, true, mut out, past_views)
             prefix.truncate(prefix.len() - 1)
             hit
         }
         blood.TyNode.Mut { elem } => {
             prefix.push(blood.PathStep.Deref)
             out.push(blood.ParamPath { input, steps: prefix.clone() })
-            let hit = sg_mut_walk(dh, types, env, input, mut m, a.home, elem, mut prefix, mut stack, seen_elem, mut out)
+            let hit = sg_mut_walk(dh, types, env, input, mut m, a.home, elem, mut prefix, mut stack, seen_elem, mut out, past_views)
             prefix.truncate(prefix.len() - 1)
             hit
         }
         // What a `view T` lends is `T`'s, the caller's storage behind it: each handle `T` reaches
-        // is named past the view's `Deref` (`v.Deref.xs.Element` of `move v: view S`), where the
-        // caller's tree holds it and `check_handles_writable` judges the view. The view's own
+        // is named past the view's `Deref` (`v.Deref.xs.Element` of `v: view S`). The view's own
         // `Deref` is no write: a `view` never replaces what it looks at.
         blood.TyNode.View { elem } => {
+            if !past_views { return false }
             prefix.push(blood.PathStep.Deref)
-            let hit = sg_mut_walk(dh, types, env, input, mut m, a.home, elem, mut prefix, mut stack, seen_elem, mut out)
+            let hit = sg_mut_walk(dh, types, env, input, mut m, a.home, elem, mut prefix, mut stack, seen_elem, mut out, past_views)
             prefix.truncate(prefix.len() - 1)
             hit
         }
         blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem } => {
             prefix.push(blood.PathStep.Element)
-            let hit = sg_mut_walk(dh, types, env, input, mut m, a.home, elem, mut prefix, mut stack, true, mut out)
+            let hit = sg_mut_walk(dh, types, env, input, mut m, a.home, elem, mut prefix, mut stack, true, mut out, past_views)
             prefix.truncate(prefix.len() - 1)
             hit
         }
@@ -410,7 +415,7 @@ priv fn sg_mut_walk(dh: blood.Hash, types: blood.Types, env: blood.Sigs, input: 
             let hit = false
             for k: u64 in 0..items.len() {
                 prefix.push(blood.PathStep.Field { index: k.to_u32() })
-                if sg_mut_walk(dh, types, env, input, mut m, a.home, items[k], mut prefix, mut stack, seen_elem, mut out) { hit = true }
+                if sg_mut_walk(dh, types, env, input, mut m, a.home, items[k], mut prefix, mut stack, seen_elem, mut out, past_views) { hit = true }
                 prefix.truncate(prefix.len() - 1)
                 if hit { break }
             }
@@ -449,7 +454,7 @@ priv fn sg_mut_walk(dh: blood.Hash, types: blood.Types, env: blood.Sigs, input: 
                         let is_union = repr is blood.StructRepr.Union
                         for k: u64 in 0..fields.len() {
                             prefix.push(if is_union { blood.PathStep.UnionField { index: k.to_u32() } } else { blood.PathStep.Field { index: k.to_u32() } })
-                            if sg_mut_walk(dh, types, env, input, mut m, id, fields[k].ty, mut prefix, mut stack, seen_elem, mut out) { hit = true }
+                            if sg_mut_walk(dh, types, env, input, mut m, id, fields[k].ty, mut prefix, mut stack, seen_elem, mut out, past_views) { hit = true }
                             prefix.truncate(prefix.len() - 1)
                             if hit { break }
                         }
@@ -463,7 +468,7 @@ priv fn sg_mut_walk(dh: blood.Hash, types: blood.Types, env: blood.Sigs, input: 
                             if scope is VariantScope.Any || (scope is VariantScope.One { index: v } && v == vi) {
                                 for fi: u64 in 0..variants[vi].fields.len() {
                                     prefix.push(blood.PathStep.VariantField { variant: vi.to_u32(), index: fi.to_u32() })
-                                    if sg_mut_walk(dh, types, env, input, mut m, id, variants[vi].fields[fi].ty, mut prefix, mut stack, seen_elem, mut out) { hit = true }
+                                    if sg_mut_walk(dh, types, env, input, mut m, id, variants[vi].fields[fi].ty, mut prefix, mut stack, seen_elem, mut out, past_views) { hit = true }
                                     prefix.truncate(prefix.len() - 1)
                                     if hit { break }
                                 }
@@ -476,7 +481,7 @@ priv fn sg_mut_walk(dh: blood.Hash, types: blood.Types, env: blood.Sigs, input: 
                     if scope is VariantScope.One {
                         sg_mut_mark_truncated(types, env, m, a.home, a.ty, input, prefix, mut out)
                     } else {
-                        hit = sg_mut_walk(dh, types, env, input, mut m, id, base, mut prefix, mut stack, seen_elem, mut out)
+                        hit = sg_mut_walk(dh, types, env, input, mut m, id, base, mut prefix, mut stack, seen_elem, mut out, past_views)
                     }
                 }
                 _ => sg_mut_mark_truncated(types, env, m, a.home, a.ty, input, prefix, mut out)

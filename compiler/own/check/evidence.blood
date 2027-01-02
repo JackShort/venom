@@ -740,11 +740,11 @@ priv fn check_field_name(g: blood.cfg.Cfg, env: blood.Sigs, place: blood.cfg.Pla
     }
     Option<str>.None
 }
-/// Field `index` of struct `ty` (of variant `variant` when an enum): its nominal slot, written
-/// name, and total field count in that struct or variant.
+/// Field `index` of struct `ty` (of variant `variant` when an enum): its nominal slot, the field as
+/// declared, and total field count in that struct or variant.
 priv fn check_named_field_info(
     g: blood.cfg.Cfg, env: blood.Sigs, ty: blood.TyId, variant: Option<u32>, index: u32,
-) -> Option<(blood.SlotPath, str, u64)> {
+) -> Option<(blood.SlotPath, blood.SigField, u64)> {
     let ti = blood.Ordinal.index(ty)
     if ti >= g.types.nodes.len() { return .None }
     let blood.TyNode.Named { slot, .. } = g.types.nodes[ti] else { return .None }
@@ -755,12 +755,12 @@ priv fn check_named_field_info(
     match (sig.node, variant) {
         (blood.SigNode.Struct { fields, .. }, .None) => {
             if i >= fields.len() { return .None }
-            .Some((slot.clone(), fields[i].name.clone(), fields.len()))
+            .Some((slot.clone(), fields[i].clone(), fields.len()))
         }
         (blood.SigNode.Enum { variants, .. }, .Some(v)) => {
             let vi = v.to_u64()
             if vi >= variants.len() || i >= variants[vi].fields.len() { return .None }
-            .Some((slot.clone(), variants[vi].fields[i].name.clone(), variants[vi].fields.len()))
+            .Some((slot.clone(), variants[vi].fields[i].clone(), variants[vi].fields.len()))
         }
         _ => .None
     }
@@ -769,10 +769,19 @@ priv fn check_named_field_info(
 priv fn check_named_field(
     g: blood.cfg.Cfg, env: blood.Sigs, ty: blood.TyId, variant: Option<u32>, index: u32,
 ) -> Option<str> {
-    let .Some((_, name, _)) = check_named_field_info(g, env, ty, variant, index) else {
+    let .Some((_, field, _)) = check_named_field_info(g, env, ty, variant, index) else {
         return .None
     }
-    .Some(name)
+    .Some(field.name)
+}
+/// The same for a field its type does not keep private.
+priv fn check_public_field(
+    g: blood.cfg.Cfg, env: blood.Sigs, ty: blood.TyId, variant: Option<u32>, index: u32,
+) -> Option<str> {
+    let .Some((_, field, _)) = check_named_field_info(g, env, ty, variant, index) else {
+        return .None
+    }
+    if field.private { .None } else { .Some(field.name) }
 }
 /// The local a temp was read from (`let todo = items; todo` returns a read of `todo`).
 priv fn check_temp_local(g: blood.cfg.Cfg, d: BodyDomains, temp: blood.cfg.TempId) -> Option<u32> {
