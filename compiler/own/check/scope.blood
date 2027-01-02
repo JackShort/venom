@@ -401,8 +401,9 @@ priv fn check_mark_escaped(flow: FlowResult, w: u64, li: u64, mut out: CheckResu
         if pi < out.scope_escaped.len() && own_bit(flow.loans.parent_words, li * w, pi) { out.scope_escaped[pi] = true }
     }
 }
-/// An element that left its list and that nothing put back (`v`), where the list ends or the body does.
-/// Said once, at the operation that took it, and never as an escape of the loan that guards the hole.
+/// An element that left its list and that nothing put back (`v`), where the list is used or ends, or the
+/// body does. Said once, at the operation that took it: the loan that guards the hole is no borrow, so
+/// neither its escape nor a conflict with it is said beside it.
 priv fn check_element_gone(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, v: Vacancy, mut out: CheckResult) {
     let li = blood.Ordinal.index(v.guard_loan)
     if li < out.scope_escaped.len() && out.scope_escaped[li] { return }

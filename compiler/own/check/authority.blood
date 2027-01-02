@@ -1338,6 +1338,12 @@ priv fn check_exclusive(ctx: CheckBodyCtx, cur: StateCursor, at: ExclusiveCheck,
             }
         }
         if conflict {
+            // Nobody borrowed the list: the loan only guards the hole that a moved element left.
+            for v in cur.vacancies {
+                if blood.Ordinal.index(v.guard_loan) != li { continue }
+                check_element_gone(ctx.g, ctx.domains, ctx.flow, v, mut out)
+                return
+            }
             let lender: Option<u32> = if meta.lender_len > 0 {
                 match ctx.domains.tree.paths[blood.Ordinal.index(ctx.flow.loans.lender_pool[meta.lender_off.to_u64()])].root {
                     blood.cfg.Root.Local { local } => Option.Some(blood.Ordinal.index(local).to_u32())

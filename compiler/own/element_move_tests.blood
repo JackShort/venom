@@ -40,3 +40,36 @@ test "an element that is only read, copied or put back stays allowed" {
     }
     assert odd == ""
 }
+
+test "an element moved out in a body that never ends is refused too" {
+    let odd = ""
+    for body in [
+        "fn probed(k: u64) { while true { let t = (HERE, 1u64); let n = t.1 } }",
+        "fn probed(k: u64) { { let t = (HERE, 1u64); let n = t.1 }; while true { let m = k } }",
+        "fn probed(k: u64) { let t = (HERE, 1u64); while true { let m = t.1 } }",
+    ] {
+        for place in ["[\"x\", \"y\", \"z\"][k]", "list[k]"] {
+            let src = body.replace("HERE", place).replace("{ let t", "{ let list = [\"a\", \"b\", \"c\"]; let t")
+            let p = em(src)?
+            if p.verdict != "move_from_index" || p.diags.len() != 1 { odd.push("${p.verdict}, ${p.diags.len()}: $src\n") }
+        }
+    }
+    assert odd == ""
+}
+
+test "a slot that is filled again on every way is no hole" {
+    let head = "fn probed(k: u64) -> u64 { let list = [\"a\", \"b\"]; let t = (list[k], 1u64); "
+    assert em("${head}list[k] = \"n\"; t.1 }")?.verdict == "accepted"
+    let p = em("${head}if k == 0u64 { list[k] = \"n\" }; t.1 }")?
+    assert p.verdict == "move_from_index" && p.diags.len() == 1
+}
+
+test "a list with a hole in it is not said to be borrowed" {
+    let odd = ""
+    for after in ["for one in list { join(one, one) }; list[k] = \"n\"", "join(list[0], list[1]); list[k] = \"n\"", "let all = list.clone(); list[k] = \"n\""] {
+        let src = "fn probed(k: u64) -> u64 { let list = [\"a\", \"b\"]; let t = (list[k], 1u64); $after; t.1 }"
+        let p = em(src)?
+        if p.verdict != "move_from_index" || p.diags.len() != 1 { odd.push("${p.verdict}, ${p.diags.len()}: $src\n") }
+    }
+    assert odd == ""
+}

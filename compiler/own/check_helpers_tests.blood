@@ -372,6 +372,7 @@ test "check_exit prefers term_span on empty Raise block and uses Site.Whole when
         types: blood.Types { nodes: [blood.TyNode.Unit] },
     }
     let tz = blood.push_id(mut g_zero.temps, blood.Ordinal.of(0))
+    let _ = blood.push_id(mut g_zero.paths, blood.cfg.Path { root: .Temp { temp: blood.Ordinal.of(0) }, steps: [], up: .None })
     g_zero.blocks.append(blood.cfg.Block { ops: [], term: blood.cfg.Term.Return { value: tz }, loop_head: .None, term_span: .None })
     let d_z = build_body_domains_from(g_zero, empty_sigs, [], [])?
     let o_z = build_callee_oracle(g_zero, empty_sigs, mut d_z, [], .None, [])?
@@ -1208,6 +1209,7 @@ test "check_exit enforces exit obligations on Term.Interrupt and ignores Term.Tr
         types: blood.Types { nodes: [blood.TyNode.Unit] },
     }
     let _ = blood.push_id(mut g_zero.temps, blood.Ordinal.of(0))
+    let _ = blood.push_id(mut g_zero.paths, blood.cfg.Path { root: .Temp { temp: blood.Ordinal.of(0) }, steps: [], up: .None })
     g_zero.blocks.append(blood.cfg.Block { ops: [], term: blood.cfg.Term.Interrupt, loop_head: Option<u32>.None, term_span: Option<u32>.None })
     let d_z = build_body_domains_from(g_zero, empty_sigs, [], [])?
     let o_z = build_callee_oracle(g_zero, empty_sigs, mut d_z, [], Option<blood.FactsSig>.None, [])?
