@@ -2131,6 +2131,30 @@ test "drive render: trait_impl hint respects TraitImplOwner and never suggests o
         && !ts_iter.contains("T: std.Iter") && !ts_iter.contains("app.Metric")
 }
 
+test "drive render: a view that can't serve a trait names the operation, why, and the lines that put it right" {
+    let names = blood.drive_core.slot_names_of(.Some(blood.Presentation {
+        name: "app.text", docs: "", locals: [], slots: ["app.Store", "app.Doc"], type_params: [],
+    }))
+    let doc = blood.TyTree {
+        types: blood.Types { nodes: [.Named { slot: blood.SlotPath { slots: [1] }, args: [] }, .View { elem: blood.Ordinal.of(0) }] },
+        root: blood.Ordinal.of(1),
+    }
+    let refused = |binder: blood.Binder| -> blood.Diag {
+        let args: Vec<blood.DiagArg> = [.Def { slot: blood.SlotPath { slots: [0] } }, .Word("Store"), .Ty { ty: doc.clone() }, .Word("load")]
+        if !(binder is .View) { args.push(.Conv { b: binder }) }
+        args.push(.ImplOwner { owner: .ViewedSelf, generic: false })
+        blood.Diag { code: .TraitImpl, site: .Text { lo: 0, hi: 2 }, args }
+    }
+    for (binder, why) in [
+        (blood.Binder.Mut, "changes its `Self`"), (.Move, "takes its `Self` away"), (.View, "takes or gives back a `Self` of its own"),
+    ] {
+        assert render_diag_human_names(refused(binder), names).contains("a `view app.Doc` can only be read, but `load` of `app.Store` $why")
+    }
+    let hint = diag_hint(refused(.Mut), names)
+    for line in ["`f<app.Doc>(x)`", "`mut x: app.Doc` or `move x: app.Doc`", "`let own = x.to_owned()`"] { assert hint.contains(line) }
+    assert !hint.contains("impl app.Store")
+}
+
 test "drive render: trait_impl omits @derive for LocalNonDerivable and unscoped non-nominal heads" {
     let pres = blood.Presentation {
         name: "dd.main",

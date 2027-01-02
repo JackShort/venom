@@ -294,6 +294,7 @@ test "DiagArg.ImplOwner packs with tag 6, round-trips, and extracts owner" {
         (.TypeParam, 3, "type_param"),
         (.TraitSelf, 4, "trait_self"),
         (.LocalNonDerivable, 5, "local_non_derivable"),
+        (.ViewedSelf, 6, "viewed_self"),
     ]
     let out: buf<u8> = std.buf.new<u8>()
     for (owner, _, name) in cases {
@@ -317,9 +318,9 @@ test "DiagArg.ImplOwner packs with tag 6, round-trips, and extracts owner" {
         .ImplOwner { owner, generic } => owner == .TypeParam && generic
         _ => false
     }
-    let bad_owner: Vec<u8> = [6]
+    let bad_owner: Vec<u8> = [7]
     assert diag_unpack_malformed<TraitImplOwner>(bad_owner.view_of())
-    let bad_args: Vec<Vec<u8>> = [[6], [6, 0], [6, 6, 0], [6, 0, 2], [10]]
+    let bad_args: Vec<Vec<u8>> = [[6], [6, 0], [6, 7, 0], [6, 0, 2], [10]]
     for bad in bad_args { assert diag_unpack_malformed<DiagArg>(bad.view_of()) }
     let d = Diag {
         code: .TraitImpl,

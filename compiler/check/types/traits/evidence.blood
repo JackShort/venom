@@ -87,10 +87,7 @@ pub fn trait_miss(
     ty: blood.TyId,
     at: blood.Site,
 ) -> blood.Rejected {
-    let args: Vec<blood.DiagArg> = [.Def(trait_.clone())]
-    // A body that needs the trait without writing it (`a == b` needs `std.Eq`) can't spell the slot.
-    if call_target_name(env, trait_) is .Some(name) { args.push(.Word(name)) }
-    args.push(scalar_arg(types, ty))
+    let args = trait_miss_args(env, types, trait_, ty)
     let std_pkg = blood.PackageId.of_root("std")
     if trait_impl_owner(
         env.sigs, env.own, env.self_param, types, trait_, ty, env_own_pkg_id(env), env.row_pkgs,
@@ -100,6 +97,63 @@ pub fn trait_miss(
         args.push(blood.DiagArg.ImplOwner { owner, generic })
     }
     reject(at, blood.Code.TraitImpl, args)
+}
+
+/// What a refusal for a missing `trait_` of `ty` names first: the trait, its name, and the type.
+priv fn trait_miss_args(env: Env, types: blood.Types, trait_: blood.SlotPath, ty: blood.TyId) -> Vec<blood.DiagArg> {
+    let args: Vec<blood.DiagArg> = [.Def(trait_.clone())]
+    // A body that needs the trait without writing it (`a == b` needs `std.Eq`) can't spell the slot.
+    if call_target_name(env, trait_) is .Some(name) { args.push(.Word(name)) }
+    args.push(scalar_arg(types, ty))
+    args
+}
+
+/// Impl lookup ignores leading views, so a `view X` finds the impl of `X`. That one serves it only
+/// for an op that reads a bare `Self` (`blood.sig_op_serves_view`): any other takes, changes or gives
+/// back an `X`, and a body that holds a `view` of one must not reach past it. Of a call's op that is
+/// asked of the op alone, of a generic bound of all it lets the body call.
+priv fn check_view_ops(
+    env: Env, types: blood.Types, trait_: blood.SlotPath, tr: blood.Sig, ty: blood.TyId, need: ImplNeed, at: blood.Site,
+) fails { blood.Rejected } {
+    if !(types.nodes[blood.Ordinal.index(ty)] is .View) { return }
+    let .Trait { ops, .. } = tr.node else { return }
+    for i in 0..ops.len() {
+        if need is .Op { index } && index.to_u64() != i || blood.sig_op_serves_view(tr, ops[i]) { continue }
+        let args = trait_miss_args(env, types, trait_, ty)
+        args.push(.Word(ops[i].name.clone()))
+        for p in ops[i].params {
+            if !(p.binder is .View) && blood.ty_is_bare_self(tr.types, p.ty) {
+                args.push(.Conv { b: p.binder })
+                break
+            }
+        }
+        args.push(.ImplOwner { owner: .ViewedSelf, generic: trait_is_generic(env.sigs, env.own, trait_) })
+        fail reject(at, .TraitImpl, args)
+    }
+}
+
+/// `sub` with the `X` itself for each `view X` that the function only borrows
+/// (`blood.sig_fn_only_lends`), where a bound asks for more than a view can do ([[check_view_ops]]):
+/// `encode<T: Json>(x: T)` on a `view Doc` runs as `encode<Doc>`. Its body gets the same loan, and what
+/// it makes or changes by the bound is a `Doc` of its own.
+pub fn lend_viewed(env: Env, types: blood.Types, sig: blood.Sig, path: blood.SlotPath, move sub: Subst, at: blood.Site) -> Subst fails { blood.Unsupported } {
+    match move sub {
+        .Rigid { self_ty } => .Rigid { self_ty }
+        .Concrete { args, self_ty } => {
+            for k in 0..std.num.min(args.len(), sig.generics.len()) {
+                let .View { elem } = types.nodes[blood.Ordinal.index(args[k])] else { continue }
+                if types.nodes[blood.Ordinal.index(elem)] is .View || !blood.sig_fn_only_lends(sig, k) { continue }
+                for b in sig.generics[k].bounds {
+                    let tr = nominal_sig_view(env, rebase(env, path, b.target, at)?, at)?
+                    if tr.node is .Trait { ops, .. } && ops.any(|op| !blood.sig_op_serves_view(tr, op)) {
+                        args[k] = elem
+                        break
+                    }
+                }
+            }
+            .Concrete { args, self_ty }
+        }
+    }
 }
 
 /// When `ty` wraps a `TyNode.Param` in `1..=MAX_THIN_VIEW_DEPTH` leading `view` layers and `tr` is
@@ -245,6 +299,7 @@ priv fn evidence_impl_step(
         let have: Vec<blood.TyId> = [import_inst(env, mut s, sig.types, found.slot, a, args_subst(found.args), at)? for a in args]
         for k in 0..want.len() { expect_same(env, s.b.g.types, want[k], have[k], Rel.Exact, at)? }
     }
+    if w is .Some(reach) { check_view_ops(env, s.b.g.types, trait_, tr, ty, reach.need, at)? }
     let inner = bound_evidence_depth_with(env, mut s, sig, found.slot, args_subst(found.args), w, at, depth + 1, policy)?
     if s.index.need_rerun { return .Rerun }
     if w is .Some(reach) {

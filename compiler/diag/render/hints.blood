@@ -720,6 +720,11 @@ priv fn trait_impl_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str
         } else {
             "add a `$target: $tr` bound on the type parameter"
         }
+        .Some(.ViewedSelf) => {
+            let read = "where the function only reads the value, name its type: `f<$target>(x)`"
+            let change = "to change or keep the original, take `mut x: $target` or `move x: $target` instead of a `view`"
+            "$read; $change; otherwise pass a copy of your own: `let own = x.to_owned()`, then `own`"
+        }
         .Some(.TraitSelf) => {
             let bound = if generic {
                 "`$tr` bound (with its type arguments)"
