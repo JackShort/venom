@@ -1,0 +1,119 @@
+/// Temporary dump of slots and loans; never committed.
+namespace blood.own;
+
+priv fn zz_steps(steps: [blood.PathStep]) -> str {
+    let s = ""
+    for st in steps {
+        match st {
+            .Field(index) => s.push(".${index}")
+            .VariantField { variant, index } => s.push(".v${variant}f${index}")
+            .Element => s.push("[]")
+            .Deref => s.push("*")
+            .UnionField(index) => s.push(".u${index}")
+        }
+    }
+    s
+}
+priv fn zz_root(r: blood.cfg.Root) -> str {
+    match r {
+        .Local(local) => "L${blood.Ordinal.index(local)}"
+        .Temp(temp) => "T${blood.Ordinal.index(temp)}"
+        .Arena => "arena"
+    }
+}
+priv fn zz_path(d: BodyDomains, p: OwnPathId) -> str {
+    let i = blood.Ordinal.index(p)
+    "${zz_root(d.tree.paths[i].root)}${zz_steps(d.tree.paths[i].steps)}"
+}
+priv fn zz_src(s: blood.OriginSource) -> str {
+    match s {
+        .Storage { input, steps } => "Storage(${input}${zz_steps(steps)})"
+        .Held { input, steps } => "Held(${input}${zz_steps(steps)})"
+        .CallableEnv { input, .. } => "Env(${input})"
+        .ScopedService { .. } => "Scoped"
+        .TypeSlot { .. } => "TypeSlot"
+        .CopiedReadOnly => "CopiedRO"
+    }
+}
+priv fn zz_kind(k: blood.LoanKind) -> str { if k == blood.LoanKind.Mut { "mut" } else { "view" } }
+priv fn zz_dump(tag: str, src: str, want: str) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${src}", want)?
+    let out = "\n== ${tag} ${want}: ${p.verdict}\n"
+    for c in p.callees {
+        if c is .Some(sig) {
+            for rows in sig.result_origins { for r in rows {
+                out.push("  callee out${zz_steps(r.out_steps)} ${zz_kind(r.kind)} from")
+                for s in r.sources { out.push(" ${zz_src(s)}") }
+                out.push("\n")
+            } }
+        }
+    }
+    if p.verdict.starts_with("check:") || p.verdict.starts_with("sig:") || p.verdict.starts_with("resolve:") { let _ = dbg(out); return }
+    let d = build_body_domains_from(p.cfg, p.env, p.callees, [])?
+    for v in d.view_slots { out.push("  slot ${zz_path(d, v)}\n") }
+    for v in d.cut_slots { out.push("  CUT ${zz_path(d, v)}\n") }
+    for v in d.unslotted_cut_roots { out.push("  ROOTCUT ${zz_path(d, v)}\n") }
+    for v in d.catch_all_roots { out.push("  CATCHALL ${zz_path(d, v)}\n") }
+    let flow = probe_flow(p)?
+    for li in 0..flow.loans.metas.len() {
+        let m = flow.loans.metas[li]
+        let role = match m.role { .Entry => "entry", .Use => "use", .Result => "result", .Copy => "copy", .FrameAlias => "alias" }
+        let source = match m.source {
+            .External { origin } => "ext ${zz_src(origin)}"
+            .FrameLocal { root } => "frame ${zz_root(root)}"
+            .Reborrow { root } => "reborrow ${zz_root(root)}"
+            .LentHeap { root } => "heap ${zz_root(root)}"
+            .MoveParamStorage { param } => "movestore ${param}"
+            .CopiedStrParam { param } => "copystr ${param}"
+            .Arena { .. } => "arena", .ScopedCell { .. } => "cell", .SplitHalf { .. } => "split", .Static => "static"
+        }
+        out.push("  loan ${li} ${role} ${zz_kind(m.kind)} op${blood.Ordinal.index(m.site)} ${source} lenders")
+        for k in 0..m.lender_len.to_u64() { out.push(" ${zz_path(d, flow.loans.lender_pool[m.lender_off.to_u64() + k])}") }
+        out.push(" parents")
+        for q in m.parents { out.push(" ${blood.Ordinal.index(q)}") }
+        out.push("\n")
+    }
+    for oi in 0..flow.loans.elem_held.len() { for k in flow.loans.elem_held[oi] { out.push("  elem_held op${oi} group ${k.group} row ${k.row} src ${k.src}\n") } }
+    let m = build_mode(p.cfg, p.env, d)?
+    let oracle = build_callee_oracle(p.cfg, p.env, mut d, p.callees, Option<blood.FactsSig>.None, [])?
+    let f = solve_flow(p.cfg, p.env, d, m, oracle)?
+    let l = solve_live(p.cfg, d, m, f, oracle)
+    let n = f.loans.metas.len()
+    let w = l.loan_stride.to_u64()
+    for bid in m.rpo.order {
+        let cur = flow_cursor(p.cfg, d, f.slabs, bid)
+        for id in p.cfg.block(bid).ops {
+            let oi = blood.Ordinal.index(id)
+            out.push("  op${oi} active")
+            if check_live_row_base(l.before_op_active, oi, w) is .Some(base) {
+                for li in 0..n { if own_bit(l.before_op_active, base, li) { out.push(" ${li}") } }
+            }
+            out.push("\n")
+            flow_step(p.cfg, d, m, oracle, f.loans, mut cur, id)
+            for v in 0..d.view_slots.len() {
+                let words = Vec.filled(f.slabs.loan_words_stride.to_u64(), 0u64)
+                flow_slot_words(cur.origins, blood.Ordinal.of(v), mut words)
+                if !words.any({ x => x != 0 }) { continue }
+                out.push("    ${zz_path(d, d.view_slots[v])}:")
+                for li in 0..n { if own_bit(words, 0, li) { out.push(" ${li}") } }
+                out.push("\n")
+            }
+        }
+    }
+    let _ = dbg(out)
+}
+
+priv const ZZ_TYPES: str = """
+struct Xs { xs: [u64], now: u64 }
+fn vom<T>(mut v: std.Vec<T>) -> [T] { std.buf.slice_mut<T>(mut v.items, 0u64, std.Vec.len<T>(v)) }
+"""
+
+test "zz dump" {
+    for src in [
+        "fn run<T>(mut v: std.Vec<T>, f: fn(mut T) -> [u64]) -> [u64] from { v } { f(mut vom(mut v)[0u64]) }",
+        "fn run<T>(mut v: std.Vec<T>, f: fn(mut T) -> [u64]) -> [u64] from { v } { let s = vom(mut v)\n f(mut s[0u64]) }",
+        "fn run<T>(mut v: std.Vec<T>, f: fn(mut T) -> [u64]) -> [u64] from { v } { let s = std.buf.slice_mut<T>(mut v.items, 0u64, 2u64)\n f(mut s[0u64]) }",
+        "fn run<T>(s: [T], f: fn(mut T) -> [u64]) -> [u64] from { s } { f(mut s[0u64]) }",
+    ] { zz_dump(src, "${ZZ_TYPES}${src}", ".run")? }
+    assert false
+}

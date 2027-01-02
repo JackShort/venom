@@ -1,0 +1,7 @@
+namespace nolib
+pub extern service NolibRaw {
+    fn answer() -> i32 = "nolib_answer"
+}
+test "calls the library" {
+    provide { NolibRaw } { assert NolibRaw.answer() == 42i32 }
+}

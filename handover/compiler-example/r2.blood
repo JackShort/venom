@@ -1,0 +1,18 @@
+struct Dice{seed:u64}
+fn Dice.roll(mut d:Dice)->f64{d.seed=(d.seed*48271u64)%2147483647u64;d.seed.to_f64()/2147483647.0}
+fn Dice.between(mut d:Dice,a:f64,b:f64)->f64{a+(b-a)*d.roll()}
+fn pick(mut items:Vec<str>,mut d:Dice,kind:u64,p:[f64;3]){
+    let name=["a","b","c"][kind]
+    let thick=[0.107f64,0.163,0.135][kind]
+    let wide=std.f64.min(1.0,d.between(0.2,0.27)/thick)
+    let (yaw,lean,roll)=(p[0],p[1],d.roll()*6.28)
+    let tone=["1","2","3","4"][(d.roll()*3.99).to_u64()]
+    let (slot,skin)=(["x","y","z"][kind],if kind==0u64{"p"}else{"q"})
+    items.push("$name $slot $skin $wide $yaw $lean $roll $tone")
+}
+test "a pick"{
+    let items:Vec<str>=[]
+    let d=Dice{seed:7u64}
+    pick(mut items,mut d,1u64,[1.0,2.0,3.0])
+    assert items.len()==1u64
+}

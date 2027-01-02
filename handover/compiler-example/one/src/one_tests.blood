@@ -1,0 +1,8 @@
+fn touch(mut d:u64){d=d+1u64}
+fn pick(kind:u64)->u64{
+    let d=3u64
+    touch(mut d)
+    let (slot,skin)=(kind,if kind==0u64{5u64}else{6u64})
+    d+slot+skin
+}
+test "a pick"{assert pick(1u64)==11u64}

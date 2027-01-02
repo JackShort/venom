@@ -1,0 +1,9 @@
+/// A package whose native library was never built.
+Package {
+    name: "nolib"
+    caps: []
+    ffi: Ffi {
+        symbols: ["nolib_*"]
+        macos: Link { lib_dirs: ["lib"], libs: ["nolib"] }
+    }
+}
