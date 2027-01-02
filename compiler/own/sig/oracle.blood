@@ -293,6 +293,7 @@ priv fn build_callee_oracle_tables(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tb
     // stays `has_closures`-only.
     let (keep_slots, keep_env) = sg_oracle_keep_flags(g, env, slot_sigs, has_closures, has_closure_op)
     let oracle = CalleeOracle { op_args, call_captures, slot_sigs: [], self_sig: .None, group_sigs: [], op_sig_idx, summaries, op_joins_task, op_exits_scope, closure_changes, closure_keeps, closure_read_only, target_os_mask }
+    sg_open_values(g, env, domains, mut oracle)
     (oracle, keep_slots, keep_env)
 }
 
@@ -384,6 +385,7 @@ priv fn build_callee_oracle_owned_tables(g: blood.cfg.Cfg, self_row: Option<u32>
             }
         }
         let oracle = CalleeOracle { op_args: [], call_captures: [], slot_sigs: [], self_sig: Option<blood.FactsSig>.None, group_sigs: [], op_sig_idx, summaries, op_joins_task, closure_changes: [], target_os_mask }
+        sg_open_values(g, env, domains, mut oracle)
         if keep_slots { oracle.slot_sigs = move slot_sigs }
         if keep_env { oracle.self_sig = move self_sig; oracle.group_sigs = move group_sigs }
         oracle

@@ -534,7 +534,7 @@ priv fn own_ceiling_stray(g: blood.cfg.Cfg, domains: BodyDomains, flow: FlowResu
     let kept: Vec<bool> = Vec.filled(g.header.param_count.to_u64(), false)
     let is_mut = false
     let unused_defs: Option<Vec<Option<blood.cfg.OpId>>> = .None
-    sg_sources(g, .None, domains, flow, all, .None, .None, mut unused_defs, mut srcs, mut kept, mut is_mut)
+    sg_sources(g, .None, domains, flow, all, Vec.filled(all.len(), 0u64), .None, .None, mut unused_defs, mut srcs, mut kept, mut is_mut)
     for s in srcs {
         if s is blood.OriginSource.CopiedReadOnly { continue }
         match s.input() {

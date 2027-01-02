@@ -101,13 +101,74 @@ priv fn sg_static_publishes_ro(
     !view_paths_uncut(g.header.hash, g.types, e, domains.type_own, mut memo, 0u32, rty)
 }
 
+/// The loans among `words`, which the place `at` holds, that only say what a callee handed on
+/// (`LoanMeta.handed_on`) and that the caller is told as `Held`: those below a slice or `mut` that
+/// itself lends, writable, all they are on. `fn lend(mut x: T) -> [Row] { x.rows.view_of_mut() }` so
+/// tells of its own `Row` what `view_of_mut` tells of every `T`: the slice borrows `x.rows`, and a
+/// reference in an element is the one that `x.rows[]` held. Told as a borrow of `x` too, it would make
+/// a caller's own list the lender of what it only keeps. A reference that leaves alone stays one:
+/// nothing else says that it is for one user at a time.
+priv fn sg_handed_on(domains: BodyDomains, loans: LoanTable, sc: OriginScratch, at: OwnPathId, words: Vec<u64>) -> Vec<u64> {
+    let out = Vec.filled(words.len(), 0u64)
+    if !loans.has_handed_on { return out }
+    let .Some(up) = domains.tree.paths[blood.Ordinal.index(at)].up else { return out }
+    let above = flow_holder_base(domains, up)
+    if path_handle(domains, above) is .Storage { return out }
+    let n = loans.metas.len()
+    let lent = own_bits(flow_path_words(domains, sc, above, false), n)
+    for li in own_bits(words, n) {
+        let meta = loans.metas[li]
+        if !meta.handed_on || meta.lender_len != 1u16 { continue }
+        let lender = loans.lender_pool[meta.lender_off.to_u64()]
+        let covered = lent.any({ wi =>
+            let whole = loans.metas[wi]
+            whole.kind is .Mut && !whole.handed_on && !(whole.role is .Entry) && whole.lender_len == 1u16
+                && own_path_covers(domains.tree, loans.lender_pool[whole.lender_off.to_u64()], lender)
+        })
+        if covered { own_set(mut out, 0, li) }
+    }
+    out
+}
+
+/// Adds the parents of the loans in `words`, all the way up. One in `handed` says what its place holds,
+/// and with that what the entry loan of the same place would: that one is left out, unless it is
+/// reached by another way too.
+priv fn sg_expand_told(loans: LoanTable, handed: Vec<u64>, mut words: Vec<u64>) {
+    if !handed.any(|w| w != 0) { live_expand(loans, mut words); return }
+    let queue = own_bits(words, loans.metas.len())
+    let at: u64 = 0
+    while at < queue.len() {
+        let li = queue[at]
+        at = at + 1
+        for p in loans.metas[li].parents {
+            let pi = blood.Ordinal.index(p)
+            if own_bit(words, 0, pi) || (own_bit(handed, 0, li) && sg_same_entry(loans, li, pi)) { continue }
+            own_set(mut words, 0, pi)
+            queue.push(pi)
+        }
+    }
+}
+
+/// Whether `entry` is the entry loan of the one place that `loan` is on.
+priv fn sg_same_entry(loans: LoanTable, loan: u64, entry: u64) -> bool {
+    let a = loans.metas[loan]
+    let b = loans.metas[entry]
+    b.role is .Entry && a.lender_len == 1u16 && b.lender_len == 1u16
+        && loans.lender_pool[a.lender_off.to_u64()] == loans.lender_pool[b.lender_off.to_u64()]
+}
+
+/// `src` as the caller is told it where its loan is one that a callee handed on (`sg_handed_on`).
+priv fn sg_told_source(handed: bool, src: blood.OriginSource) -> blood.OriginSource {
+    if handed && src is .Storage { input, steps } { .Held { input, steps: steps.clone() } } else { src.clone() }
+}
+
 /// Caller-visible sources of the loans in `words`: an `External` loan's own origin, a frame
 /// borrow of a `view`/`mut` parameter's place as that parameter's path. `CopiedStrParam` marks
 /// its parameter kept; `Arena` is the caller's arena, published as `arena`'s service slot; every
 /// other source is a local lender J4 refuses at the exit.
 priv fn sg_sources(
     g: blood.cfg.Cfg, env: Option<view blood.Sigs>, domains: BodyDomains, flow: FlowResult,
-    words: Vec<u64>, into: Option<OwnPathId>, arena: Option<u16>,
+    words: Vec<u64>, handed: Vec<u64>, into: Option<OwnPathId>, arena: Option<u16>,
     mut unique_defs: Option<Vec<Option<blood.cfg.OpId>>>,
     mut srcs: Vec<blood.OriginSource>, mut kept: Vec<bool>, mut is_mut: bool,
 ) {
@@ -156,7 +217,7 @@ priv fn sg_sources(
                         && src.param() is .Some(p) && !sg_steps_eq(p.steps, domains.tree.paths[blood.Ordinal.index(path)].steps)
                         && (src is .Held { .. } || sg_param_held(domains, p.input, p.steps, slot_addr))
                     if !same || moved_entry || sg_is_self_storage(domains, meta.role, src, slot_addr) {
-                        sg_note_source(mut srcs, src)
+                        sg_note_source(mut srcs, sg_told_source(own_bit(handed, 0, li), src))
                         if !moved_held && meta.kind is .Mut { is_mut = true }
                     }
                 }
@@ -183,7 +244,7 @@ priv fn sg_sources(
                                 let src = sg_param_source(domains, meta.kind, i.to_u32(), path.steps, slot_addr)
                                 let same = skip_param is Option.Some { value: sp } && sp == i
                                 if !same || sg_is_self_storage(domains, meta.role, src, slot_addr) {
-                                    sg_note_source(mut srcs, src)
+                                    sg_note_source(mut srcs, sg_told_source(own_bit(handed, 0, li), src))
                                     if meta.kind is blood.LoanKind.Mut { is_mut = true }
                                 }
                             }
@@ -909,14 +970,15 @@ priv fn summarize_body(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, 
                         for wi in 0..stride { words[wi] = 0u64 }
                     }
                     flow_slot_words(sc, slot, mut words)
-                    live_expand(flow.loans, mut words)
+                    let handed = sg_handed_on(domains, flow.loans, sc, slot_path, words)
+                    sg_expand_told(flow.loans, handed, mut words)
                     sources.clear()
                     let is_mut = false
                     if target_exit is Option.Some { value: e } {
                         // `slot_path` is rooted at `Root.Temp`, so `skip_param` stays `.None` and
                         // `moved_entry` stays `false`, while `path_has_scope_frame` guards exits.
                         sg_sources(
-                            g, .Some(env), domains, flow, words, .Some(slot_path), arena,
+                            g, .Some(env), domains, flow, words, handed, .Some(slot_path), arena,
                             mut unique_defs, mut sources, mut kept, mut is_mut,
                         )
                         if is_mut {
@@ -934,7 +996,7 @@ priv fn summarize_body(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, 
                         }
                     } else if target_param is Option.Some { value: i } {
                         sg_sources(
-                            g, .Some(env), domains, flow, words, .Some(slot_path), arena,
+                            g, .Some(env), domains, flow, words, handed, .Some(slot_path), arena,
                             mut unique_defs, mut sources, mut kept, mut is_mut,
                         )
                         if is_mut {

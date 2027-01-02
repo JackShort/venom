@@ -1,0 +1,163 @@
+/// What a generic callee hands on of its own `T` is told apart at the call (`sg_open_values`): a slice
+/// from `v.view_of_mut()` is judged just as the same slice taken without a wrapper.
+namespace blood.own;
+
+/// A slice of `v` straight from its buffer, out of one generic function, and out of two.
+priv const OV_CUTS: [str; 3] = ["std.buf.slice_mut<E>(mut b.items, 0u64, 2u64)", "once(mut b)", "twice(mut b)"]
+priv const OV_TYPES: str = "fn once<T>(mut v: std.Vec<T>) -> [T] { std.buf.slice_mut<T>(mut v.items, 0u64, 2u64) }\nfn twice<T>(mut v: std.Vec<T>) -> [T] { once(mut v) }\nstruct Xs { xs: [u64], now: u64 }\nstruct Ys { xs: [u64], ys: [u64], now: u64 }\nstruct Pair<W, U> { w: W, u: U, now: u64 }\nstruct Call<W> { w: W, f: fn(u64) -> u64, now: u64 }\nfn m_ys(mut d: Ys) { d.now += 1u64 }\nfn m_call<W>(mut d: Call<W>) { let g = d.f\n d.now = g(1u64) }\nfn m_pair<W, U>(mut d: Pair<W, U>) { d.now += 1u64 }\nfn two(mut a: [u64], mut b: [u64]) { a[0] = 1u64\n b[0] = 2u64 }\n"
+
+/// The verdict on a body that takes its slices of `b: Vec<elem>` with `CUT`, the same for every way to
+/// take them, or what each way gives.
+priv fn ov(head: str, elem: str, body: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let said: Vec<str> = []
+    for cut in OV_CUTS {
+        let src = "fn run${head} { ${body.replace("CUT", cut.replace("<E>", "<${elem}>"))} }"
+        let p = compile_probe_closed("${STRICT_STD}${P0_STD}${OV_TYPES}${src}", ".run")?
+        said.push(move p.verdict)
+    }
+    if said.all({ s => s == said[0] }) { said[0].clone() } else { "${said[0]}, ${said[1]}, ${said[2]}" }
+}
+
+test "a plain field beside a reference in an element is written through the slice of a wrapper" {
+    std.test.assert_eq("one reference", ov("(mut b: std.Vec<Xs>)", "Xs", "let d = CUT\n d[0].now = 1u64")?, "accepted")
+    std.test.assert_eq("two references", ov("(mut b: std.Vec<Ys>)", "Ys", "let d = CUT\n d[0].now = 1u64")?, "accepted")
+    std.test.assert_eq("through the reference", ov("(mut b: std.Vec<Ys>)", "Ys", "let d = CUT\n d[0].xs[0] = 1u64")?, "accepted")
+    std.test.assert_eq("beside a copy", ov("(mut b: std.Vec<Ys>)", "Ys", "let d = CUT\n let h = d[0].xs\n d[0].now = 1u64\n h[0] = 2u64")?, "accepted")
+}
+
+test "an element with two references goes to a function by mut" {
+    std.test.assert_eq("two slices", ov("(mut b: std.Vec<Ys>)", "Ys", "let d = CUT\n m_ys(mut d[0])")?, "accepted")
+    std.test.assert_eq("two open fields", ov("<W, U>(mut b: std.Vec<Pair<W, U>>)", "Pair<W, U>", "let d = CUT\n m_pair(mut d[0])")?, "accepted")
+    std.test.assert_eq("two storable fields", ov("<W: std.Storable, U: std.Storable>(mut b: std.Vec<Pair<W, U>>)", "Pair<W, U>", "let d = CUT\n m_pair(mut d[0])")?, "accepted")
+    std.test.assert_eq("a slice and an open field", ov("<W>(mut b: std.Vec<Pair<[u64], W>>)", "Pair<[u64], W>", "let d = CUT\n m_pair(mut d[0])")?, "accepted")
+}
+
+test "a bare fn beside an open field is a reference like any other" {
+    for (head, elem) in [("<W: std.Storable>(mut b: std.Vec<Call<W>>)", "Call<W>"), ("<W>(mut b: std.Vec<Call<W>>)", "Call<W>"), ("(mut b: std.Vec<Call<[u64]>>)", "Call<[u64]>")] {
+        std.test.assert_eq("$head to a function", ov(head, elem, "let d = CUT\n m_call(mut d[0])")?, "accepted")
+        std.test.assert_eq("$head a plain field", ov(head, elem, "let d = CUT\n let g = d[0].f\n d[0].now = g(1u64)")?, "accepted")
+    }
+    std.test.assert_eq("a read-only handle beside it", ov("(mut b: std.Vec<Call<[u64]>>, ro: [u64])", "Call<[u64]>", "let d = CUT\n d[0].w = ro\n d[0].w[0] = 1u64")?, "cannot_mutate_immutable_borrow")
+}
+
+test "two writable handles to one place in the slice of a wrapper stay refused" {
+    let of = "(mut b: std.Vec<Ys>)"
+    std.test.assert_eq("one field twice", ov(of, "Ys", "let d = CUT\n two(mut d[0].xs, mut d[0].xs)")?, "aliased_call_arguments")
+    std.test.assert_eq("one field of two elements", ov("(mut b: std.Vec<Ys>, i: u64, j: u64)", "Ys", "let d = CUT\n two(mut d[i].xs, mut d[j].xs)")?, "aliased_call_arguments")
+    std.test.assert_eq("a copy beside its field", ov(of, "Ys", "let d = CUT\n let h = d[0].xs\n two(mut h, mut d[0].xs)")?, "aliased_call_arguments")
+    std.test.assert_eq("two copies", ov(of, "Ys", "let d = CUT\n let h = d[0].xs\n let k = d[0].xs\n two(mut h, mut k)")?, "aliased_call_arguments")
+    // The second field holds what the first did, whatever the callee said of it.
+    std.test.assert_eq("a handle put into the other field", ov(of, "Ys", "let d = CUT\n d[0].ys = d[0].xs\n two(mut d[0].xs, mut d[0].ys)")?, "aliased_call_arguments")
+}
+
+test "two slices of one container stay refused" {
+    let of = "(mut b: std.Vec<Ys>)"
+    std.test.assert_eq("plain fields", ov(of, "Ys", "let d = CUT\n let e = CUT\n d[0].now = 1u64\n e[0].now = 2u64")?, "live_view")
+    std.test.assert_eq("one reference", ov(of, "Ys", "let d = CUT\n let e = CUT\n two(mut d[0].xs, mut e[0].xs)")?, "live_view")
+    std.test.assert_eq("two references", ov(of, "Ys", "let d = CUT\n let e = CUT\n two(mut d[0].xs, mut e[0].ys)")?, "live_view")
+}
+
+test "the slice of a wrapper neither outlives its container nor lifts a read-only bound" {
+    std.test.assert_eq("a slice of a local", ov("() -> [Ys]", "Ys", "let b = std.Vec<Ys> { items: std.buf_new<Ys>() }\n CUT")?, "view_escapes")
+    std.test.assert_eq("a read-only handle put in", ov("(mut b: std.Vec<Ys>, ro: [u64])", "Ys", "let d = CUT\n d[0].xs = ro\n d[0].xs[0] = 1u64")?, "cannot_mutate_immutable_borrow")
+    std.test.assert_eq("a read-only container", ov("(b: std.Vec<Ys>)", "Ys", "let d = CUT\n d[0].now = 1u64")?, "check:cannot_mutate_immutable_borrow")
+}
+
+/// Two columns of one value, lent by one call, for elements without a reference, with one, and with
+/// two. `FREE` after an element replaces a list of its own, and so frees what lay in the old one.
+priv const OV_COLUMNS: str = """
+struct Own { v: std.Vec<u64> }
+struct Ref { v: std.Vec<u64>, r: [u64] }
+struct Refs { v: std.Vec<u64>, r: [u64], q: [u64] }
+struct Two { s: std.Vec<E>, t: std.Vec<E> }
+struct Lent { s: [E], t: [E] }
+fn lend(mut x: Two) -> Lent { Lent { s: once(mut x.s), t: once(mut x.t) } }
+fn again(mut c: Lent) -> Lent { Lent { s: c.s[0..2], t: c.t[0..2] } }
+fn cut(mut v: std.Vec<u64>) -> [u64] { std.buf.slice_mut<u64>(mut v.items, 0u64, 1u64) }
+fn grow<T>(mut v: std.Vec<T>) { v = std.Vec.new<T>() }
+"""
+priv const OV_FREE: str = ".v = std.Vec.new<u64>()"
+
+/// The verdict on `body` with two columns `x`, which the caller owns (`local`) or was lent.
+priv fn columns(elem: str, local: bool, body: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let types = OV_COLUMNS.replace("E>", "${elem}>").replace("[E]", "[${elem}]")
+    let (head, first) = if local { ("mut y: std.Vec<u64>", "let x = Two { s: std.Vec.new<${elem}>(), t: std.Vec.new<${elem}>() }\n") } else { ("mut x: Two, mut y: std.Vec<u64>", "") }
+    let src = "fn run($head) -> u64 { ${first}${body.replace("FREE", OV_FREE)} }"
+    let p = compile_probe_closed("${STRICT_STD}${P0_STD}${OV_TYPES}${types}${src}", ".run")?
+    move p.verdict
+}
+
+/// The verdict on `body` for every element and for both owners, or what each of them gives.
+priv fn columns_all(body: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let said: Vec<str> = []
+    let each: Vec<str> = []
+    for elem in ["Own", "Ref", "Refs"] {
+        for local in [true, false] {
+            let verdict = columns(elem, local, body)?
+            each.push("$elem ${if local { "own" } else { "lent" }}: $verdict")
+            said.push(move verdict)
+        }
+    }
+    if said.all({ s => s == said[0] }) { said[0].clone() } else { std.text.join(each, ", ") }
+}
+
+test "two columns that one call lends are used side by side" {
+    std.test.assert_eq("both lengths", columns_all("let c = lend(mut x)\n c.s.len + c.t.len + c.s.len")?, "accepted")
+    std.test.assert_eq("both written", columns_all("let c = lend(mut x)\n c.s[0]FREE\n c.t[0]FREE\n c.s[0]FREE\n c.t.len")?, "accepted")
+    std.test.assert_eq("lent anew in a loop", columns_all("let n = 0u64\n for i: u64 in 0..3 { let c = lend(mut x); c.s[0]FREE; c.t[0]FREE; n = n + c.s.len }\n n")?, "accepted")
+    std.test.assert_eq("the value after them", columns_all("let c = lend(mut x)\n let n = c.s.len + c.t.len\n grow(mut x.s)\n n")?, "accepted")
+}
+
+test "two columns of references are written through side by side, and two ways to one place are not" {
+    for elem in ["Ref", "Refs"] {
+        for local in [true, false] {
+            let at = "$elem, local $local"
+            std.test.assert_eq("$at, both", columns(elem, local, "let c = lend(mut x)\n c.s[0].r[0] = 1u64\n c.t[0].r[0] = 2u64\n c.s[0].r[0] = 3u64\n c.t.len")?, "accepted")
+            std.test.assert_eq("$at, one reference in both", columns(elem, local, "let c = lend(mut x)\n c.s[0].r = c.t[0].r\n two(mut c.s[0].r, mut c.t[0].r)\n 0u64")?, "aliased_call_arguments")
+            std.test.assert_eq("$at, one column twice", columns(elem, local, "let c = lend(mut x)\n let d = c.s\n two(mut c.s[0].r, mut d[0].r)\n 0u64")?, "aliased_call_arguments")
+        }
+    }
+}
+
+test "two columns that one call lends keep the value lent, and what is read in them" {
+    std.test.assert_eq("one column twice", columns_all("let c = lend(mut x)\n let e = cut(mut c.s[0].v)\n c.s[0]FREE\n e[0]")?, "live_view")
+    std.test.assert_eq("the value grown under the other column", columns_all("let c = lend(mut x)\n let n = c.s.len\n grow(mut x.s)\n n + c.t.len")?, "live_view")
+    std.test.assert_eq("the value grown under its own column", columns_all("let c = lend(mut x)\n grow(mut x.t)\n c.t.len")?, "live_view")
+    std.test.assert_eq("lent twice", columns_all("let c = lend(mut x)\n let d = lend(mut x)\n d.s[0]FREE\n c.t.len")?, "live_view")
+    // The loans of two runs of one call are the same rows of the check's tables.
+    std.test.assert_eq("kept from the last turn", columns_all("let keep = cut(mut y)\n let n = 0u64\n for i: u64 in 0..3 { let c = lend(mut x); c.s[0]FREE; n = n + keep[0]; keep = cut(mut c.s[0].v) }\n n")?, "live_view")
+    std.test.assert_eq("lent from its own last result", columns_all("let c = lend(mut x)\n let n = 0u64\n for i: u64 in 0..3 { let q = again(mut c); let e = cut(mut q.s[0].v); if i == 0u64 { c = q } else { c.s[0]FREE; n = n + e[0] } }\n n")?, "live_view")
+}
+
+/// Two columns whose elements look into lists of the caller's own: `z` from `x.s`, `w` from `x.t`.
+/// `first` hands on the reference in an element, `over` puts it into another list.
+priv const OV_FILLED: str = """
+fn first(mut x: Two) -> [u64] { let c = once(mut x.s)
+ c[0].r }
+fn over(mut s: std.Vec<Ref>, mut t: std.Vec<Ref>) { let c = once(mut s)
+ t[0].r = c[0].r }
+fn run() -> u64 { let z = std.Vec.new<u64>()
+ let w = std.Vec.new<u64>()
+ let x = Two { s: std.Vec.new<Ref>(), t: std.Vec.new<Ref>() }
+ x.s.push(Ref { v: std.Vec.new<u64>(), r: cut(mut z) })
+ x.t.push(Ref { v: std.Vec.new<u64>(), r: cut(mut w) })
+ BODY }
+"""
+
+test "a reference that a function hands on keeps what it looks into, for one user at a time" {
+    let types = OV_COLUMNS.replace("E>", "Ref>").replace("[E]", "[Ref]")
+    for (what, body, want) in [
+        ("both columns written", "let c = lend(mut x)\n c.s[0].r[0] = 1u64\n c.t[0].r[0] = 2u64\n c.s[0].r[0]", "accepted"),
+        ("handed on", "let r = first(mut x)\n r[0] = 1u64\n x.s[0].r[0]", "accepted"),
+        ("the other list grown", "let r = first(mut x)\n grow(mut w)\n r[0]", "accepted"),
+        ("its own list grown", "let r = first(mut x)\n grow(mut z)\n r[0]", "live_view"),
+        ("its own list grown, by the column", "let c = lend(mut x)\n let r = c.t[0].r\n grow(mut w)\n r[0]", "live_view"),
+        ("written beside it", "let r = first(mut x)\n let e = r[0..1]\n x.s[0].r[0] = 1u64\n e[0]", "live_view"),
+        ("two ways to it", "let r = first(mut x)\n two(mut r, mut x.s[0].r)\n 0u64", "live_view"),
+        ("put into the other list", "over(mut x.s, mut x.t)\n grow(mut z)\n x.t[0].r[0]", "live_view"),
+        ("two ways to what was put there", "over(mut x.s, mut x.t)\n two(mut x.t[0].r, mut x.s[0].r)\n 0u64", "live_view"),
+    ] {
+        let p = compile_probe_closed("${STRICT_STD}${P0_STD}${OV_TYPES}${types}${OV_FILLED.replace("BODY", body)}", ".run")?
+        std.test.assert_eq(what, p.verdict, want)
+    }
+}
