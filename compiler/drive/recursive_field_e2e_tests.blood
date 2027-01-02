@@ -1,5 +1,6 @@
-/// End-to-end coverage for editing a boxed generic struct in place when it also holds an owned recursive
-/// value (a program's own enum, `std.json.Value`). Checked in the VM and in dev and release programs.
+/// End-to-end coverage for editing a boxed struct in place when it also holds an owned recursive value
+/// (a program's own enum, `std.json.Value`) or a read-only borrow. Checked in the VM and in dev and
+/// release programs.
 namespace blood.drive
 
 /// `wrong()` is `0`, or the number of the first shape whose answer is wrong.
@@ -86,30 +87,94 @@ fn through_tree<W: std.Storable>(b: std.Box<Kept<W>>) { let d = b.view_of(); Kep
 pub fn main() -> u8 { 0 }
 """
 
+/// Boxed and listed values that hold a read-only borrow, edited through the library's slices and a
+/// program's own.
+priv const BORROWING_FIELD_FIXTURE: str = """
+namespace borrowfield
+
+struct Name { name: view str, now: u64 }
+struct Run { cells: [u64], at: u64 }
+
+fn Name.mark(mut n: Name) { n.now += 1 }
+fn Run.step(mut r: Run) -> u64 { r.at += 1; r.cells[r.at - 1] }
+fn all<T>(mut v: Vec<T>) -> [T] from { v } { v.view_of_mut() }
+fn mark_box(mut b: std.Box<Name>) { let d = b.view_of_mut(); Name.mark(mut d[0]) }
+fn mark_list(mut v: Vec<Name>) { let d = all(mut v); for n in mut d { Name.mark(mut n) } }
+
+fn wrong() -> u8 {
+    let text = "a name that lies on the heap, not inline"
+    let b = std.Box.new(Name { name: text, now: 1 })
+    mark_box(mut b)
+    mark_box(mut b)
+    if b.view().now != 3 || b.view().name != "a name that lies on the heap, not inline" { return 1 }
+    let list = [Name { name: text, now: k } for k in 0u64..3u64]
+    mark_list(mut list)
+    if list[2].now != 3 || list[2].name.len != text.len { return 2 }
+    let cells: Vec<u64> = [5, 7]
+    let run = std.Box.new(Run { cells: cells.view_of(), at: 0 })
+    let d = run.view_of_mut()
+    let sum = Run.step(mut d[0]) + Run.step(mut d[0])
+    if sum != 12 || run.view().at != 2 { return 3 }
+    0
+}
+
+pub fn main() -> u8 { wrong() }
+
+test "each shape gives its answer" { assert wrong() == 0u8 }
+"""
+
+/// Writes through the read-only slice that a boxed or listed value holds.
+priv const BORROWING_FIELD_READ_ONLY: str = """
+namespace borrowread
+
+struct Run { cells: [u64], at: u64 }
+fn Run.wipe(mut r: Run) { r.cells[0] = 0 }
+fn all<T>(mut v: Vec<T>) -> [T] from { v } { v.view_of_mut() }
+fn in_box(cells: [u64]) { let b = std.Box.new(Run { cells, at: 0 }); let d = b.view_of_mut(); d[0].cells[0] = 0 }
+fn in_call(cells: [u64]) { let b = std.Box.new(Run { cells, at: 0 }); let d = b.view_of_mut(); Run.wipe(mut d[0]) }
+fn in_list(cells: [u64]) { let v: Vec<Run> = [Run { cells, at: 0 }]; let d = all(mut v); d[0].cells[0] = 0 }
+pub fn main() -> u8 { 0 }
+"""
+
+/// Runs `src`'s own test in the VM and its `main` as a dev and a release program, and checks that each of
+/// `refused` in `bad` is refused for a write through a read-only borrow.
+priv fn edits_in_place(name: str, src: str, bad_name: str, bad: str, refused: [str])
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts }
+    fails { HostRefusal, std.os.Errno, std.sys.IoError, blood.emit.EmitFault, blood.drive_core.IoFailed, blood.drive_core.BackingRefused }
+{
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let dir = std.os.temp_dir(sse_tmp(), "b2-$name")?
+    defer { std.os.remove_all(dir) ?? () }
+    let saved = bp_quiet()
+    defer { bp_restore(saved) }
+
+    let (root, db, std_lib, std_id) = sc_stage("$dir/ok", name, src)?
+    tgt_test_with_std(db, root, "main.blood", .Vm, 1, mut std_lib, std_id)?
+    for dev in [true, false] {
+        let out = "$dir/out/$name-$dev"
+        sc_build(mut std_lib, std_id, db, root, .Build { entry: "$name.main", out: out.clone(), dev })?
+        let ran = std.sys.Process.run_status(std.sys.command(out))?
+        assert ran.status is .Code { code: 0 }
+    }
+
+    let (ro_root, ro_db, ro_lib, ro_id) = sc_stage("$dir/read-only", bad_name, bad)?
+    let done = tgt_run_with_std(
+        CliInvocation { format: .Compact, ..tgt_inv(ro_db, .Check { names: [] }) }, ro_root, mut ro_lib, ro_id,
+    )?
+    assert done.code != 0
+    for at in refused {
+        assert done.text.lines().any(|l| l.contains("cannot_mutate_immutable_borrow") && l.contains("$bad_name.$at"))
+    }
+}
+
 test "e2e: a boxed generic struct with a recursive field is edited in place, never through a read-only borrow" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        if !(std.os.target() is .Linux | .MacOs) { return }
-        let dir = std.os.temp_dir(sse_tmp(), "b2-recursive-field")?
-        defer { std.os.remove_all(dir) ?? () }
-        let saved = bp_quiet()
-        defer { bp_restore(saved) }
+        edits_in_place("recfield", RECURSIVE_FIELD_FIXTURE, "recread", RECURSIVE_FIELD_READ_ONLY, ["through_box", "through_list", "through_tree"])?
+    }
+}
 
-        let (root, db, std_lib, std_id) = sc_stage("$dir/ok", "recfield", RECURSIVE_FIELD_FIXTURE)?
-        tgt_test_with_std(db, root, "main.blood", .Vm, 1, mut std_lib, std_id)?
-        for dev in [true, false] {
-            let out = "$dir/out/recursive-field-$dev"
-            sc_build(mut std_lib, std_id, db, root, .Build { entry: "recfield.main", out: out.clone(), dev })?
-            let ran = std.sys.Process.run_status(std.sys.command(out))?
-            assert ran.status is .Code { code: 0 }
-        }
-
-        let (ro_root, ro_db, ro_lib, ro_id) = sc_stage("$dir/read-only", "recread", RECURSIVE_FIELD_READ_ONLY)?
-        let refused = tgt_run_with_std(
-            CliInvocation { format: .Compact, ..tgt_inv(ro_db, .Check { names: [] }) }, ro_root, mut ro_lib, ro_id,
-        )?
-        assert refused.code != 0
-        for name in ["through_box", "through_list", "through_tree"] {
-            assert refused.text.lines().any(|l| l.contains("cannot_mutate_immutable_borrow") && l.contains("recread.$name"))
-        }
+test "e2e: a boxed value with a read-only borrow is edited in place, never what the borrow looks at" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        edits_in_place("borrowfield", BORROWING_FIELD_FIXTURE, "borrowread", BORROWING_FIELD_READ_ONLY, ["in_box", "in_call", "in_list"])?
     }
 }
