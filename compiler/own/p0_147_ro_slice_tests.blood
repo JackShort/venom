@@ -552,7 +552,9 @@ fn give(a: Ro) -> [u64] { a.t }
 test "R10.5: a slice behind a `view` in a mut or moved argument of an unseen body is never written" {
     let made = ["Ro|Ro { t: items, n: 0u64 }", "RoIn|RoIn { r: Ro { t: items, n: 0u64 } }", "Behind|Behind { v: w, n: 0u64 }", "BehindList|BehindList { v: l, n: 0u64 }", "Of<[u64]>|Of<[u64]> { v: items, n: 0u64 }", "Of<Rw>|Of<Rw> { v: w, n: 0u64 }", "(view [u64], u64)|(items, 0u64)"]
     for row in made {
-        let (ty, value) = row.split_once("|") ?? fail NotFound {}
+        let made_as = row.split_once("|") ?? fail NotFound {}
+        let ty = made_as.before
+        let value = made_as.after
         let head = "${P0_W}${P0_HELD}fn ok(items: [u64], w: Rw, l: std.Vec<[u64]>, f: "
         for call in ["|mut $ty| -> ()) { let x: $ty = $value; f(mut x) }", "|mut $ty| -> ()) { let x: $ty = $value; f(mut x); f(mut x) }", "|mut $ty| -> ()) { let x: $ty = $value; for k in 0u64..3u64 { f(mut x) } }", "|mut $ty| -> ()) { for k in 0u64..3u64 { let x: $ty = $value; f(mut x) } }", "fn(mut $ty) -> ()) { let x: $ty = $value; f(mut x); f(mut x) }", "|move $ty| -> ()) { let x: $ty = $value; f(move x) }"] {
             let got = p0("$head$call", ".ok")?
@@ -599,7 +601,9 @@ test "R10.5c: no body writes through a slice it finds behind a `view`" {
     ]
     let found = ["a: Ro|a.t", "a: RoIn|a.r.t", "a: Behind|a.v.t", "a: Of<[u64]>|a.v", "a: Of<Rw>|a.v.t", "a: (view [u64], u64)|a.0", "a: Ro|give(a)", "a: view [u64]|a"]
     for row in found {
-        let (formal, from) = row.split_once("|") ?? fail NotFound {}
+        let found_at = row.split_once("|") ?? fail NotFound {}
+        let formal = found_at.before
+        let from = found_at.after
         for how in ["mut", "move"] {
             for use in copied {
                 let got = p0("${P0_W}${P0_HELD}fn bad($how $formal, mut w: Rw) { let s: [u64] = $from; $use }", ".bad")?

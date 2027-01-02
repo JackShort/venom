@@ -219,7 +219,7 @@ priv fn render_diag_in(g: blood.cfg.Cfg, op_g: blood.cfg.Cfg, from_closure: bool
             }
             if d.why is .HeldReadOnly { field, .. } {
                 args.push(.Word { text: "held_slice" })
-                args.push(.Word { text: field ?? "" })
+                args.push(.Word { text: if field is .Some(name) { name.clone() } else { "" } })
             }
         }
         blood.Code.AliasedLoopSource => {
