@@ -148,6 +148,9 @@ pub struct LoanTable {
     /// Per call op (when any has one): the places in its result that hold a value of the callee's own
     /// type parameters behind a `view` or slice (`flow_open_behind`).
     priv open_behind: Vec<Vec<OwnPathId>> = []
+    /// Per call op (when any has one): the places in its result whose references have rows of their own
+    /// (`CalleeOracle.open_values`), so that a row above one says nothing of them.
+    priv open_values: Vec<Vec<OwnPathId>> = []
     /// Per call op (when any `Storage` source is seeded as `slot_addr`): which `(group, row, src)`
     /// summary entries carry `slot_addr = true` (`group = exit` for `result_origins`, `std.u32.MAX`
     /// for `escapes`), so `flow_sigma` and `flow_escape_source` never mix slot-address and referent
@@ -309,6 +312,9 @@ pub struct CalleeOracle {
     /// a value: where in its captures it may leave a read-only handle (`CopiedReadOnly`). Empty when
     /// no closure does.
     priv closure_read_only: Vec<Vec<CapturePlace>> = []
+    /// Per call op (when any has one): the places in its result that hold a whole `T` of the callee's
+    /// own and whose rows name each reference in it (`sg_open_values`).
+    priv open_values: Vec<Vec<Vec<blood.PathStep>>> = []
     /// Active OS bitmask (`blood.TARGET_OS_WORDS`, `255` = all OSes) for `@target`-filtering `host_reach`.
     target_os_mask: u8 = 255u8
     /// Empty backing vector returned as a borrowed slice by `oracle_op_args` for non-arg ops.

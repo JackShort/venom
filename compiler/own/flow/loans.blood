@@ -1072,7 +1072,15 @@ priv fn flow_seed_op_summary_loans(ctx: FlowLoanCtx, defs: Vec<Option<blood.cfg.
     }
     if op is .Call { dst, callee: .Slot { slot }, evidence, .. } && sig.result_origins.len() > 0
         && flow_root(ctx.d, blood.cfg.Root.Temp { temp: dst }) is .Some(root) {
+        let told = if oi < ctx.oracle.open_values.len() {
+            [flow_extend(ctx.d, root, steps) ?? continue for steps in ctx.oracle.open_values[oi]]
+        } else { [] }
         let open = flow_open_behind(ctx.g, ctx.env, ctx.d, root, slot, evidence, sig.result_origins[0])
+        if told.len() != 0 {
+            open.retain({ at => !told.contains(at) })
+            if loans.open_values.len() == 0 { loans.open_values = Vec.filled(ctx.g.ops.rows.len(), Vec.new<OwnPathId>()) }
+            loans.open_values[oi] = move told
+        }
         if open.len() != 0 {
             if loans.open_behind.len() == 0 { loans.open_behind = Vec.filled(ctx.g.ops.rows.len(), Vec.new<OwnPathId>()) }
             loans.open_behind[oi] = move open
