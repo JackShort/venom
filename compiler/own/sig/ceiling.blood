@@ -356,6 +356,18 @@ priv fn sg_declared_out_steps(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDo
     minimal
 }
 
+/// Whether `steps` into the return type pass or end at a `view` after their first `from` steps.
+priv fn sg_behind_view(
+    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, from: u64, steps: Vec<blood.PathStep>,
+) -> bool {
+    for n in from + 1..steps.len() + 1 {
+        if flow_ty_node_in(g, env, mut memo, g.header.ret, steps[..n].to_vec()) is .Some(.View { .. }) {
+            return true
+        }
+    }
+    false
+}
+
 /// Whether the value at `slot` of `ty` may be a slice, `mut` handle or generic `T`: a
 /// `Storage` slot there could hold read-only provenance a `from { mut }` row must keep.
 /// Mirrors `check_slot_reach` at the declared type, failing closed past `SG_MUT_DEPTH`.
@@ -470,6 +482,7 @@ priv fn own_hold_declared(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomain
     let out_rows: Vec<blood.ResultOrigin> = []
     if sources.len() != 0 || has_ro {
         let slots = sg_declared_out_steps(g, env, domains, sig.result_origins[0])
+        let memo = type_memo_new()
         for slot in mut slots {
             let out_steps = std.mem.replace<Vec<blood.PathStep>>(mut slot, Vec.new<blood.PathStep>())
             let here: Option<blood.LoanKind> = .None
@@ -477,8 +490,11 @@ priv fn own_hold_declared(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomain
             // Keep `CopiedReadOnly` on the slots that actually carry it so a read-only sibling in
             // a tuple (such as `([T], [T]) from { g }`) does not freeze a writable sibling.
             // `sg_declared_out_steps` guarantees every row in `result_origins[0]` is covered.
+            // A row behind a `view` below the slot (`[].name` of a `[Name]`) is read-only by its
+            // type: it says nothing of the cells at the slot, and no caller writes through it.
             for row in sig.result_origins[0] {
-                if sg_steps_prefix(out_steps, row.out_steps) {
+                if sg_steps_prefix(out_steps, row.out_steps)
+                    && !(row.kind is .View && sg_behind_view(g, env, mut memo, out_steps.len(), row.out_steps)) {
                     here = .Some(sg_join_kind(here ?? row.kind, row.kind))
                     if has_ro && row.sources.contains(blood.OriginSource.CopiedReadOnly) { slot_ro = true }
                 }
