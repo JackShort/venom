@@ -124,6 +124,10 @@ pub enum TraitImplOwner {
     /// type rejected by standard value derivers, or a non-nominal built-in type inside `std`);
     /// `impl` only.
     LocalNonDerivable,
+    /// `Self` is a `view` of a type that has the `impl`, and an operation needs more than that
+    /// (`sig_op_serves_view`). The last `Word` names it, and a `Conv` says how it takes its `Self`
+    /// where that is by `mut` or `move`.
+    ViewedSelf,
 }
 
 /// Where an already-raised `Code.UnhandledFailure` originated (`raise_path`), distinguishing

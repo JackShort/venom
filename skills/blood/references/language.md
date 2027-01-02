@@ -371,15 +371,16 @@ instantiations whose arguments keep its fields `Clone`; inside generic code, a t
 needs a `std.Clone` or `std.Copy` bound), while `linear` and `@interior_mut` types (and types
 owning them through fields or elements) are not; views and slices are a borrowing exception, cloning
 the reference without requiring `Clone` on the referent (so `[std.cell.Cell<u64>]` is `Clone`,
-whereas `mut` references are not). Explicit `impl` blocks are likewise refused (`unsupported_type`) for
-the other structural marker traits (`std.Copy`, `std.Discard`, `std.Storable`, `std.Portable`, and
-`std.Shareable`), which are all decided structurally from the type's parts.
+whereas `mut` references are not). The other structural marker traits (`std.Copy`, `std.Discard`,
+`std.Storable`, `std.Portable`, `std.Shareable`) take no `impl` either (`unsupported_type`).
 
-`==`/`!=` dispatch through
-`std.Eq` and `< <= > >=` dispatch through `std.Ord` — the only operator traits (structs and enums
-gain them by deriving or implementing `Eq`/`Ord`, while built-in comparisons stay direct). Arithmetic operators (`+`, `-`, `*`, `/`, `%`, plus bitwise, logical, and unary operators)
-remain non-overloadable built-ins, and there is no `as` cast: write `x.to_u64()`, `x.to_i64()`,
-`x.to_u8()`.
+A `view X` finds `X`'s `impl`, for ops that name `Self` only as plain read parameters. A generic call
+with a `view X`, whose bound does more, runs as the call for `X` if the function names its `T` only as
+plain read parameters, else it fails `trait_impl`.
+
+`==`/`!=` dispatch through `std.Eq` and `< <= > >=` through `std.Ord`, the only operator traits
+(structs and enums derive or implement them; built-in comparisons stay direct). Arithmetic, bitwise,
+logical and unary operators can't be overloaded. No `as` cast: write `x.to_u64()`, `x.to_u8()`.
 
 `is` tests a pattern (variant, literal/const, nested, alternative `|`, or `..` rest patterns; use
 `==` for plain value equality) and binds its payload for the true branch:

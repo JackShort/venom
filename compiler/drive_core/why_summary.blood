@@ -529,6 +529,20 @@ pub fn missing_trait_name(d: blood.Diag, names: SlotNames) -> Option<str> {
     .None
 }
 
+/// Why a view of a type that implements `tr` can't be used as one.
+priv fn viewed_self_sentence(d: blood.Diag, tr: str, ty: str) -> str {
+    let op = ""
+    let does = "takes or gives back a `Self` of its own"
+    for arg in d.args {
+        match arg {
+            .Word(text) => { op = text.clone() }
+            .Conv { b } => { does = if b is .Mut { "changes its `Self`" } else { "takes its `Self` away" } }
+            _ => ()
+        }
+    }
+    "a `$ty` can only be read, but `$op` of `$tr` $does"
+}
+
 priv fn trait_impl_sentence(d: blood.Diag, names: SlotNames) -> str {
     let ty_spelled: Option<str> = Option<str>.None
     let word_arg: Option<str> = Option<str>.None
@@ -542,6 +556,7 @@ priv fn trait_impl_sentence(d: blood.Diag, names: SlotNames) -> str {
         }
     }
     if missing_trait_name(d, names) is .Some(tr) {
+        if blood.trait_impl_owner_arg(d) is .Some(.ViewedSelf) { return viewed_self_sentence(d, tr, ty_spelled ?? "view") }
         return match ty_spelled {
             Option.Some(value) => "no impl of `$tr` for `$value`"
             Option.None => "no impl of `$tr` for this type"

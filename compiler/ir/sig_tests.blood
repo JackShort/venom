@@ -407,6 +407,45 @@ priv fn sig_test_op(move params: Vec<SigParam>, ret: TyId, move fails: Vec<SlotP
     SigOp { name: "op", params, ret, fails, symbol: .None }
 }
 
+test "sig_fn_only_lends: a type parameter bare in View parameters and nowhere else" {
+    let t_it: TyId = Ordinal.of(0)
+    let t_other: TyId = Ordinal.of(1)
+    let t_bool: TyId = Ordinal.of(2)
+    let t_list: TyId = Ordinal.of(3)
+    let t_view: TyId = Ordinal.of(4)
+    let t_call: TyId = Ordinal.of(5)
+    let t_infer: TyId = Ordinal.of(6)
+    let v_it = SigParam { binder: .View, ty: t_it }
+    let types = Types { nodes: [
+        .Param { index: 0 }, .Param { index: 1 }, .Bool, .Slice { elem: t_it }, .View { elem: t_it },
+        .Closure { params: [v_it], ret: t_bool, forwards_fails: false }, .Infer { var: Ordinal.of(0) },
+    ] }
+    let cases: Vec<(Vec<SigParam>, TyId, bool)> = [
+        ([v_it], t_bool, true),
+        ([v_it, v_it, SigParam { binder: .Move, ty: t_other }], t_other, true),
+        ([], t_bool, true),
+        ([SigParam { binder: .Mut, ty: t_it }], t_bool, false),
+        ([SigParam { binder: .Move, ty: t_it }], t_bool, false),
+        ([v_it, SigParam { binder: .View, ty: t_list }], t_bool, false),
+        ([v_it, SigParam { binder: .View, ty: t_call }], t_bool, false),
+        ([SigParam { binder: .View, ty: t_view }], t_bool, false),
+        ([v_it], t_it, false),
+        ([v_it], t_list, false),
+        ([v_it], t_view, false),
+        ([v_it], t_infer, false),
+        ([v_it, SigParam { binder: .View, ty: Ordinal.of(99) }], t_bool, false),
+    ]
+    for (params, ret, want) in cases {
+        let node = SigNode.Fn { params: params.clone(), ret, needs: [], fails: [], has_requires: false, intrinsic: .None, inline: false, budget: .None, from: [] }
+        assert sig_fn_only_lends(sig_test_sig(move node, types.clone()), 0) == want
+    }
+    // A bound that names the parameter, `<T, K: Into<T>>`, makes it part of more than the one loan.
+    let node = SigNode.Fn { params: [v_it], ret: t_bool, needs: [], fails: [], has_requires: false, intrinsic: .None, inline: false, budget: .None, from: [] }
+    let bound = SigGeneric { bounds: [SigBound { target: sig_test_slot(1), args: [t_it] }] }
+    assert !sig_fn_only_lends(Sig { hash: zero_hash(), generics: [SigGeneric { bounds: [] }, bound], types: types.clone(), node }, 0)
+    assert !sig_fn_only_lends(sig_test_sig(.Test { params: [] }, types), 0)
+}
+
 test "sig_op_reads_self_only and sig_trait_reads_self_only accept and reject every branch" {
     let self_slot = SlotPath { slots: [] }
     let fwd_slot = SlotPath { slots: [], forwarded: true }
@@ -458,15 +497,17 @@ test "sig_op_reads_self_only and sig_trait_reads_self_only accept and reject eve
         (sig_test_op([v_self], t_self), false),
         (sig_test_op([v_self], t_slice_self), false),
         (sig_test_op([v_self], t_bool, [self_slot]), false),
-        (sig_test_op([], t_bool), false),
-        (sig_test_op([v_bool], t_bool), false),
         (sig_test_op([v_self, SigParam { binder: .View, ty: t_infer }], t_bool), false),
         (sig_test_op([v_self], t_infer), false),
         (sig_test_op([v_self, SigParam { binder: .View, ty: t_oob }], t_bool), false),
         (sig_test_op([v_self], t_oob), false),
         (sig_test_op([v_self, SigParam { binder: .View, ty: t_oob_child }], t_bool), false),
     ]
-    for (op, want) in cases { assert sig_op_reads_self_only(base, op) == want }
+    for (op, want) in cases { assert sig_op_reads_self_only(base, op) == want && sig_op_serves_view(base, op) == want }
+    // Without a `Self` there is nothing to read, and nothing that a view can't serve.
+    for op in [sig_test_op([], t_bool), sig_test_op([v_bool], t_bool)] {
+        assert !sig_op_reads_self_only(base, op) && sig_op_serves_view(base, op)
+    }
 
     let ok1 = sig_test_op([v_self], t_bool)
     let ok2 = sig_test_op([v_self, v_bool], t_bool)

@@ -277,7 +277,8 @@ priv fn call_require_rt_bind_value(env: Env, mut s: State, out: blood.TyId, at: 
 
 /// The call (or intrinsic) of `t` over `checked`, its type arguments `sub`, written here: its value.
 /// `w` is the service wiring that rides after the written arguments.
-pub fn call_materialize(env: Env, mut s: State, origin: std.meta.Expr, t: Target, sub: Subst, checked: Vec<CArg>, ret: blood.TyId, raised: Vec<blood.SlotPath>, intrinsic: Option<str>, reach: Wiring, at: blood.Site, move w: NeedsWiring) -> u32 fails { blood.Rejected, blood.Unsupported } {
+pub fn call_materialize(env: Env, mut s: State, origin: std.meta.Expr, t: Target, move sub: Subst, checked: Vec<CArg>, ret: blood.TyId, raised: Vec<blood.SlotPath>, intrinsic: Option<str>, reach: Wiring, at: blood.Site, move w: NeedsWiring) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    if intrinsic is .None { sub = lend_viewed(env, s.b.g.types, t.sig, t.path, move sub, at)? }
     let sub_args = subst_args(sub)
     if sub_args.len() != 0 {
         if !call_args_plain(s, sub_args) && call_env_has_closure(env, mut s) {

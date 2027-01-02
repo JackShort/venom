@@ -1,0 +1,152 @@
+/// A body that holds a `view` writes nothing behind it, whichever way it is reached. The ownership
+/// check follows the loan through locals, fields, calls and loops, and the checker gives a `view X`
+/// the `impl` of `X` only for what reads it (`sig_op_serves_view`), so a generic body that gets one
+/// has no operation that takes or changes it.
+namespace blood.own;
+
+priv const VIEWED: str = """
+struct Rw { t: [u64], n: u64 }
+struct Count { n: u64 }
+struct Held { t: view [u64] }
+trait Reads { fn sum(s: Self) -> u64; }
+trait Writes { fn on(mut s: Self); fn take(move s: Self); fn size(s: Self) -> u64; }
+trait Makes { fn size(s: Self) -> u64; fn twin(s: Self) -> Self; fn all(s: [Self]) -> u64; }
+impl Reads for Rw { fn sum(s: Rw) -> u64 { s.n } }
+impl Writes for Rw { fn on(mut s: Rw) { s.t[0] = 1u64 } fn take(move s: Rw) { s.t[0] = 1u64 } fn size(s: Rw) -> u64 { s.n } }
+impl Writes for Count { fn on(mut s: Count) { s.n = 1u64 } fn take(move s: Count) { let n = s.n } fn size(s: Count) -> u64 { s.n } }
+impl Writes for [u64] { fn on(mut s: [u64]) { s[0] = 1u64 } fn take(move s: [u64]) { s[0] = 1u64 } fn size(s: [u64]) -> u64 { s.len } }
+impl Makes for Count { fn size(s: Count) -> u64 { s.n } fn twin(s: Count) -> Count { Count { n: s.n } } fn all(s: [Count]) -> u64 { s.len } }
+fn sums<T: Reads>(x: T) -> u64 { Reads.sum(x) }
+fn sums_moved<T: Reads>(move x: T) -> u64 { Reads.sum(x) }
+fn sizes<T: Writes>(x: T) -> u64 { Writes.size(x) }
+fn twins<T: Makes>(x: T) -> u64 { let y = Makes.twin(x); Makes.size(y) }
+fn lends_on<T: Makes>(x: T) -> u64 { twins(x) }
+fn given<T: Makes>(x: T) -> T { Makes.twin(x) }
+fn many<T: Makes>(x: [T]) -> u64 { Makes.all(x) }
+fn changes<T: Writes>(mut x: T) { Writes.on(mut x) }
+fn takes<T: Writes>(move x: T) { Writes.take(move x) }
+fn feed<T>(f: fn(move view T) -> (), move a: view T) { f(move a) }
+fn feed_mut<T>(f: fn(mut view T) -> (), move a: view T) { f(mut a) }
+"""
+
+/// The `bodies` whose verdict is not `want`, each with its own.
+priv fn vw_not(want: str, bodies: [str]) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let odd = ""
+    for body in bodies {
+        let got = compile_probe_closed("${STRICT_STD}${P0_STD}${VIEWED}$body", ".probed")?.verdict
+        if got != want { odd.push("$got: $body\n") }
+    }
+    odd
+}
+
+test "a view finds the impl of its type where the operation or the whole trait only reads" {
+    assert vw_not("accepted", [
+        "fn probed(a: view Rw) -> u64 { Reads.sum(a) }",
+        "fn probed(a: view Rw) -> u64 { Writes.size(a) }",
+        "fn probed(a: view Rw) -> u64 { sums(a) + sums<view Rw>(a) }",
+        "fn probed(move a: view Rw) -> u64 { sums_moved(move a) }",
+    ])? == ""
+}
+
+test "a function that only borrows its argument runs for a view as it does for the value" {
+    assert vw_not("accepted", [
+        "fn probed(a: view Rw) -> u64 { sizes(a) + sizes<Rw>(a) + sizes<view Rw>(a) }",
+        "fn probed(a: view Count) -> u64 { twins(a) + twins<view Count>(a) + lends_on(a) }",
+        "fn probed(a: Held) -> u64 { sizes(a.t) }",
+    ])? == ""
+}
+
+test "a view never reaches an operation that takes, changes or gives back its type" {
+    assert vw_not("check:trait_impl", [
+        // Reached directly, through a field, by a generic call, and as a function value.
+        "fn probed(mut a: view [u64]) { Writes.on(mut a) }",
+        "fn probed(move a: view [u64]) { Writes.take(move a) }",
+        "fn probed(mut a: Held) { Writes.on(mut a.t) }",
+        "fn probed(mut a: view Rw) { changes(mut a) }",
+        "fn probed(move a: view Rw) { takes(move a) }",
+        "fn probed(move a: view Rw) { takes<view Rw>(move a) }",
+        "fn probed(move a: view Rw) { feed<Rw>(takes<view Rw>, move a) }",
+        "fn probed(move a: view Rw) { feed_mut<Rw>(changes<view Rw>, move a) }",
+        // A plain counter holds nothing that a loan protects, and is just as little the callee's.
+        "fn probed(move a: view Count) { takes(move a) }",
+        "fn probed(mut a: view Count) { changes(mut a) }",
+        "fn probed(move a: view Count) { feed<Count>(takes<view Count>, move a) }",
+        "fn probed(a: view Count) -> u64 { let b = Makes.twin(a); b.n }",
+        "fn probed(a: view Count) -> u64 { let b = given(a); b.n }",
+        "fn probed(a: [view Count]) -> u64 { many(a) }",
+    ])? == ""
+}
+
+priv const KEPT: str = """
+struct Rw { t: [u64], n: u64 }
+@derive(Copy) struct Cp { t: [u64], n: u64 }
+struct In { r: Rw, n: u64 }
+struct InC { r: Cp, n: u64 }
+@derive(Copy) struct Bx<T> { v: T }
+trait Wr { fn on(mut s: Self); fn take(move s: Self); }
+impl Wr for [u64] { fn on(mut s: [u64]) { s[0] = 1u64 } fn take(move s: [u64]) { s[0] = 1u64 } }
+fn take_slice(move s: [u64]) { s[0] = 1u64 }
+fn take_cp(move s: Cp) { s.t[0] = 1u64 }
+fn put_rw(mut s: Rw) { s.t[0] = 1u64 }
+fn keep(mut w: Rw, s: [u64]) { w.t = s }
+fn keep_move(mut w: Rw, move s: [u64]) { w.t = s }
+fn ident<T>(move x: T) -> T { x }
+fn cpy<T: std.Copy>(x: T) -> T { x }
+fn feed<T>(f: fn(mut T) -> (), move x: T) { f(mut x) }
+fn feed_move<T>(f: fn(move T) -> (), move x: T) { f(move x) }
+fn field_of(a: view Rw) -> [u64] { a.t }
+fn field_of_move(move a: view Rw) -> [u64] { a.t }
+fn slice_of(a: Rw) -> [u64] { a.t }
+"""
+
+/// The writes that get through on each third place from `first`, behind a view that `binder` passes.
+priv fn kept_written(binder: str, first: u64) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let rest = ", mut w: Rw, mut l: std.Vec<[u64]>, g: fn(mut [u64]) -> (), h: fn(move [u64]) -> (), k: |mut [u64]| -> ()"
+    // Where the slice comes from: the type behind the view, and the place in it.
+    let places = [
+        ("Rw", "a.t"), ("Cp", "a.t"), ("In", "a.r.t"), ("InC", "a.r.t"), ("([u64], u64)", "a.0"),
+        ("[[u64]; 1]", "a[0]"), ("[[u64]]", "a[0]"), ("std.Vec<[u64]>", "a.items[0]"), ("std.Vec<Rw>", "a.items[0].t"),
+        ("Bx<[u64]>", "a.v"), ("Bx<Cp>", "a.v.t"), ("Rw", "field_of(a)"), ("Rw", "field_of_move(a)"), ("Rw", "slice_of(a)"),
+    ]
+    // Every way to write the slice `s` or to hand it to something that may.
+    let writes = [
+        "s[0] = 1u64", "put(mut s)", "put(mut s[0..1])", "take_slice(s)", "take_slice(move s)",
+        "let b = (s, 1u64); b.0[0] = 1u64",
+        "let b = Rw { t: s, n: 0u64 }; b.t[0] = 1u64", "let b = Rw { t: s, n: 0u64 }; put_rw(mut b)", "let b = Cp { t: s, n: 0u64 }; take_cp(b)",
+        "let q = ident(s); q[0] = 1u64", "let q = cpy(s); put(mut q)",
+        "feed<[u64]>(put, s)", "feed<[u64]>(put, move s)", "feed_move<[u64]>(take_slice, move s)",
+        "let v: view [u64] = s; let q: [u64] = v; q[0] = 1u64",
+        "let b = Bx<[u64]> { v: s }; put(mut b.v)", "let b = Bx<[u64]> { v: s }; let c = b; c.v[0] = 1u64",
+        "let l: [[u64]; 1] = [s]; l[0][0] = 1u64", "for e in mut s { e = 1u64 }",
+        "w.t = s; w.t[0] = 1u64", "w.t = s; put_rw(mut w)", "keep(mut w, s); w.t[0] = 1u64", "keep_move(mut w, move s); put_rw(mut w)",
+        "Wr.on(mut s)", "Wr.take(move s)", "g(mut s)", "h(move s)", "k(mut s)",
+        "std.Vec.push<[u64]>(mut l, move s); l.items[0][0] = 1u64",
+        "let o: std.Option<[u64]> = std.Option<[u64]>.Some { value: s }; if o is std.Option.Some { value } { value[0] = 1u64 }",
+        "let run = |mut z: u64| { s[0] = z }; let z = 1u64; run(mut z)", "let run = |mut z: Rw| { z.t = s; z.t[0] = 1u64 }; run(mut w)",
+    ]
+    let odd = ""
+    for i in first..places.len() {
+        if i % 3 != first { continue }
+        let (ty, place) = places[i]
+        for write in writes {
+            let body = "fn bad($binder a: view $ty$rest) { let s: [u64] = $place; $write }"
+            let got = compile_probe_closed("${STRICT_STD}${P0_STD}${P0_W}${KEPT}$body", ".bad")?.verdict
+            if got != "cannot_mutate_immutable_borrow" { odd.push("$got: $body\n") }
+        }
+    }
+    odd
+}
+
+test "a generic body doesn't write a copy of what it only borrows, which may hold a view" {
+    for body in [
+        "fn bad<T: std.Copy>(f: fn(mut T) -> (), x: T) { let y = x; f(mut y) }",
+        "fn bad<T: std.Copy>(f: fn(mut T) -> (), move x: view T) { let y: T = x; f(mut y) }",
+    ] { assert compile_probe_closed("${STRICT_STD}${P0_STD}$body", ".bad")?.verdict == "cannot_mutate_immutable_borrow" }
+}
+
+test "no write reaches a slice behind a moved view, places 0, 3, .." { assert kept_written("move", 0)? == "" }
+test "no write reaches a slice behind a moved view, places 1, 4, .." { assert kept_written("move", 1)? == "" }
+test "no write reaches a slice behind a moved view, places 2, 5, .." { assert kept_written("move", 2)? == "" }
+test "no write reaches a slice behind a mut view, places 0, 3, .." { assert kept_written("mut", 0)? == "" }
+test "no write reaches a slice behind a mut view, places 1, 4, .." { assert kept_written("mut", 1)? == "" }
+test "no write reaches a slice behind a mut view, places 2, 5, .." { assert kept_written("mut", 2)? == "" }

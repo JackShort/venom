@@ -168,7 +168,7 @@ priv fn call_named_fn_infer(env: Env, mut s: State, r: Request, t: Target, mut i
             // `elab_finish_call` wires evidence `needs` via `call_needs` and enforces `s.elab.blocked` for non-evidence `needs` once `finf` settles.
             elab_defer_call(env, mut s, reach.req, f, finf, args, own_ret, rebased_row, Option<str>.None)?
         } else {
-            named_fn_wire_call(env, mut s, reach, f, move args, rebased_row, sub, own_ret)?
+            named_fn_wire_call(env, mut s, reach, f, move args, rebased_row, move sub, own_ret)?
         }
     } catch {
         err => {
@@ -267,7 +267,7 @@ pub fn call_named_fn_arg(env: Env, mut s: State, r: Request, t: Target, mut inf:
     if !has_concrete && rebased_row.len() == 0 {
         let callable = ty(mut s, blood.TyNode.Closure { params: signature.clone(), ret: result, forwards_fails: false }, at)?
         return call_named_fn_wrap(
-            env, mut s, f, first, locals, signature, own_ret, result, callable, adapter, sub, reach,
+            env, mut s, f, first, locals, signature, own_ret, result, callable, adapter, move sub, reach,
         )?
     }
     let outer_errdefer = s.in_errdefer
@@ -283,7 +283,7 @@ pub fn call_named_fn_arg(env: Env, mut s: State, r: Request, t: Target, mut inf:
     let args: Vec<CArg> = []
     for i in 0..locals.len() { args.push(v_carg(s, v_local_use(mut s, locals[i], [], signature[i].ty, e), signature[i].binder)) }
     let body = try {
-        named_fn_wire_call(env, mut s, reach, f, move args, rebased_row, sub, own_ret)?
+        named_fn_wire_call(env, mut s, reach, f, move args, rebased_row, move sub, own_ret)?
     } catch {
         err => {
             if s.b.handlers.len() != 0 { let _ = s.b.pop_handler()? }
@@ -380,7 +380,7 @@ priv fn named_fn_wire_call(
     f: Target,
     move args: Vec<CArg>,
     raised: Vec<blood.SlotPath>,
-    sub: Subst,
+    move sub: Subst,
     own_ret: blood.TyId,
 ) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(reach.req.expr)
@@ -390,7 +390,7 @@ priv fn named_fn_wire_call(
     } else {
         NeedsWiring {}
     }
-    call_materialize(env, mut s, reach.req.expr, f, sub, args, own_ret, raised, .None, wiring_of(reach.req, .All), at, move w)?
+    call_materialize(env, mut s, reach.req.expr, f, move sub, args, own_ret, raised, .None, wiring_of(reach.req, .All), at, move w)?
 }
 
 priv fn call_named_fn_wrap(
@@ -404,14 +404,14 @@ priv fn call_named_fn_wrap(
     result: blood.TyId,
     callable: blood.TyId,
     adapter: blood.cfg.CallbackAdapter,
-    sub: Subst,
+    move sub: Subst,
     reach: NamedFnReach,
 ) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let e = reach.req.expr
     let id = named_fn_open(mut s, reach, result, first, locals, callable, adapter)?
     let args: Vec<CArg> = Vec.with_capacity(locals.len())
     for i in 0..locals.len() { args.push(v_carg(s, v_local_use(mut s, locals[i], [], signature[i].ty, e), signature[i].binder)) }
-    let body = named_fn_wire_call(env, mut s, reach, f, move args, [], sub, own_ret)?
+    let body = named_fn_wire_call(env, mut s, reach, f, move args, [], move sub, own_ret)?
     v_end_body(env, mut s, id, body, result, e)?
 }
 

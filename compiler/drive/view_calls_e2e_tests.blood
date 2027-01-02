@@ -1,0 +1,141 @@
+/// End-to-end coverage for calling a generic function with a `view` where its trait has operations that
+/// a view can't serve. A function that only borrows its argument runs for the value's own type, in the
+/// VM and in dev and release programs. Any other call is refused with the lines that put it right.
+namespace blood.drive
+
+priv const VIEW_CALLS_OPS: str = """
+trait Ops { fn size(s: Self) -> u64; fn bump(mut s: Self); fn twin(s: Self) -> Self; fn name(s: Self) -> view str from { s } }
+struct Doc { n: u64, rows: Vec<u64>, title: str }
+linear struct Handle { id: u64 }
+impl Ops for Doc {
+    fn size(s: Doc) -> u64 { s.n }
+    fn bump(mut s: Doc) { s.n += 1 }
+    fn twin(s: Doc) -> Doc { Doc { n: s.n + 10, rows: [], title: "a twin with a name of its own on the heap" } }
+    fn name(s: Doc) -> view str { s.title }
+}
+impl Ops for u64 {
+    fn size(s: u64) -> u64 { s }
+    fn bump(mut s: u64) { s += 1 }
+    fn twin(s: u64) -> u64 { s + 10 }
+    fn name(s: u64) -> view str { "u64" }
+}
+impl Ops for Handle {
+    fn size(s: Handle) -> u64 { s.id }
+    fn bump(mut s: Handle) { s.id += 1 }
+    fn twin(s: Handle) -> Handle { Handle { id: s.id } }
+    fn name(s: Handle) -> view str { "handle" }
+}
+"""
+
+/// `wrong()` is `0`, or the number of the first call whose answer is wrong.
+priv const VIEW_CALLS_FIXTURE: str = """
+namespace viewcalls
+
+$VIEW_CALLS_OPS
+fn sum<T: Ops>(x: T) -> u64 { let y = Ops.twin(x); Ops.size(y) + Ops.size(x) }
+fn lent_on<T: Ops>(x: T) -> u64 { sum(x) + sum<view T>(x) }
+fn both<T: Ops>(x: T, y: T) -> u64 { Ops.size(x) + Ops.size(Ops.twin(y)) }
+fn copied<T: Ops + std.Clone>(x: T) -> Vec<str> { let y = x.clone(); [Ops.name(y).to_owned(), Ops.name(x).to_owned()] }
+fn lent_back<T: Ops>(x: view T) -> view T from { x } { x }
+fn name_of<T: Ops>(x: T) -> view str from { x } { Ops.name(x) }
+fn width<T: Ops>(x: T) -> u64 { std.mem.size_of<T>() }
+fn plain_width<T>(x: T) -> u64 { std.mem.size_of<T>() }
+fn with<T: Ops>(x: T, f: |T| -> u64) -> u64 { Ops.size(x) + f(x) }
+fn held<T: Ops + ?std.Discard>(x: T) -> u64 { Ops.size(x) }
+fn bumped<T: Ops>(mut x: T) { Ops.bump(mut x) }
+
+fn through(d: view Doc, e: Doc) -> u8 {
+    if sum(d) != 20 || sum<view Doc>(d) != 20 || lent_on(d) != 40 { return 1 }
+    if both(d, e) != 22 || both(e, d) != 22 || both(d, d) != 20 { return 2 }
+    let names = copied(d)
+    if names[0] != "a title long enough for the heap" || names[1] != names[0] { return 3 }
+    if name_of(d) != "a title long enough for the heap" || lent_back(d).n != 5 { return 4 }
+    if width(d) != std.mem.size_of<Doc>() || plain_width(d) != std.mem.size_of<view Doc>() { return 5 }
+    if with<Doc>(d, |x| x.rows.len()) != 7 { return 6 }
+    let own = d.to_owned()
+    bumped(mut own)
+    if own.n != 6 || d.n != 5 || d.rows.len() != 2 { return 7 }
+    0
+}
+fn through_numbers(xs: Vec<u64>) -> u8 {
+    let n = 0u64
+    for x in xs { let w: view u64 = x; n += sum(w) }
+    if n == 46 { 0 } else { 8 }
+}
+fn through_handle(h: view Handle) -> u8 { if held(h) == 3 { 0 } else { 9 } }
+fn wrong() -> u8 {
+    let d = Doc { n: 5, rows: [1, 2], title: "a title long enough for the heap" }
+    let e = Doc { n: 7, rows: [], title: "e" }
+    let first = through(d, e)
+    if first != 0 { return first }
+    let second = through_numbers([1, 2, 5])
+    if second != 0 { return second }
+    let h = Handle { id: 3 }
+    let third = through_handle(h)
+    let Handle { .. } = move h
+    third
+}
+
+pub fn main() -> u8 { wrong() }
+
+test "each call gives its answer" { assert wrong() == 0u8 }
+"""
+
+/// Calls whose function takes, changes, keeps or gives back its `T`, and two that copy what has no copy.
+priv const VIEW_CALLS_REFUSED: str = """
+namespace viewkept
+
+$VIEW_CALLS_OPS
+fn changes<T: Ops>(mut x: T) { Ops.bump(mut x) }
+fn takes<T: Ops>(move x: T) -> u64 { Ops.size(x) }
+fn gives<T: Ops>(x: T) -> T { Ops.twin(x) }
+fn lists<T: Ops>(x: T) -> Vec<T> { [Ops.twin(x)] }
+fn among<T: Ops>(x: T, xs: Vec<T>) -> u64 { Ops.size(x) + xs.len() }
+fn calls<T: Ops>(x: T, f: |T| -> u64) -> u64 { f(x) }
+fn clones<T: Ops + std.Clone>(x: T) -> u64 { let y = x.clone(); Ops.size(y) }
+fn copies<T: Ops + std.Copy>(x: T) -> u64 { let y = x; Ops.size(y) }
+
+fn r_changes(mut d: view Doc) { changes(mut d) }
+fn r_takes(move d: view Doc) -> u64 { takes(move d) }
+fn r_gives(d: view Doc) -> u64 { let x = gives(d); 0 }
+fn r_lists(d: view Doc) -> u64 { lists(d).len() }
+fn r_among(d: view Doc) -> u64 { let all: Vec<view Doc> = [d]; among(d, all) }
+fn r_calls(d: view Doc) -> u64 { calls(d, |x| x.n) }
+fn r_direct(mut d: view Doc) { Ops.bump(mut d) }
+fn r_clones(h: view Handle) -> u64 { clones(h) }
+fn r_copies(d: view Doc) -> u64 { copies(d) }
+pub fn main() -> u8 { 0 }
+"""
+
+test "e2e: a generic function that only borrows runs for a view, and no other reaches past it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-view-calls")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+
+        let (root, db, std_lib, std_id) = sc_stage("$dir/ok", "viewcalls", VIEW_CALLS_FIXTURE)?
+        tgt_test_with_std(db, root, "main.blood", .Vm, 1, mut std_lib, std_id)?
+        for dev in [true, false] {
+            let out = "$dir/out/view-calls-$dev"
+            sc_build(mut std_lib, std_id, db, root, .Build { entry: "viewcalls.main", out: out.clone(), dev })?
+            let ran = std.sys.Process.run_status(std.sys.command(out))?
+            assert ran.status is .Code { code: 0 }
+        }
+
+        let (no_root, no_db, no_lib, no_id) = sc_stage("$dir/refused", "viewkept", VIEW_CALLS_REFUSED)?
+        let refused = tgt_run_with_std(
+            CliInvocation { format: .Compact, ..tgt_inv(no_db, .Check { names: [] }) }, no_root, mut no_lib, no_id,
+        )?
+        assert refused.code != 0
+        for name in ["changes", "takes", "gives", "lists", "among", "calls", "direct"] {
+            assert refused.text.lines().any(|l| l.contains("viewkept.r_$name)") && l.contains("trait_impl") && l.contains("a `view viewkept.Doc` can only be read, but `"))
+        }
+        assert refused.text.lines().any(|l| l.contains("viewkept.r_clones)") && l.contains("found a linear type"))
+        assert refused.text.lines().any(|l| l.contains("viewkept.r_copies)") && l.contains("Copy"))
+        assert refused.text.contains("`bump` of `viewkept.Ops` changes its `Self`")
+        for line in ["`f<viewkept.Doc>(x)`", "`mut x: viewkept.Doc`", "`let own = x.to_owned()`"] { assert refused.text.contains(line) }
+        assert !refused.text.contains("invalid BIR")
+    }
+}
