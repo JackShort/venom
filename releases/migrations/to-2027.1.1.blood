@@ -21,6 +21,17 @@
 //   `wasm32-wasi2`) are now rejected as unrecognized instead of silently
 //   aliasing to `wasm32-wasip1`. Use `wasm32-wasip1`, `wasm32-wasi`, `wasi`,
 //   `wasip1`, `wasm32-unknown-wasip1`, or `wasm32-unknown-wasi` instead.
+// - A `view X` finds the `impl` of `X` only for trait operations that name `Self`
+//   nowhere but as plain read parameters. Under a bound whose trait does more, a
+//   generic function called with a `view X` is now refused with `trait_impl`
+//   when it takes, changes, keeps or gives back its `T`, or has it in another
+//   parameter (`xs: Vec<T>`, `f: |T|`). Name the type (`f<X>(x)`) or pass a copy
+//   of your own (`let own = x.to_owned()`).
+// - Under such a bound, a function that names its `T` only as plain read
+//   parameters now runs for a `view X` as for an `X`. No message says so: in it
+//   `size_of<T>()` and `type_id<T>()` give those of `X`, and `.clone()` makes an
+//   `X` instead of copying the view. A linear `X`, or one that is not `Copy`
+//   under a `Copy` bound, is refused as if the value itself were given.
 // - Default-expression spelling only (identical default values, no caller edits
 //   needed; kept out of `.Note` to avoid noisy rewrite output): `lua.compile`,
 //   `lua.eval`, and `lua.eval_with_host` now default `limits` to `Limits {}`
