@@ -16,6 +16,7 @@ struct Two<T> { a: std.Vec<T>, b: std.Vec<T> }
 struct Doc { title: [u8], rows: std.Vec<Name> }
 struct Lent { rows: [Name], title: [u8] }
 fn vom<T>(mut v: std.Vec<T>) -> [T] { std.buf.slice_mut<T>(mut v.items, 0u64, std.Vec.len<T>(v)) }
+fn read<T>(v: std.Vec<T>) -> [T] { std.buf.slice<T>(v.items, 0u64, std.Vec.len<T>(v)) }
 fn said<T>(mut v: std.Vec<T>) -> [T] from { v } { vom(mut v) }
 fn plain<T>(mut v: std.Vec<T>) -> [T] { vom(mut v) }
 fn twice<T>(mut v: std.Vec<T>) -> [T] { plain(mut v) }
@@ -28,11 +29,14 @@ fn put<T>(mut o: Out<T>, mut v: std.Vec<T>) { o.s = vom(mut v) }
 fn put_name(mut o: Out<Name>, mut v: std.Vec<Name>) { o.s = vom(mut v) }
 fn second<T>(mut t: Two<T>) -> [T] { vom(mut t.b) }
 fn rows(mut d: Doc) -> [Name] from { d } { vom(mut d.rows) }
+fn name_said(mut v: std.Vec<Name>) -> [Name] from { v } { vom(mut v) }
+fn mixed_said(mut v: std.Vec<Mixed>) -> [Mixed] from { v } { vom(mut v) }
+fn names_read(v: std.Vec<Name>) -> [Name] from { v } { read(v) }
+fn graft(mut v: std.Vec<Mixed>, s: [u64]) -> [Mixed] from { v, s } { let d = plain(mut v); d[0u64].xs = s; d }
 fn lent(mut l: Lent) -> [Name] from { l } { l.rows }
 fn kids(mut v: std.Vec<Node>) -> [Node] { vom(mut v)[0u64].kids }
 fn kids_said(mut v: std.Vec<Node>) -> [Node] from { v } { vom(mut v)[0u64].kids }
 fn through<T>(mut v: std.Vec<T>, f: fn(mut T) -> [u64]) -> [u64] from { v } { f(mut vom(mut v)[0u64]) }
-fn read<T>(v: std.Vec<T>) -> [T] { std.buf.slice<T>(v.items, 0u64, std.Vec.len<T>(v)) }
 fn read_said<T>(v: std.Vec<T>) -> [T] from { v } { read(v) }
 fn m_name(mut d: Name) { d.now += 1u64 }
 fn m_num(mut d: Num) { d.now += 1u64 }
@@ -67,6 +71,9 @@ test "a slice lent to write is writable whatever read-only borrow its elements h
     }
     for src in [
         "fn ok(mut b: std.Vec<Name>) { let d = named(mut b); m_name(mut d[0u64]) }",
+        // A callee without type parameters names its lender, and tells the two apart as well.
+        "fn ok(mut b: std.Vec<Name>) { let d = name_said(mut b); m_name(mut d[0u64]) }",
+        "fn ok(mut b: std.Vec<Mixed>) { let d = mixed_said(mut b); m_mixed(mut d[0u64]) }",
         "fn ok(mut b: std.Vec<Name>) { let d = pair(mut b); m_name(mut d.0[0u64]) }",
         "fn ok(mut b: std.Vec<Name>) { let d = pair_said(mut b); m_name(mut d.0[0u64]) }",
         "fn ok(mut b: std.Vec<Name>) { let d = held(mut b); m_name(mut d.s[0u64]) }",
@@ -104,6 +111,11 @@ test "a handle that may be the lent slice itself still counts for it" {
         "fn bad(k: [Node]) { ${node}; let d = kids_said(mut b); m_node(mut d[0u64]) }",
         "fn bad(r: [Name], t: [u8]) { let l = Lent { rows: r, title: t }; let d = lent(mut l); m_name(mut d[0u64]) }",
         "fn bad(s: [u64], f: fn(mut Xs) -> [u64]) { let b: std.Vec<Xs> = std.Vec { items: std.buf_new<Xs>() }; std.buf_push<Xs>(mut b.items, Xs { xs: s, now: 0u64 }); let d = through(mut b, f); d[0u64] = 9u64 }",
+        // A callee without type parameters that names its lender keeps the elements' read-only slice,
+        // the one it stores in them, and a read-only lend.
+        "fn bad(s: [u64], n: view str) { let b: std.Vec<Mixed> = std.Vec { items: std.buf_new<Mixed>() }; std.buf_push<Mixed>(mut b.items, Mixed { name: n, xs: s, now: 0u64 }); let d = mixed_said(mut b); d[0u64].xs[0u64] = 9u64 }",
+        "fn bad(s: [u64], mut b: std.Vec<Mixed>) { let d = graft(mut b, s); d[0u64].xs[0u64] = 9u64 }",
+        "fn bad(mut b: std.Vec<Name>) { let d = names_read(b); m_name(mut d[0u64]) }",
         // A read-only slice stored by the callee stays one, and so does what its elements hold.
         "fn bad(mut a: std.Vec<Name>, b: std.Vec<Name>) { let o = Out<Name> { s: vom(mut a), n: 0u64 }; o.s = read(b); m_name(mut o.s[0u64]) }",
         "fn bad(s: [u64], mut a: std.Vec<Xs>) { let b: std.Vec<Xs> = std.Vec { items: std.buf_new<Xs>() }; std.buf_push<Xs>(mut b.items, Xs { xs: s, now: 0u64 }); let o = Out<Xs> { s: vom(mut a), n: 0u64 }; put(mut o, mut b); w_xs(mut o.s[0u64]) }",
@@ -115,7 +127,7 @@ test "a handle that may be the lent slice itself still counts for it" {
         "fn bad(b: std.Vec<Name>) { let d = read(b); m_name(mut d[0u64]) }",
         "fn bad(mut b: std.Vec<Name>) { let d = read_said(b); m_name(mut d[0u64]) }",
     ] {
-        let got = try { eh(src, ".bad")? } catch { blood.Unsupported => "unsupported" }
+        let got = try { eh(src, ".bad")? } catch { blood.Unsupported => "unsupported", _ => ? }
         assert "$src: $got" == "$src: cannot_mutate_immutable_borrow"
     }
 }
